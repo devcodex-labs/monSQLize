@@ -5,21 +5,22 @@ const MonSQLize = require('../../../dist/cjs/index.cjs');
 
 // ── Constructor edge cases ─────────────────────────────────────────────────────
 
-describe('MonSQLize constructor — unsupported type', () => {
-    it('throws UNSUPPORTED_DATABASE for type=postgresql', () => {
+describe('MonSQLize constructor — explicit SQL configuration', () => {
+    it('rejects MongoDB-shaped PostgreSQL configuration before connection', () => {
         assert.throws(
             () => new MonSQLize({ type: 'postgresql', databaseName: 'db', config: { uri: 'mongodb://localhost' } }),
             (err: unknown) => {
                 assert.ok(err instanceof Error);
-                assert.ok((err as NodeJS.ErrnoException).message.includes('Supported types'));
+                assert.equal((err as NodeJS.ErrnoException).code, 'INVALID_CONFIG');
                 return true;
             },
         );
     });
 
-    it('throws UNSUPPORTED_DATABASE for type=mysql', () => {
+    it('rejects MongoDB-shaped MySQL configuration before connection', () => {
         assert.throws(
             () => new MonSQLize({ type: 'mysql' as unknown as 'mongodb', databaseName: 'db', config: { uri: 'mongodb://localhost' } }),
+            { code: 'INVALID_CONFIG' },
         );
     });
 });

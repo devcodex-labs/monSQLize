@@ -8,5 +8,5 @@
     "exports": {
         ".": "./index.cjs"
     },
-    "files": ["index.cjs", "engine-build.cjs", "prebuild", "NOTICE", "source-manifest.json"]
+    "files": ["index.cjs", "engine-build.cjs", "prebuild", "NOTICE", "source-manifest.json", "LICENSE-QuickJS", "LICENSE-BSON"]
 }

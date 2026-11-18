@@ -1,0 +1,126 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { createError } from '../../core/errors';
+import { decodeLogicalValue, encodeLogicalValue, logicalIdentity } from '../../core/runtime/value-codec';
+import { newDocumentIdentity } from '../../core/runtime/bson-values';
+import { matchesLogicalEquality, snapshotLogicalEquality } from '../../core/query/logical-equality';
+import { claimLogicalAliases, logicalAliasKey, validateLogicalAlias, type LogicalAlias } from '../../core/runtime/logical-alias';
+import type { SqlExecutionContext, SqlSourcePort, SqlUnitOfWork } from '../../core/runtime/sql-port';
+import type { Resource } from './resources';
+import { quoteIdentifier, type TemplateKind } from './compiler';
+import { checkMeta, documentTypes, physicalBytes, runTemplate, validateLockedCatalog, type LocalInstallation } from './catalog';
+import { withPostgreSQLUnit } from './operation';
+
+export interface DocumentScope { readonly mappingContext: string; readonly logicalDatabase: string; readonly collection: string; readonly table?: string }
+export interface DocumentLimits { readonly maxRows: number; readonly maxBytes: number }
+interface Descriptor { readonly generation: string; readonly oid: string; readonly aliases: LogicalAlias[] }
+function decodeAliases(value: unknown): LogicalAlias[] {
+    const bytes = physicalBytes(value); const text = bytes.toString('utf8');
+    if (!Buffer.from(text).equals(bytes)) throw createError('MAPPING_STALE', 'PostgreSQL aliases are not exact UTF8');
+    let aliases: unknown; try { aliases = JSON.parse(text); } catch { throw createError('MAPPING_STALE', 'Invalid PostgreSQL document alias registration'); }
+    if (!Array.isArray(aliases) || aliases.some(alias => !Array.isArray(alias) || alias.length !== 3)) throw createError('MAPPING_STALE', 'Invalid PostgreSQL document aliases');
+    return aliases.map(alias => { const value = { context: alias[0], database: alias[1], collection: alias[2] }; validateLogicalAlias(value); return value; });
+}
+function encodeAliases(aliases: readonly LogicalAlias[]): Buffer { return Buffer.from(JSON.stringify(aliases.map(alias => [alias.context, alias.database, alias.collection]))); }
+const keyBytes = (value: unknown): Buffer => Buffer.from(logicalIdentity(value));
+function decodePayload(value: unknown): Record<string, unknown> {
+    const bytes = physicalBytes(value); const text = bytes.toString('utf8'); if (!Buffer.from(text).equals(bytes)) throw createError('VALUE_DECODE_FAILED', 'PostgreSQL document payload is not exact UTF8');
+    const document = decodeLogicalValue(text);
+    if (!document || typeof document !== 'object' || Array.isArray(document) || Object.getPrototypeOf(document) !== Object.prototype || !Object.prototype.hasOwnProperty.call(document, '_id')) throw createError('VALUE_DECODE_FAILED', 'PostgreSQL document payload is not a document');
+    return document as Record<string, unknown>;
+}
+export class PostgreSQLDocumentStore {
+    readonly #table: string; readonly #alias: LogicalAlias; #pinned: { readonly generation: string; readonly oid: string } | undefined; #invalid = false;
+    constructor(private readonly resource: Resource, private readonly source: SqlSourcePort, private readonly installation: LocalInstallation, scope: DocumentScope, private readonly limits: DocumentLimits) {
+        this.#table = scope.table ?? scope.collection; quoteIdentifier(this.#table);
+        if (this.#table.startsWith('__msq_')) throw createError('MAPPING_INVALID', 'PostgreSQL document logical scope is invalid');
+        const alias = { context: scope.mappingContext, database: scope.logicalDatabase, collection: scope.collection };
+        try { validateLogicalAlias(alias); } catch { throw createError('MAPPING_INVALID', 'PostgreSQL document logical scope is invalid'); }
+        if (!Number.isSafeInteger(limits.maxRows) || limits.maxRows < 1 || !Number.isSafeInteger(limits.maxBytes) || limits.maxBytes < 1) throw createError('INVALID_ARGUMENT', 'Invalid PostgreSQL document budget');
+        this.#alias = Object.freeze(alias);
+    }
+    private execute(unit: SqlUnitOfWork, context: SqlExecutionContext, kind: TemplateKind, values?: readonly unknown[], generation?: string) {
+        return runTemplate(this.resource, unit, context, kind, { schema: this.source.source.namespace, table: this.#table, values, generation });
+    }
+    private async resolve(unit: SqlUnitOfWork, context: SqlExecutionContext, write: boolean): Promise<Descriptor | undefined> {
+        await validateLockedCatalog(this.resource, unit, context, this.installation, write);
+        let after: string | null = null; const owners = new Map<string, string>(); const seen = new Set<string>();
+        while (true) {
+            const row: readonly unknown[] | undefined = (await this.execute(unit, context, 'registry-alias-page', [after])).rows[0]; if (!row) break;
+            if (typeof row[0] !== 'string' || !row[0] || row[0].includes('\0') || Buffer.from(row[0]).toString() !== row[0] || after === row[0]) throw createError('MAPPING_STALE', 'Invalid PostgreSQL alias owner');
+            after = row[0];
+            const aliases = decodeAliases(row[1]); claimLogicalAliases(aliases, seen);
+            for (const alias of aliases) owners.set(logicalAliasKey(alias), row[0]);
+        }
+        const assigned = owners.get(logicalAliasKey(this.#alias));
+        if (assigned !== undefined && assigned !== this.#table) throw createError('MAPPING_INVALID', 'PostgreSQL logical alias is already assigned to another physical object');
+        const found = (await this.execute(unit, context, 'registry-find', [this.#table])).rows;
+        let descriptor: Descriptor;
+        if (!found.length) {
+            if (this.#pinned) throw createError('MAPPING_STALE', 'PostgreSQL document registration disappeared');
+            if ((await this.execute(unit, context, 'meta', [this.source.source.namespace, this.#table])).rows.length) throw createError('MAPPING_INVALID', 'Unregistered existing PostgreSQL object cannot be adopted');
+            if (!write) return undefined;
+            const generation = randomUUID(); await this.execute(unit, context, 'document-ddl'); await this.execute(unit, context, 'document-index', undefined, generation);
+            const oid = checkMeta((await this.execute(unit, context, 'meta', [this.source.source.namespace, this.#table])).rows[0], undefined, documentTypes);
+            const aliases = [this.#alias]; await this.execute(unit, context, 'registry-insert', [generation, this.#table, oid, encodeAliases(aliases)]); descriptor = { generation, oid, aliases };
+        } else {
+            const row = found[0];
+            if (found.length !== 1 || !row || typeof row[0] !== 'string' || typeof row[1] !== 'string' || row[4] !== '1') throw createError('MAPPING_STALE', 'Invalid PostgreSQL document registration');
+            descriptor = { generation: row[0], oid: row[1], aliases: decodeAliases(row[2]) };
+            if (this.#pinned && (this.#pinned.generation !== descriptor.generation || this.#pinned.oid !== descriptor.oid)) throw createError('MAPPING_STALE', 'PostgreSQL document handle belongs to another generation');
+            checkMeta((await this.execute(unit, context, 'meta', [this.source.source.namespace, this.#table])).rows[0], descriptor.oid, documentTypes);
+            await this.execute(unit, context, write ? 'document-lock-write' : 'document-lock-read');
+            checkMeta((await this.execute(unit, context, 'meta', [this.source.source.namespace, this.#table])).rows[0], descriptor.oid, documentTypes);
+            if (!descriptor.aliases.some(alias => logicalAliasKey(alias) === logicalAliasKey(this.#alias))) {
+                if (!write) throw createError('MAPPING_INVALID', 'PostgreSQL document alias has not been registered');
+                descriptor.aliases.push(this.#alias); await this.execute(unit, context, 'registry-alias', [encodeAliases(descriptor.aliases), descriptor.generation]);
+            }
+        }
+        return descriptor;
+    }
+    async insertOne(context: SqlExecutionContext, input: Record<string, unknown>): Promise<{ acknowledged: true; insertedId: unknown }> {
+        if (this.#invalid) throw createError('MAPPING_STALE', 'PostgreSQL document handle was invalidated');
+        if (context.readOnly || this.resource.info.readonly) throw createError('INVALID_OPERATION', 'PostgreSQL document source is read only', { reason: 'READ_ONLY_SOURCE' });
+        const inputSnapshot = decodeLogicalValue(encodeLogicalValue(input)) as Record<string, unknown>;
+        if (!inputSnapshot || typeof inputSnapshot !== 'object' || Array.isArray(inputSnapshot) || Object.getPrototypeOf(inputSnapshot) !== Object.prototype) throw createError('VALUE_ENCODE_FAILED', 'Document must be a plain object');
+        if (inputSnapshot._id == null) inputSnapshot._id = newDocumentIdentity();
+        const payload = Buffer.from(encodeLogicalValue(inputSnapshot)); const canonical = keyBytes(inputSnapshot._id); const hash = createHash('sha256').update(canonical).digest();
+        if (payload.length + canonical.length > this.limits.maxBytes) throw createError('RESOURCE_LIMIT', 'Document exceeds its byte budget');
+        let published: Descriptor | undefined;
+        const result = await withPostgreSQLUnit(this.source, context, async unit => {
+            const descriptor = await this.resolve(unit, context, true); if (!descriptor) throw createError('MAPPING_STALE', 'Document registration was not created');
+            published = descriptor;
+            const bucket = await this.execute(unit, context, 'bucket', [hash, canonical]);
+            if (bucket.rows.length) throw createError('DUPLICATE_KEY', 'PostgreSQL document identity already exists');
+            const rowKey = (await this.execute(unit, context, 'next-row', [descriptor.generation])).rows[0]?.[0];
+            if (typeof rowKey !== 'string' || !/^[1-9][0-9]*$/.test(rowKey)) throw createError('VALUE_DECODE_FAILED', 'Transactional row key was not observed');
+            await this.execute(unit, context, 'insert', [BigInt(rowKey), hash, canonical, payload, descriptor.generation]);
+            return { acknowledged: true as const, insertedId: inputSnapshot._id };
+        }).catch(error => { if (error?.code === 'MAPPING_STALE' && this.#pinned) this.#invalid = true; throw error; });
+        if (published) this.#pinned = { generation: published.generation, oid: published.oid }; return result;
+    }
+    async findEqual(context: SqlExecutionContext, query: Readonly<Record<string, unknown>>): Promise<Record<string, unknown> | null> {
+        if (this.#invalid) throw createError('MAPPING_STALE', 'PostgreSQL document handle was invalidated');
+        const criteria = snapshotLogicalEquality(query); const reading = Object.freeze({ ...context, readOnly: true });
+        let published: Descriptor | undefined;
+        const result = await withPostgreSQLUnit(this.source, reading, async unit => {
+            const descriptor = await this.resolve(unit, reading, false); if (!descriptor) return null;
+            published = descriptor;
+            let after = 0n; let bytes = 0;
+            for (let seen = 0; seen <= this.limits.maxRows; seen++) {
+                const remaining = this.limits.maxBytes - bytes;
+                const row = (await this.execute(unit, reading, 'page', [after, BigInt(remaining), seen < this.limits.maxRows])).rows[0]; if (!row) return null;
+                if (typeof row[5] !== 'string' || !/^[0-9]+$/.test(row[5])) throw createError('VALUE_DECODE_FAILED', 'PostgreSQL document byte length is invalid');
+                const rowBytes = BigInt(row[5]);
+                if (seen === this.limits.maxRows || rowBytes > BigInt(remaining)) throw createError('RESOURCE_LIMIT', 'Document equality query exceeds its materialization budget');
+                const canonical = physicalBytes(row[1]); const payload = physicalBytes(row[2]);
+                if (rowBytes !== BigInt(canonical.length + payload.length + 8)) throw createError('VALUE_DECODE_FAILED', 'PostgreSQL document byte length changed'); bytes += Number(rowBytes);
+                if (typeof row[0] !== 'string' || !/^[1-9][0-9]*$/.test(row[0]) || row[3] !== '1' || row[4] !== descriptor.generation) throw createError('VALUE_DECODE_FAILED', 'Document row generation or codec is invalid');
+                after = BigInt(row[0]); const document = decodePayload(row[2]);
+                if (!keyBytes(document._id).equals(canonical)) throw createError('VALUE_DECODE_FAILED', 'Document canonical key differs from its payload');
+                if (matchesLogicalEquality(document, criteria)) return document;
+            }
+            return null;
+        }).catch(error => { if (error?.code === 'MAPPING_STALE' && this.#pinned) this.#invalid = true; throw error; });
+        if (published) this.#pinned = { generation: published.generation, oid: published.oid }; return result;
+    }
+}

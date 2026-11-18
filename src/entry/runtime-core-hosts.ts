@@ -10,6 +10,12 @@ import { createRuntimeAccessors, type RuntimeDbFacadeHost } from './runtime-db-f
 import { createRuntimeModelHost, type RuntimeModelHost } from './runtime-model';
 import type { SchemaDslEngine } from '../capabilities/model/schema-dsl';
 
+function assertMongoRuntime(runtime: unknown): void {
+    if (!runtime || typeof runtime !== 'object' || !('options' in runtime)) throw createError('INVALID_OPERATION', 'Mongo host requires explicit Mongo runtime options');
+    const options = runtime.options;
+    if (!options || typeof options !== 'object' || !('type' in options) || options.type !== 'mongodb') throw createError('INVALID_OPERATION', 'Mongo host cannot consume a SQL runtime');
+}
+
 type RuntimeCoreAdapterBridgeState = {
     options: MonSQLizeOptions;
     _cache: CacheLike;
@@ -52,6 +58,7 @@ function resolveAdapterCache(state: { _cache: CacheLike; _adapterCacheOverride: 
 }
 
 export function createRuntimeCoreAdapterBridgeHost(runtime: unknown): RuntimeAdapterBridgeHost {
+    assertMongoRuntime(runtime);
     const state = runtime as RuntimeCoreAdapterBridgeState;
     return {
         options: state.options,
@@ -74,6 +81,7 @@ export function createRuntimeCoreAdapterBridgeHost(runtime: unknown): RuntimeAda
 }
 
 export function createRuntimeCoreDbFacadeHost(runtime: unknown): RuntimeDbFacadeHost {
+    assertMongoRuntime(runtime);
     const state = runtime as RuntimeCoreDbFacadeState;
     if (!state._client) {
         throw createError(ErrorCodes.NOT_CONNECTED, 'MonSQLize is not connected yet.');
@@ -88,6 +96,7 @@ export function createRuntimeCoreDbFacadeHost(runtime: unknown): RuntimeDbFacade
 }
 
 export function createRuntimeCoreModelHost(runtime: unknown): RuntimeModelHost {
+    assertMongoRuntime(runtime);
     const state = runtime as RuntimeCoreModelState;
     return createRuntimeModelHost({
         options: state.options,
@@ -99,6 +108,7 @@ export function createRuntimeCoreModelHost(runtime: unknown): RuntimeModelHost {
 }
 
 export function createRuntimeCoreAccessors<TRuntime extends object>(runtime: TRuntime): ConnectResult<TRuntime> {
+    assertMongoRuntime(runtime);
     const state = runtime as TRuntime & RuntimeCoreAccessorsState;
     return createRuntimeAccessors({
         defaultDb: state._defaultDb!,

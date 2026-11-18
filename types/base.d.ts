@@ -1,4 +1,4 @@
-export type DbType = 'mongodb';
+export type DbType = 'mongodb' | 'sqlite' | 'postgresql' | 'mysql';
 
 export interface ExpressionObject {
     __expr__: string;
@@ -30,6 +30,33 @@ export interface LoggerOptions {
 }
 
 export declare const enum ErrorCodes {
+    CONNECTION_IN_USE = 'CONNECTION_IN_USE',
+    CODEC_VERSION_UNSUPPORTED = 'CODEC_VERSION_UNSUPPORTED',
+    EXTENSION_MISMATCH = 'EXTENSION_MISMATCH',
+    EXTENSION_UNAVAILABLE = 'EXTENSION_UNAVAILABLE',
+    FILE_IDENTITY_COLLISION = 'FILE_IDENTITY_COLLISION',
+    MAPPING_INVALID = 'MAPPING_INVALID',
+    MAPPING_STALE = 'MAPPING_STALE',
+    OPERATION_CANCELLED = 'OPERATION_CANCELLED',
+    RESOURCE_LIMIT = 'RESOURCE_LIMIT',
+    SQL_BINDING_INVALID = 'SQL_BINDING_INVALID',
+    SQL_OPERATION_FORBIDDEN = 'SQL_OPERATION_FORBIDDEN',
+    SQL_POLICY_UNRESOLVED = 'SQL_POLICY_UNRESOLVED',
+    ATOMICITY_UNAVAILABLE = 'ATOMICITY_UNAVAILABLE',
+    SQL_RESULT_AMBIGUOUS = 'SQL_RESULT_AMBIGUOUS',
+    STATEMENT_BUSY = 'STATEMENT_BUSY',
+    STATEMENT_CLOSED = 'STATEMENT_CLOSED',
+    STATEMENT_STALE = 'STATEMENT_STALE',
+    TRANSACTION_STATE_INVALID = 'TRANSACTION_STATE_INVALID',
+    COMMIT_OUTCOME_UNKNOWN = 'COMMIT_OUTCOME_UNKNOWN',
+    UNSUPPORTED_OPERATION = 'UNSUPPORTED_OPERATION',
+    SQLITE_DRIVER_UNAVAILABLE = 'SQLITE_DRIVER_UNAVAILABLE',
+    POSTGRESQL_DRIVER_UNAVAILABLE = 'POSTGRESQL_DRIVER_UNAVAILABLE',
+    MYSQL_DRIVER_UNAVAILABLE = 'MYSQL_DRIVER_UNAVAILABLE',
+    SQLITE_READONLY = 'SQLITE_READONLY',
+    TRANSACTION_SCOPE_MISMATCH = 'TRANSACTION_SCOPE_MISMATCH',
+    VALUE_DECODE_FAILED = 'VALUE_DECODE_FAILED',
+    VALUE_ENCODE_FAILED = 'VALUE_ENCODE_FAILED',
     INVALID_ARGUMENT = 'INVALID_ARGUMENT',
     INVALID_COLLECTION_NAME = 'INVALID_COLLECTION_NAME',
     INVALID_DATABASE_NAME = 'INVALID_DATABASE_NAME',
@@ -89,9 +116,22 @@ export declare const enum ErrorCodes {
     LOCK_TIMEOUT = 'LOCK_TIMEOUT',
 }
 
-export interface MonSQLizeError extends Error {
+export interface DatabaseErrorContext {
+    backend: DbType;
+    phase: 'validate' | 'queue' | 'execute' | 'commit' | 'post';
+    outcome: 'not-started' | 'rolled-back' | 'committed' | 'partial' | 'unknown';
+    transactionId?: string;
+    operationId?: string;
+    statementIndex?: number;
+    nativeCode?: string | number;
+    retryable?: boolean;
+    partialResult?: unknown;
+}
+
+export interface MonSQLizeError<Details = unknown[]> extends Error {
     code: string;
-    details?: unknown[];
+    details?: Details;
     cause?: Error;
+    context?: DatabaseErrorContext;
 }
 

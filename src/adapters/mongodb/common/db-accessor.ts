@@ -5,6 +5,8 @@
  * collection factory, admin access, database stats, and schema validation.
  */
 import { Db, Document } from 'mongodb';
+import { randomUUID } from 'node:crypto';
+import { createError } from '../../../core/errors';
 import type { Logger } from '../../../core/logger';
 import type { QueryCacheLike, RuntimeDefaults } from '../../../types/internal/query';
 import { assertDbLevelWritePathAllowed } from '../../../capabilities/write-path-policy';
@@ -19,6 +21,7 @@ import { MongoCollectionAccessor } from './collection-accessor';
 import { isProductionEnvironment } from './drop-database-safety';
 
 type DbAccessorManagement = {
+    poolName?: string;
     cache?: BookmarkCacheLike | null;
     queryCache?: QueryCacheLike | null;
     getCache?: () => BookmarkCacheLike | null | undefined;
@@ -61,6 +64,23 @@ export class MongoDbAccessor {
     raw(): Db {
         this.assertDbWritePath('raw', 'raw');
         return this.dbRef;
+    }
+
+    /** SQL dialects are consumed only by the selected SQL adapter. */
+    async sql(_textOrStatements: unknown, _bindingsOrOptions?: unknown, _options?: unknown): Promise<never> {
+        throw this.unsupportedSql();
+    }
+
+    async prepare(_text: unknown, _options?: unknown): Promise<never> {
+        throw this.unsupportedSql();
+    }
+
+    private unsupportedSql(): Error {
+        const error = createError('UNSUPPORTED_OPERATION', 'MongoDB does not execute native SQL; use collection methods or runCommand', { nativeBoundary: 'mongodb-native-input' });
+        Object.defineProperty(error, 'context', { value: {
+            backend: 'mongodb', phase: 'validate', outcome: 'not-started', operationId: randomUUID(),
+        } });
+        return error;
     }
 
     /**

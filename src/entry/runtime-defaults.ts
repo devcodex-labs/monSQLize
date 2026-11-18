@@ -8,6 +8,8 @@
  */
 
 import type { MonSQLizeOptions } from '../../types/monsqlize';
+import { projectPublicDefaults } from './runtime-public-config';
+export { hideRuntimeInternals, projectPublicAutoConvert, projectPublicRuntimeExtras } from './runtime-public-config';
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
     if (value === null || typeof value !== 'object') return false;
@@ -22,7 +24,7 @@ function cloneSnapshotValue(value: unknown): unknown {
     if (isPlainObject(value)) {
         const output: Record<string, unknown> = {};
         for (const [key, nested] of Object.entries(value)) {
-            output[key] = cloneSnapshotValue(nested);
+            Object.defineProperty(output, key, { value: cloneSnapshotValue(nested), enumerable: true, writable: true, configurable: true });
         }
         return output;
     }
@@ -58,9 +60,11 @@ function deepMerge(base: Record<string, unknown>, patch: Record<string, unknown>
     for (const key of Object.keys(patch || {})) {
         const value = patch[key];
         if (value && typeof value === 'object' && !Array.isArray(value)) {
-            output[key] = deepMerge((base[key] as Record<string, unknown>) || {}, value as Record<string, unknown>);
+            const previous = Object.getOwnPropertyDescriptor(base, key);
+            const nested = previous && 'value' in previous && isPlainObject(previous.value) ? previous.value : {};
+            Object.defineProperty(output, key, { value: deepMerge(nested, value as Record<string, unknown>), enumerable: true, writable: true, configurable: true });
         } else if (value !== undefined) {
-            output[key] = value;
+            Object.defineProperty(output, key, { value, enumerable: true, writable: true, configurable: true });
         }
     }
     return output;
@@ -79,6 +83,7 @@ export function buildPublicDefaults(options: MonSQLizeOptions): Readonly<Record<
     const cacheAutoInvalidate = typeof cacheOptions?.autoInvalidate === 'boolean'
         ? cacheOptions.autoInvalidate
         : options.cacheAutoInvalidate;
+    const projected = projectPublicDefaults(options);
     return buildPublicSnapshot(deepMerge({
         maxTimeMS: 2000,
         findLimit: 500,
@@ -90,21 +95,9 @@ export function buildPublicDefaults(options: MonSQLizeOptions): Readonly<Record<
         cursorSecret: undefined,
         log: { slowQueryTag: { event: 'slow_query', code: 'SLOW_QUERY' } },
     }, {
-        maxTimeMS: options.maxTimeMS,
-        findLimit: options.findLimit,
-        findMaxLimit: options.findMaxLimit,
-        findMaxSkip: options.findMaxSkip,
-        findPageMaxLimit: options.findPageMaxLimit,
-        slowQueryMs: options.slowQueryMs,
-        namespace: options.namespace,
-        cursorSecret: options.cursorSecret,
-        requireCursorSecret: options.requireCursorSecret,
-        cursorTypes: options.cursorTypes,
-        autoConvertObjectId: options.autoConvertObjectId,
-        log: options.log as Record<string, unknown> | undefined,
-        slowQueryLog: options.slowQueryLog,
+        ...projected,
+        cursorSecret: options.cursorSecret === undefined ? undefined : '***',
         cacheAutoInvalidate,
-        writePathPolicy: options.writePathPolicy,
     } as Record<string, unknown>));
 }
 

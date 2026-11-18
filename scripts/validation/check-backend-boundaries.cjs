@@ -5,7 +5,8 @@ const path = require('node:path');
 const ts = require('typescript');
 
 const driverOwners = new Map([
-    ['mongodb', 'mongodb'], ['bson', 'mongodb'],
+    // BSON is the shared logical value format. It has no database connection or transport.
+    ['mongodb', 'mongodb'],
     ['pg', 'postgresql'], ['pg-native', 'postgresql'],
     ['mysql2', 'mysql'],
     ['better-sqlite3', 'sqlite'], ['sqlite3', 'sqlite'], ['@monsqlize/sqlite-native', 'sqlite'], ['node:sqlite', 'sqlite'],

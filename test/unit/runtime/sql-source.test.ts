@@ -1,0 +1,176 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { SqlSource } from '../../../src/core/runtime/sql-source';
+import type { SourceBinding } from '../../../src/core/runtime/ports';
+import type { SqlExecutionContext, SqlPhysicalOperations } from '../../../src/core/runtime/sql-port';
+
+function barrier() {
+    let release!: () => void;
+    const promise = new Promise<void>(resolve => { release = resolve; });
+    return { promise, release };
+}
+
+function fixture(overrides: Partial<SqlPhysicalOperations> = {}) {
+    const calls: string[] = [];
+    const binding: SourceBinding = { physicalSourceId: 'actual-source', namespace: 'main', proof: 'verified', generation: 3, codecVersion: '1' };
+    const operations: SqlPhysicalOperations = {
+        async execute(_context, statement) { calls.push(statement.text); return { columns: [], rows: [], changes: 0n, lastInsertId: null }; },
+        async begin() { calls.push('begin'); }, async commit() { calls.push('commit'); }, async rollback() { calls.push('rollback'); },
+        async dispose(disposition) { calls.push(`dispose:${disposition}`); }, ...overrides,
+    };
+    const raw = Object.freeze({ independent: true });
+    const source = new SqlSource(binding, 'runtime', operations, () => raw);
+    const context: SqlExecutionContext = { source: binding, runtimeId: 'runtime', scopeGeneration: 7, leaseId: source.leaseId,
+        policyFingerprint: 'policy', projectionFingerprint: 'projection', operationId: 'op' };
+    return { source, calls, context, raw };
+}
+
+test('SQL source close retains both cleanup failures and retries disposal while admission stays closed', async () => {
+    const rollback = new Error('rollback failed'); const disposal = new Error('disposal failed');
+    let disposals = 0;
+    const { source, context, calls } = fixture({
+        async rollback() { calls.push('rollback'); throw rollback; },
+        async dispose(disposition) { calls.push(`dispose:${disposition}`); if (++disposals === 1) throw disposal; },
+    });
+    const unit = await source.acquire(context); await unit.begin(context);
+    const closing = source.close(); assert.equal(source.close(), closing);
+    await assert.rejects(closing, (error: unknown) => {
+        assert.ok(error instanceof AggregateError); assert.deepEqual(error.errors, [rollback, disposal]); return true;
+    });
+    await assert.rejects(source.acquire(context), { code: 'CONNECTION_CLOSED' });
+    await source.close(); assert.equal(disposals, 2);
+    assert.deepEqual(calls, ['begin', 'rollback', 'dispose:quarantine', 'dispose:quarantine']);
+});
+
+test('SQL sources with equal physical identity reject contexts from another actual lease', async () => {
+    const first = fixture(); const second = fixture();
+    assert.notEqual(first.source.leaseId, second.source.leaseId);
+    await assert.rejects(second.source.acquire(first.context), { code: 'TRANSACTION_SCOPE_MISMATCH' });
+    const unit = await first.source.acquire(first.context); await unit.begin(first.context);
+    await assert.rejects(unit.execute({ ...first.context, leaseId: second.source.leaseId }, { text: 'foreign lease', bindings: [] }), { code: 'TRANSACTION_SCOPE_MISMATCH' });
+    assert.deepEqual(second.calls, []);
+    await unit.rollback(first.context); await unit.release(); await first.source.close(); await second.source.close();
+});
+
+test('SQL source rechecks the lease of queued admission before returning a unit', async () => {
+    const { source, context, calls } = fixture(); const active = await source.acquire(context);
+    const queued = { ...context }; const waiting = source.acquire(queued);
+    const rejected = assert.rejects(waiting, { code: 'TRANSACTION_SCOPE_MISMATCH' });
+    queued.leaseId = 'retired-lease';
+    await active.release(); await rejected; assert.deepEqual(calls, []); await source.close();
+});
+
+test('SQL unit binds runtime, physical source, scope generation and transaction before dispatch', async () => {
+    const { source, calls, context } = fixture();
+    const unit = await source.acquire(context);
+    const transaction = { ...context, transactionId: 'A' };
+    await unit.begin(transaction);
+    for (const wrong of [{ ...transaction, transactionId: 'B' }, { ...transaction, scopeGeneration: 99 },
+        { ...transaction, runtimeId: 'other' }, { ...transaction, source: { ...context.source, generation: 4 } }]) {
+        await assert.rejects(unit.execute(wrong, { text: 'forbidden', bindings: [] }), { code: 'TRANSACTION_SCOPE_MISMATCH' });
+        await assert.rejects(unit.commit(wrong), { code: 'TRANSACTION_SCOPE_MISMATCH' });
+    }
+    await unit.execute(transaction, { text: 'permitted', bindings: [] });
+    await unit.rollback(transaction);
+    await unit.release();
+    await source.close();
+    assert.deepEqual(calls, ['begin', 'permitted', 'rollback', 'dispose:clean']);
+});
+
+test('SQL commit closes admission immediately and waits for admitted execution', async () => {
+    const reached = barrier(); const finish = barrier();
+    const { source, context, calls } = fixture({ async execute() {
+        calls.push('execute'); reached.release(); await finish.promise;
+        return { columns: [], rows: [], changes: 0n, lastInsertId: null };
+    } });
+    const transaction = { ...context, transactionId: 'A' };
+    const unit = await source.acquire(transaction);
+    await unit.begin(transaction);
+    const running = unit.execute(transaction, { text: 'write', bindings: [] });
+    await reached.promise;
+    const committed = unit.commit(transaction);
+    assert.equal(unit.commit(transaction), committed);
+    await assert.rejects(unit.execute(transaction, { text: 'late', bindings: [] }), { code: 'CONNECTION_CLOSED' });
+    assert.deepEqual(calls, ['begin', 'execute']);
+    finish.release(); await running; await committed;
+    const released = unit.release(); assert.equal(unit.release(), released); await released;
+    await source.close();
+    assert.deepEqual(calls, ['begin', 'execute', 'commit', 'dispose:clean']);
+});
+
+test('SQL unknown BEGIN blocks later business execution and quarantines on release', async () => {
+    const lost = new Error('lost BEGIN acknowledgement');
+    const { source, context, calls } = fixture({ async begin() { calls.push('begin'); throw lost; } });
+    const unit = await source.acquire(context);
+    await assert.rejects(unit.begin(context), error => error === lost);
+    await assert.rejects(unit.execute(context, { text: 'forbidden', bindings: [] }), { code: 'INVALID_OPERATION' });
+    await unit.release();
+    await assert.rejects(source.acquire(context), { code: 'CONNECTION_CLOSED' });
+    await source.close();
+    assert.deepEqual(calls, ['begin', 'dispose:quarantine']);
+});
+
+test('SQL unit with transaction identity requires confirmed BEGIN before any business dispatch', async () => {
+    const { source, context, calls } = fixture();
+    const transaction = { ...context, transactionId: 'A' };
+    const unit = await source.acquire(transaction);
+    await assert.rejects(unit.execute(transaction, { text: 'forbidden-autocommit', bindings: [] }), { code: 'INVALID_OPERATION' });
+    assert.deepEqual(calls, []);
+    await unit.begin(transaction);
+    await unit.execute(transaction, { text: 'in-transaction', bindings: [] });
+    await unit.rollback(transaction); await unit.release(); await source.close();
+    assert.deepEqual(calls, ['begin', 'in-transaction', 'rollback', 'dispose:clean']);
+});
+
+test('SQL source dispatch rechecks expired queue entries when timer callbacks are delayed', async () => {
+    const { source, context, calls } = fixture();
+    const first = await source.acquire(context);
+    const deadline = Date.now() + 20;
+    const expired = assert.rejects(source.acquire({ ...context, deadlineMs: deadline }), { code: 'QUERY_TIMEOUT' });
+    while (Date.now() <= deadline + 5) { /* Simulate a busy host event loop delaying timer delivery. */ }
+    await first.release(); await expired;
+    const successor = await source.acquire(context); await successor.release();
+    await source.close();
+    assert.deepEqual(calls, ['dispose:clean']);
+});
+
+test('SQL unit promptly cancels queued work and skips its physical dispatch', async () => {
+    const reached = barrier(); const finish = barrier();
+    const { source, context, calls } = fixture({ async execute(_context, statement) {
+        calls.push(statement.text); reached.release(); await finish.promise;
+        return { columns: [], rows: [], changes: 0n, lastInsertId: null };
+    } });
+    const unit = await source.acquire(context);
+    const running = unit.execute(context, { text: 'first', bindings: [] }); await reached.promise;
+    const controller = new globalThis.AbortController();
+    controller.signal.addEventListener('abort', event => event.stopImmediatePropagation());
+    const cancelled = assert.rejects(unit.execute({ ...context, signal: controller.signal }, { text: 'cancelled', bindings: [] }),
+        { code: 'OPERATION_CANCELLED' });
+    const expired = assert.rejects(unit.execute({ ...context, deadlineMs: Date.now() + 10 }, { text: 'expired', bindings: [] }),
+        { code: 'QUERY_TIMEOUT' });
+    controller.abort(); await cancelled; await expired;
+    assert.deepEqual(calls, ['first']);
+    finish.release(); await running; await unit.release(); await source.close();
+    assert.deepEqual(calls, ['first', 'dispose:clean']);
+});
+
+test('SQL source close settles work and rolls back despite the original cancellation', async () => {
+    const reached = barrier(); const finish = barrier();
+    const controller = new globalThis.AbortController();
+    const { source, context, calls, raw } = fixture({ async execute() {
+        calls.push('execute'); reached.release(); await finish.promise;
+        return { columns: [], rows: [], changes: 0n, lastInsertId: null };
+    }, async rollback(cleanupContext) { calls.push(`rollback:${cleanupContext.signal?.aborted}`); } });
+    assert.equal(source.raw(), raw);
+    const transaction = { ...context, signal: controller.signal, transactionId: 'A' };
+    const unit = await source.acquire(transaction); await unit.begin(transaction);
+    const running = unit.execute(transaction, { text: 'write', bindings: [] }); await reached.promise;
+    const waiting = assert.rejects(source.acquire(context), { code: 'CONNECTION_CLOSED' });
+    controller.abort();
+    const closing = source.close(); assert.equal(source.close(), closing);
+    assert.throws(() => source.raw(), { code: 'INVALID_OPERATION' });
+    await waiting;
+    assert.deepEqual(calls, ['begin', 'execute']);
+    finish.release(); await running; await closing;
+    assert.deepEqual(calls, ['begin', 'execute', 'rollback:true', 'dispose:clean']);
+});

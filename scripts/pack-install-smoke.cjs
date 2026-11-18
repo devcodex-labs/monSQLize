@@ -57,6 +57,12 @@ try {
     for (const requiredPath of [
         'dist/cjs/index.cjs',
         'dist/esm/index.mjs',
+        'dist/cjs/adapters/sql-runtime.cjs',
+        'dist/esm/adapters/sql-runtime.mjs',
+        'dist/cjs/runtime-configuration.cjs',
+        'dist/esm/runtime-configuration.mjs',
+        'dist/cjs/core/errors.cjs',
+        'dist/esm/core/errors.mjs',
         'dist/types/index.d.ts',
         'dist/types/index.d.mts',
         'dist/cjs/cli/data-task.cjs',
@@ -80,6 +86,25 @@ try {
     const dependencyTree = JSON.parse(run('npm', ['ls', '--all', '--json'], { cwd: consumerRoot, quiet: true }));
     assert(!findDependencyVersion(dependencyTree, '@monsqlize/sqlite-native'),
         'the Mongo-only root smoke consumer must not install the SQLite companion package');
+    for (const driver of ['pg', 'mysql2']) {
+        assert(!findDependencyVersion(dependencyTree, driver), `optional peer ${driver} was unexpectedly installed`);
+    }
+    // Resolve from the installed consumer, never the development checkout.
+    const sqlLoading = `
+        const assert = require('node:assert/strict');
+        (async () => {
+            const M = process.argv[1] === 'esm' ? (await import('monsqlize')).default : require('monsqlize');
+            const roots = [
+                new M({ type: 'sqlite', config: { source: { memory: true }, capture: { mode: 'off' } } }),
+                new M({ type: 'postgresql', config: { source: { endpoint: { host: '127.0.0.1', database: 'app', user: 'app' } } } }),
+                new M({ type: 'mysql', config: { source: { endpoint: { host: '127.0.0.1', database: 'app', user: 'app' } } } }),
+            ];
+            for (const root of roots) assert(Object.isFrozen(root.getDefaults()));
+            await assert.rejects(roots[0].connect(), { code: 'SQLITE_DRIVER_UNAVAILABLE' });
+            await Promise.all(roots.map(root => root.close()));
+        })().catch(error => { console.error(error); process.exitCode = 1; });
+    `;
+    for (const format of ['cjs', 'esm']) run(process.execPath, ['-e', sqlLoading, format], { cwd: consumerRoot });
     const installedSchemaDslVersion = findDependencyVersion(dependencyTree, 'schema-dsl');
     assert(
         installedSchemaDslVersion === packageJson.dependencies['schema-dsl'],
@@ -92,7 +117,8 @@ try {
         fs.copyFileSync(path.join(root, 'test', 'fixtures', 'package-consumers', `root-contract.${extension}`),
             path.join(consumerRoot, `root-contract.${extension}`));
     }
-    fs.writeFileSync(path.join(consumerRoot, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, noEmit: true, module: 'NodeNext', moduleResolution: 'NodeNext', target: 'ES2022', skipLibCheck: false }, files: ['consumer.ts', 'root-contract.cts', 'root-contract.mts'] }, null, 2));
+    fs.writeFileSync(path.join(consumerRoot, 'sql-configuration.ts'), "import MonSQLize from 'monsqlize';\nconst sqlite = new MonSQLize({ type: 'sqlite', config: { source: { memory: true }, capture: { mode: 'off' } } });\nconst pg = new MonSQLize({ type: 'postgresql', config: { source: { endpoint: { host: 'localhost', database: 'app', user: 'app' } } } });\nconst mysql = new MonSQLize({ type: 'mysql', config: { source: { endpoint: { host: 'localhost', database: 'app', user: 'app' } } } });\nvoid [sqlite, pg, mysql];\n");
+    fs.writeFileSync(path.join(consumerRoot, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, noEmit: true, module: 'NodeNext', moduleResolution: 'NodeNext', target: 'ES2022', skipLibCheck: false }, files: ['consumer.ts', 'sql-configuration.ts', 'root-contract.cts', 'root-contract.mts'] }, null, 2));
     run(process.execPath, [require.resolve('typescript/bin/tsc'), '-p', path.join(consumerRoot, 'tsconfig.json')]);
 
     const installedPackage = JSON.parse(fs.readFileSync(path.join(consumerRoot, 'node_modules', 'monsqlize', 'package.json'), 'utf8'));

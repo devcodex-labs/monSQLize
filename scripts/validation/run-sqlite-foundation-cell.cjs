@@ -9,6 +9,20 @@ const path = require('node:path');
 const { parseArgs } = require('node:util');
 
 const testFlags = [
+    'opaquePublicNativeControl', 'foreignNativeAuthorityRejected',
+    'prequeueAdmissionVisible', 'settlementBarrierRequired', 'reservedTicketReplayRejected',
+    'legacyControlCannotCancelReservedOperation',
+    'temporaryHandoffBlocksHost', 'handoffRejectsPrequeuedWork', 'dirtyHandoffLeavesHostTransaction',
+    'formalLeaseBlocksHost', 'drainSettlesAdmittedWork', 'borrowedLeaseReturnsClean',
+    'ownedLeaseClosesConnection', 'dirtyBorrowedLeaseQuarantined',
+    'publicLeaseDrainsBeforeReturn', 'rejectedOwnershipTransferPreservesHost', 'claimedHostSkipsBindingGetters',
+    'namedMemorySharesLiveGeneration', 'lastMemoryOwnerDropsGeneration', 'privateMemoryIdentityIsolated',
+    'openFileHandleIdentityVerified',
+    'quarantinedOwnerCanExplicitlyClose', 'changedBorrowedConfigurationQuarantined', 'ownedQuarantineClosesResource',
+    'foreignNativeMemoryIdentityIsolated',
+    'reentrantBindingPreservesAdmissionOrder',
+    'statementScopedChangesAndRowid',
+    'reservedRawCannotBeReclaimed', 'nativeDeadlineStopsWithoutJsTimer',
     'crud', 'realExtensionLoaded', 'closeAfterSettlement', 'opaqueNativeControl',
     'inFlightInterrupt', 'interruptedStatementLeftZeroRows', 'staleTokenRejectedDuringSuccessor',
     'packageSignalCancelsDespiteStoppedPropagation', 'rejectedMultipleStatementsBeforePragmaSideEffects',

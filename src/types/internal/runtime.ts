@@ -82,9 +82,9 @@ export interface LegacyAdapterBridgeLike extends AdapterBridgeLike {
  * Scoped accessor shape returned by `use(dbName)`.
  * Used to obtain collection or model instances within the specified database.
  */
-export interface ScopedUseResult {
+export interface ScopedUseResult<TCollection = CollectionFacade> {
     /** Get the accessor for the named collection. */
-    collection(collectionName: string): CollectionFacade;
+    collection(collectionName: string): TCollection;
     /** Get the typed instance for the named model. */
     model<TDocument = Record<string, unknown>>(
         model: string | ModelDescriptor<string, TDocument>,
@@ -100,13 +100,13 @@ export interface ScopedUseResult {
  * const { collection, db, use, instance } = await client.connect();
  * ```
  */
-export interface ConnectResult<TRuntime = unknown> {
+export interface ConnectResult<TRuntime = unknown, TCollection = CollectionFacade, TDb = DbFacade, TScoped = ScopedUseResult<TCollection>> {
     /** Get a collection accessor for the default database. */
-    collection(name: string): CollectionFacade;
+    collection(name: string): TCollection;
     /** Get a DbFacade for the specified database (uses the default when no name is passed). */
-    db(name?: string): DbFacade;
+    db(name?: string): TDb;
     /** Switch to the specified database and return scoped collection / model accessors. */
-    use(name: string): ScopedUseResult;
+    use(name: string): TScoped;
     /** Reference to the current MonSQLizeRuntime instance itself (for chaining or event listeners). */
     instance: TRuntime;
 }

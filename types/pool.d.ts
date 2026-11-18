@@ -1,6 +1,8 @@
 import type { MongoClientOptions } from 'mongodb';
 
 import type { LoggerLike } from './base';
+import type { SQLiteConnectConfig } from './sqlite';
+import type { MySQLConnectConfig, PostgreSQLConnectConfig } from './sql-server';
 
 export type PoolRole = 'primary' | 'secondary' | 'analytics' | 'custom';
 export type PoolStrategy = 'auto' | 'roundRobin' | 'weighted' | 'leastConnections' | 'manual';
@@ -8,6 +10,8 @@ export type FallbackStrategy = 'error' | 'readonly' | 'primary' | 'secondary';
 
 export interface PoolConfig {
     name: string;
+    type?: 'mongodb';
+    databaseName?: string;
     uri: string;
     role?: PoolRole;
     weight?: number;
@@ -22,6 +26,19 @@ export interface PoolConfig {
         retries?: number;
     };
 }
+
+interface SqlPoolConfig<Backend extends string, Config> extends Pick<PoolConfig, 'name' | 'role' | 'weight' | 'tags' | 'healthCheck'> {
+    type: Backend;
+    config: Config;
+    databaseName?: string;
+    uri?: never;
+    options?: never;
+}
+
+export type SQLitePoolConfig = SqlPoolConfig<'sqlite', SQLiteConnectConfig>;
+export type PostgreSQLPoolConfig = SqlPoolConfig<'postgresql', PostgreSQLConnectConfig>;
+export type MySQLPoolConfig = SqlPoolConfig<'mysql', MySQLConnectConfig>;
+export type DatabasePoolConfig = PoolConfig | SQLitePoolConfig | PostgreSQLPoolConfig | MySQLPoolConfig;
 
 export interface ConnectionPoolManagerOptions {
     pools?: PoolConfig[];

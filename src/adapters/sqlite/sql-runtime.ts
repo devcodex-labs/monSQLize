@@ -1,0 +1,220 @@
+import { randomUUID } from 'node:crypto';
+import { createError } from '../../core/errors';
+import { attachFailureContext, combineCleanupFailure } from '../../core/errors/cleanup';
+import { observeSqlCancellation } from '../../core/runtime/cancellation';
+import type { DatabaseErrorContext, MonSQLizeError } from '../../../types/base';
+import type { SqlExecutionContext, SqlDriverResult, SqlSourcePort, SqlUnitOfWork } from '../../core/runtime/sql-port';
+import { SqlSessionOwner } from '../../core/runtime/sql-session';
+import { snapshotSqlBindings } from '../../core/query/sql-bindings';
+import { withSQLiteUnit } from './operation';
+import { formatSQLiteSqlResult, type SQLiteSqlFormatInput, type SQLiteSqlResult } from './sql-result';
+import { SQLiteSqlPlanOwner, type SQLiteSqlPlan } from './sql-plan';
+import { captureBindings, layout, lexical, options, script, type CapturedStatement, type Options } from './sql-input';
+import type { SQLBindings, SQLOptions, SQLScriptResult, SQLScriptStatement, ManagedStatement, SQLValue } from './sql-api';
+
+type BaseContext = Pick<SqlExecutionContext, 'runtimeId' | 'scopeGeneration' | 'policyFingerprint' | 'projectionFingerprint'> & { readonly readOnly?: boolean };
+class IteratorExit extends Error {}
+function stamp(error: unknown, context: SqlExecutionContext, phase: DatabaseErrorContext['phase'], outcome: DatabaseErrorContext['outcome']): Error {
+    const failure = error instanceof Error ? error : createError('DATABASE_ERROR', 'SQL operation failed');
+    const previous = (failure as MonSQLizeError).context;
+    return attachFailureContext(failure, { ...previous, backend: 'sqlite', phase, outcome, operationId: context.operationId,
+        ...(context.transactionId === undefined ? {} : { transactionId: context.transactionId }) });
+}
+function format(result: SqlDriverResult, settings: Options): SQLiteSqlResult {
+    const rows = result.rows.map(row => row.map(value => {
+        if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint' || Buffer.isBuffer(value)) return value;
+        throw createError('VALUE_DECODE_FAILED', 'SQLite physical result contains an unexpected value');
+    }));
+    if (result.lastInsertId !== null && typeof result.lastInsertId !== 'bigint') throw createError('VALUE_DECODE_FAILED', 'SQLite returned an invalid rowid');
+    const actual: SQLiteSqlFormatInput = { columns: result.columns.map(column => column.name), rows, changes: result.changes, lastInsertRowid: result.lastInsertId };
+    return formatSQLiteSqlResult(actual, settings);
+}
+interface ScopeControl { readonly context: SqlExecutionContext; readonly controller: AbortController; stop(): void }
+
+/** Internal adapter module. Entry's DbAccessor/Transaction/cache bridges are
+ * separate integration obligations; no native or Mongo object is impersonated.
+ */
+export class SQLiteManagedSql {
+    readonly #statements = new Set<SQLiteManagedStatement>(); #closed = false;
+    readonly #work = new Set<Promise<unknown>>(); readonly #controls = new Set<AbortController>();
+    constructor(readonly source: SqlSourcePort, readonly base: BaseContext, readonly policy: SQLiteSqlPlanOwner,
+        readonly sessions: SqlSessionOwner, readonly defaults: SQLOptions = {}, readonly limits = { maxRows: 10000, maxBytes: 16*1024*1024 }, readonly onExecuted?: (context: SqlExecutionContext, plan: SQLiteSqlPlan) => void) {}
+    private track<T>(promise:Promise<T>):Promise<T>{this.#work.add(promise);void promise.then(()=>this.#work.delete(promise),()=>this.#work.delete(promise));return promise;}
+    validation(error: unknown): Error {
+        if(error instanceof AggregateError||(error as MonSQLizeError)?.context?.outcome==='unknown')return error as Error;
+        const previous=(error as MonSQLizeError)?.context;
+        return attachFailureContext(error instanceof Error?error:createError('INVALID_ARGUMENT','Invalid SQL input'),{...previous,backend:'sqlite',phase:previous?.phase==='queue'?'queue':'validate',outcome:'not-started',operationId:previous?.operationId??randomUUID()});
+    }
+    private scope(settings: Options): ScopeControl {
+        if (this.#closed) throw createError('CONNECTION_CLOSED', 'SQL runtime is closed');
+        if (settings.session && !this.sessions.isActive(settings.session)) throw createError('STATEMENT_STALE', 'SQL session is no longer active');
+        const controller = new AbortController();
+        const stop = observeSqlCancellation(settings.signal, () => controller.abort(settings.signal?.reason));
+        this.#controls.add(controller);let live=true;
+        if (settings.signal?.aborted) controller.abort(settings.signal.reason);
+        return { controller, stop:()=>{if(live){live=false;stop();this.#controls.delete(controller);}}, context: Object.freeze({ ...this.base, source: this.source.source, leaseId: this.source.leaseId,
+            operationId: randomUUID(), policyFingerprint: `${this.base.policyFingerprint}:${this.policy.epoch}`, signal: controller.signal,
+            deadlineMs: Date.now()+settings.maxTimeMS }) };
+    }
+    private async protected<T>(settings: Options, control: ScopeControl, action: (unit: SqlUnitOfWork, context: SqlExecutionContext) => Promise<T>): Promise<T> {
+        if (!settings.session) return withSQLiteUnit(this.source, control.context, unit => action(unit, control.context));
+        return this.sessions.run(settings.session, control.context, (unit, context) => this.savepoint(unit, context, action));
+    }
+    private async savepoint<T>(unit:SqlUnitOfWork,context:SqlExecutionContext,action:(unit:SqlUnitOfWork,context:SqlExecutionContext)=>Promise<T>):Promise<T>{
+            const savepoint = `"__msq_sql_${randomUUID().replace(/-/g,'')}"`;
+            const cleanup = { ...context, signal: undefined, deadlineMs: undefined };
+            await unit.execute(context, { text: `SAVEPOINT ${savepoint}`, bindings: [] });
+            try {
+                const result = await action(unit, context);
+                await unit.execute(context, { text: `RELEASE ${savepoint}`, bindings: [] }); return result;
+            } catch (error) {
+                if (unit.transactionState === 'idle') throw stamp(error, context, 'execute', 'rolled-back');
+                try {
+                    await unit.execute(cleanup, { text: `ROLLBACK TO ${savepoint}`, bindings: [] });
+                    await unit.execute(cleanup, { text: `RELEASE ${savepoint}`, bindings: [] });
+                } catch (failure) { throw combineCleanupFailure(error, failure, 'SQL operation and savepoint cleanup failed'); }
+                const previous = (error as MonSQLizeError)?.context;
+                throw stamp(error, context, previous?.phase ?? 'execute', previous?.outcome === 'not-started' ? 'not-started' : 'rolled-back');
+            }
+    }
+    private async perform(unit: SqlUnitOfWork, context: SqlExecutionContext, item: CapturedStatement, settings: Options, previous?: SQLiteSqlPlan,
+        consume?: (result: SQLiteSqlResult, plan: SQLiteSqlPlan) => Promise<void>): Promise<{ result: SQLiteSqlResult; plan: SQLiteSqlPlan }> {
+        let dispatched = false;
+        try {
+            const plan = await this.policy.compile(unit, context, item.text, settings);
+            if (previous) this.policy.compare(previous, plan);
+            const bindings = snapshotSqlBindings(item.bindings, layout(plan.lex, plan.compilation.parameters.map(parameter => parameter.name)));
+            this.policy.consume(plan, unit, context); dispatched = true;
+            const physical = await unit.execute(context, { text: item.text, bindings, limits: this.limits });
+            this.onExecuted?.(context, plan);
+            const result = format(physical, settings);
+            await consume?.(result, plan); return { result, plan };
+        } catch (error) {
+            const original = (error as MonSQLizeError)?.context;
+            throw stamp(error, context, dispatched ? original?.phase ?? 'execute' : 'validate', dispatched ? original?.outcome ?? 'unknown' : 'not-started');
+        }
+    }
+    sql(text: string, bindings?: SQLBindings, input?: SQLOptions): Promise<SQLiteSqlResult>;
+    sql(items: readonly SQLScriptStatement[], input?: SQLOptions & { readonly atomic?: boolean }): Promise<SQLScriptResult>;
+    sql(first: string | readonly SQLScriptStatement[], second?: SQLBindings | (SQLOptions & { readonly atomic?: boolean }), third?: SQLOptions): Promise<SQLiteSqlResult | SQLScriptResult> {
+        try {
+            if (typeof first !== 'string') return this.track(this.script(script(first), options(second, this.defaults, true)));
+            lexical(first);
+            return this.executeCaptured({ text: first, bindings: captureBindings(second) }, options(third, this.defaults)).then(value => value.result);
+        } catch (error) { return Promise.reject(this.validation(error)); }
+    }
+    private async script(items: readonly CapturedStatement[], settings: Options): Promise<SQLScriptResult> {
+        const results: SQLiteSqlResult[] = []; let index = 0;
+        if (!settings.atomic) {
+            const control=this.scope(settings);
+            try {
+                if(settings.session)await this.sessions.run(settings.session,control.context,async(unit,context)=>{
+                    for(;index<items.length;index++)results.push((await this.savepoint(unit,context,(actual,transaction)=>this.perform(actual,transaction,items[index],settings))).result);
+                });
+                else for (;index<items.length;index++) results.push((await this.executeCaptured(items[index],settings,undefined,undefined,undefined,control)).result);
+            }
+            catch (error) { const failure = error as MonSQLizeError; const original = failure.context;
+                throw attachFailureContext(failure, { ...original, backend:'sqlite', phase:original?.phase ?? 'execute',
+                    outcome:settings.session&&this.sessions.transactionState(settings.session)==='idle'&&original?.outcome==='rolled-back'?'rolled-back':results.length ? 'partial' : original?.outcome ?? 'not-started', statementIndex:index, partialResult:Object.freeze([...results]),
+                    ...(settings.session === undefined ? {} : {transactionId:settings.session.id}) }); }
+            finally{control.stop();}
+        } else {
+            const control = this.scope(settings);
+            try {
+                await this.protected(settings,control,async (unit,context) => {
+                    await this.policy.atomicPreflight(unit,context,items,settings);
+                    for (;index<items.length;index++) results.push((await this.perform(unit,context,items[index],settings)).result);
+                });
+            } catch (error) { const failure=error as MonSQLizeError; const original=failure.context;
+                throw attachFailureContext(failure,{...original,backend:'sqlite',phase:original?.phase ?? 'validate',outcome:original?.outcome ?? 'rolled-back',statementIndex:original?.statementIndex??index,partialResult:[],
+                    ...(settings.session===undefined?{}:{transactionId:settings.session.id})}); }
+            finally { control.stop(); }
+        }
+        return { results:Object.freeze(results),outcome:settings.session?'pending':'committed' };
+    }
+    prepare(text:string,input?:SQLOptions):Promise<ManagedStatement>{return this.track(this.prepareInternal(text,input));}
+    private async prepareInternal(text: string, input?: SQLOptions): Promise<ManagedStatement> {
+        let control:ScopeControl|undefined;
+        try {
+            lexical(text);const settings=options(input,this.defaults);control=this.scope(settings);
+            const plan = await this.protected(settings,control,(unit,context) => this.policy.compile(unit,context,text,settings));
+            if(this.#closed)throw createError('CONNECTION_CLOSED','SQL prepare settled after runtime close');
+            const statement = new SQLiteManagedStatement(this,text,settings,plan); this.#statements.add(statement); return statement;
+        } catch(error){throw this.validation(error);}
+        finally { control?.stop(); }
+    }
+    executeCaptured(item: CapturedStatement, settings: Options, previous?: SQLiteSqlPlan,
+        consume?: (result: SQLiteSqlResult, plan: SQLiteSqlPlan) => Promise<void>, external?: AbortController, shared?:ScopeControl): Promise<{ result: SQLiteSqlResult; plan: SQLiteSqlPlan }> {
+        let control: ScopeControl;
+        try { control = shared??this.scope(settings); } catch (error) { return Promise.reject(this.validation(error)); }
+        const stop = observeSqlCancellation(external?.signal, () => control.controller.abort(external?.signal.reason));
+        if (external?.signal.aborted) control.controller.abort(external.signal.reason);
+        return this.track(this.protected(settings,control,(unit,context) => this.perform(unit,context,item,settings,previous,consume)).finally(() => { stop(); if(!shared)control.stop(); }));
+    }
+    forget(statement: SQLiteManagedStatement): void { this.#statements.delete(statement); }
+    async close(): Promise<void> {
+        this.#closed = true;
+        for(const controller of this.#controls)controller.abort();
+        const settled = await Promise.allSettled([...this.#statements].map(statement => statement.finalize()));
+        await Promise.allSettled([...this.#work]);
+        const failures=settled.filter((item):item is PromiseRejectedResult=>item.status==='rejected').map(item=>item.reason);
+        if(failures.length) throw new AggregateError(failures,'SQL statements did not close');
+    }
+}
+
+class SQLiteManagedStatement implements ManagedStatement {
+    #closed=false; #busy=false; #active?:Promise<unknown>; #controller?:AbortController; #return?:()=>Promise<void>; #finalizing?:Promise<void>;
+    constructor(private readonly runtime:SQLiteManagedSql,private readonly text:string,private readonly defaults:Options,private plan:SQLiteSqlPlan){}
+    get closed():boolean{return this.#closed;}
+    private begin(input:SQLOptions|undefined):Options{
+        if(this.#closed)throw createError('STATEMENT_CLOSED','SQL statement is finalized');
+        if(this.#busy)throw createError('STATEMENT_BUSY','SQL statement already has a consumer');
+        const value=options(input,this.defaults);
+        if(value.session!==this.defaults.session)throw createError('TRANSACTION_SCOPE_MISMATCH','Prepared SQL cannot change its session');
+        if(value.session&&!this.runtime.sessions.isActive(value.session))throw createError('STATEMENT_STALE','Prepared SQL session has ended');
+        this.#busy=true;this.#controller=new AbortController();return value;
+    }
+    private settled():void{this.#busy=false;this.#active=undefined;this.#controller=undefined;this.#return=undefined;}
+    execute(bindings?:SQLBindings,input?:SQLOptions):Promise<SQLiteSqlResult>{
+        try{const settings=this.begin(input);let captured:ReturnType<typeof captureBindings>;
+            try{captured=captureBindings(bindings);}catch(error){this.settled();throw error;}
+            const operation=this.runtime.executeCaptured({text:this.text,bindings:captured},settings,this.plan,undefined,this.#controller)
+                .then(value=>{this.plan=value.plan;return value.result;}).finally(()=>this.settled());
+            this.#active=operation;return operation;
+        }catch(error){return Promise.reject(this.runtime.validation(error));}
+    }
+    iterate(bindings?:SQLBindings,input?:SQLOptions):AsyncIterable<Record<string,SQLValue>|readonly SQLValue[]>{
+        const settings=this.begin(input),controller=this.#controller!;let captured:ReturnType<typeof captureBindings>;
+        try{captured=captureBindings(bindings);}catch(error){this.settled();throw this.runtime.validation(error);}
+        let started=false,ended=false,index=0,finish!:(complete:boolean)=>void,ready!:(result:SQLiteSqlResult)=>void,fail!:(error:unknown)=>void;
+        let releaseWrite=settings.session&&!this.plan.compilation.readonly?this.runtime.sessions.reserveWriteIterator(settings.session):()=>{};
+        const readyPromise=new Promise<SQLiteSqlResult>((resolve,reject)=>{ready=resolve;fail=reject;});void readyPromise.catch(()=>{});
+        const finishPromise=new Promise<boolean>(resolve=>{finish=resolve;});
+        let operation:Promise<unknown>|undefined;
+        const start=()=>{
+            if(started)return;started=true;
+            operation=this.runtime.executeCaptured({text:this.text,bindings:captured},settings,this.plan,async(result,plan)=>{
+                this.plan=plan;if(plan.compilation.readonly){releaseWrite();releaseWrite=()=>{};}
+                ready(result);if(!await finishPromise)throw new IteratorExit('SQL iteration ended before exhaustion');
+            },controller).catch(error=>{fail(error);if(!(error instanceof IteratorExit)&&!(ended&&controller.signal.aborted&&(error as MonSQLizeError)?.code==='OPERATION_CANCELLED'&&(error as MonSQLizeError)?.context?.outcome!=='unknown'))throw error;}).finally(()=>{releaseWrite();this.settled();});
+            this.#active=operation;void operation.catch(()=>{});
+        };
+        const close=async()=>{if(ended)return;ended=true;if(!started){releaseWrite();this.settled();return;}controller.abort();finish(false);await operation;};
+        this.#return=close;
+        const iterator:AsyncIterator<Record<string,SQLValue>|readonly SQLValue[]> & AsyncIterable<Record<string,SQLValue>|readonly SQLValue[]>={
+            [Symbol.asyncIterator](){return this;},
+            next:async()=>{if(ended)return{done:true,value:undefined};start();const result=await readyPromise;
+                if(index<result.rows.length)return{done:false,value:result.rows[index++]};ended=true;finish(true);await operation;return{done:true,value:undefined};},
+            return:async()=>{await close();return{done:true,value:undefined};},
+            throw:async(error:unknown)=>{await close();throw error;}
+        };return iterator;
+    }
+    finalize():Promise<void>{
+        if(this.#finalizing)return this.#finalizing;
+        this.#closed=true;this.#controller?.abort();
+        const close=this.#return,active=this.#active;
+        this.#finalizing=(async()=>{try{if(close)await close();else await active;}catch(error){
+            if(error instanceof AggregateError||(error as MonSQLizeError)?.context?.outcome==='unknown')throw error;
+        }finally{this.runtime.forget(this);}})();return this.#finalizing;
+    }
+}

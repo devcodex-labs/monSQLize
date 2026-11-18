@@ -144,7 +144,7 @@
         "test:coverage": "node scripts/run-coverage.cjs",
         "test:audit": "npm audit --omit=dev --registry=https://registry.npmjs.org/",
         "test": "npm run build && npm run build:tests && node test/run-tests.cjs",
-        "type-check": "npm run build && tsc -p tsconfig.json --noEmit && tsd --files test/types/root-import.test-d.ts --files test/types/cache-usage.test-d.ts --files test/types/model-usage.test-d.ts --files test/types/pool-usage.test-d.ts --files test/types/sync-usage.test-d.ts --files test/types/slow-query-log-usage.test-d.ts --files test/types/saga-usage.test-d.ts --files test/types/data-tasks-usage.test-d.ts --files test/types/search-index-usage.test-d.ts --files test/types/gridfs-usage.test-d.ts",
+        "type-check": "npm run build && tsc -p tsconfig.json --noEmit && tsd --files test/types/root-import.test-d.ts --files test/types/cache-usage.test-d.ts --files test/types/model-usage.test-d.ts --files test/types/pool-usage.test-d.ts --files test/types/sync-usage.test-d.ts --files test/types/slow-query-log-usage.test-d.ts --files test/types/saga-usage.test-d.ts --files test/types/data-tasks-usage.test-d.ts --files test/types/search-index-usage.test-d.ts --files test/types/gridfs-usage.test-d.ts --files test/types/database-options.test-d.ts --files test/types/sql-usage.test-d.ts",
         "check:test-language": "node scripts/check-test-language.cjs",
         "check:docs-examples": "node scripts/validation/check-doc-example-matrix.cjs",
         "check:release-candidate": "node scripts/check-release-candidate.cjs",
@@ -165,13 +165,24 @@
         "esbuild": "0.28.1",
         "eslint": "9.39.4",
         "mongodb-memory-server": "10.4.3",
+        "mysql2": "3.24.6",
+        "pg": "8.23.1",
         "sinon": "22.0.0",
         "tsd": "0.33.0",
         "typescript": "5.9.3",
         "typescript-eslint": "8.64.0"
     },
+    "peerDependencies": {
+        "mysql2": "3.24.6",
+        "pg": "8.23.1"
+    },
+    "peerDependenciesMeta": {
+        "mysql2": { "optional": true },
+        "pg": { "optional": true }
+    },
     "dependencies": {
         "async-lock": "1.4.1",
+        "bson": "6.10.4",
         "cache-hub": "2.2.4",
         "ioredis": "5.11.1",
         "mongodb": "6.21.0",

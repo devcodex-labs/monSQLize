@@ -16,7 +16,8 @@ function hashFile(file) {
 }
 
 const failures = [];
-const dependencies = Object.keys(packageJson.dependencies || {}).sort().map((name) => {
+const runtimeDependencies = { ...packageJson.dependencies, ...packageJson.peerDependencies };
+const dependencies = Object.keys(runtimeDependencies).sort().map((name) => {
     const dependencyRoot = path.join(root, 'node_modules', name);
     const metadataPath = path.join(dependencyRoot, 'package.json');
     if (!fs.existsSync(metadataPath)) {
@@ -25,8 +26,8 @@ const dependencies = Object.keys(packageJson.dependencies || {}).sort().map((nam
     }
     const metadata = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
     const lockVersion = packageLock.packages?.[`node_modules/${name}`]?.version;
-    if (lockVersion !== metadata.version || packageJson.dependencies[name] !== metadata.version) {
-        failures.push(`${name}: package/lock/install version drift (${packageJson.dependencies[name]} / ${lockVersion} / ${metadata.version})`);
+    if (lockVersion !== metadata.version || runtimeDependencies[name] !== metadata.version) {
+        failures.push(`${name}: package/lock/install version drift (${runtimeDependencies[name]} / ${lockVersion} / ${metadata.version})`);
     }
 
     let license = typeof metadata.license === 'string' ? metadata.license : null;
@@ -66,4 +67,4 @@ if (failures.length > 0) {
     process.exit(1);
 }
 
-console.log(`[production-licenses] verified ${dependencies.length} direct dependencies; metadata overrides=${dependencies.filter((entry) => entry.source.startsWith('LICENSE:')).length}.`);
+console.log(`[production-licenses] verified ${dependencies.length} direct runtime dependencies and optional peers; metadata overrides=${dependencies.filter((entry) => entry.source.startsWith('LICENSE:')).length}.`);

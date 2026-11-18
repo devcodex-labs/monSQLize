@@ -3,7 +3,7 @@ export interface SourceBinding {
     readonly physicalSourceId: string;
     readonly namespace: string;
     readonly proof: 'verified' | 'connection-local';
-    readonly generation: number;
+    readonly generation: number | string;
     readonly codecVersion: string;
 }
 
@@ -18,6 +18,7 @@ export interface ExecutionContext {
     readonly origin?: string;
     readonly deadlineMs?: number;
     readonly signal?: AbortSignal;
+    readonly readOnly?: boolean;
 }
 
 export interface Lease {

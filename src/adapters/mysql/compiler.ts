@@ -1,0 +1,126 @@
+import { createError } from '../../core/errors';
+import { snapshotSqlBindings, type SqlBindingLayout, type SqlBindingValue } from '../../core/query/sql-bindings';
+
+export type TemplateKind = 'source-read' | 'probe' | 'document-lock' | 'catalog-read' | 'catalog-lock'
+    | 'aliases-update' | 'counter-update' | 'bucket-read' | 'document-insert' | 'document-page' | 'catalog-page' | 'name-open' | 'held-table-name';
+
+interface TemplateData {
+    readonly text: string;
+    readonly values: readonly SqlBindingValue[];
+    readonly layout: SqlBindingLayout;
+    readonly readonly: boolean;
+}
+
+/** Module-private provenance, independent of any caller-supplied trusted flag. */
+const templates = new WeakMap<object, TemplateData>();
+
+export interface CompiledTemplate {
+    readonly kind: TemplateKind;
+}
+
+export function quoteIdentifier(name: string): string {
+    if (typeof name !== 'string' || !name.trim() || name.includes('\0')) {
+        throw createError('MAPPING_INVALID', 'MySQL identifier is not a single valid name');
+    }
+    for (let index = 0; index < name.length; index++) {
+        const unit = name.charCodeAt(index);
+        if (unit >= 0xd800 && unit <= 0xdbff) {
+            const low = name.charCodeAt(++index);
+            if (!(low >= 0xdc00 && low <= 0xdfff)) throw createError('MAPPING_INVALID', 'MySQL physical identifier has invalid UTF-16');
+        } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+            throw createError('MAPPING_INVALID', 'MySQL physical identifier has invalid UTF-16');
+        }
+    }
+    return '`' + name.replace(/`/g, '``') + '`';
+}
+
+/** Only this closed set of SQL programs can obtain a template receipt. */
+export function compileTemplate(kind: TemplateKind, database: string, table: string, values: readonly unknown[] = []): CompiledTemplate {
+    const namespace = quoteIdentifier(database);
+    const target = namespace + '.' + quoteIdentifier(table);
+    const catalog = namespace + '.`__msq_catalog`';
+    let text: string;
+    let count: number;
+    let readonly = true;
+    switch (kind) {
+        case 'source-read':
+            text = `SELECT format,server_uuid,database_name,installation_anchor,source_generation FROM ${namespace}.\`__msq_source\``;
+            count = 0;
+            break;
+        case 'probe':
+            text = `SELECT ${namespace}.\`__msq_probe\`(?) AS proof`;
+            count = 1;
+            break;
+        case 'document-lock':
+            // The real table is opened inside the unit and keeps transaction MDL.
+            text = `SELECT row_key FROM ${target} LIMIT 0`;
+            count = 0;
+            break;
+        case 'name-open':
+            text = `SELECT * FROM ${target} LIMIT 0`;
+            count = 0;
+            break;
+        case 'held-table-name':
+            text = "SELECT OBJECT_NAME AS physical_name FROM performance_schema.metadata_locks WHERE OWNER_THREAD_ID=PS_CURRENT_THREAD_ID() AND OBJECT_TYPE='TABLE' AND LOCK_STATUS='GRANTED' AND OBJECT_SCHEMA=?";
+            count = 1;
+            break;
+        case 'catalog-read':
+        case 'catalog-lock':
+            text = `SELECT object_generation,physical_name,CAST(table_id AS CHAR) AS table_id,aliases,CAST(next_row AS CHAR) AS next_row,codec_version FROM ${catalog} WHERE physical_name=?`;
+            if (kind === 'catalog-lock') {
+                text += ' FOR UPDATE';
+                readonly = false;
+            }
+            count = 1;
+            break;
+        case 'catalog-page':
+            text = `SELECT physical_name,aliases FROM ${catalog} WHERE ? IS NULL OR physical_name>? ORDER BY physical_name LIMIT 64`;
+            count = 2;
+            break;
+        case 'aliases-update':
+            text = `UPDATE ${catalog} SET aliases=? WHERE object_generation=? AND table_id=?`;
+            count = 3;
+            readonly = false;
+            break;
+        case 'counter-update':
+            text = `UPDATE ${catalog} SET next_row=? WHERE object_generation=? AND next_row=?`;
+            count = 3;
+            readonly = false;
+            break;
+        case 'bucket-read':
+            // A consistent read could retain the snapshot created before the
+            // catalog lock. Current locking read must observe its predecessor.
+            text = `SELECT CAST(row_key AS CHAR) AS row_key FROM ${target} WHERE key_digest=? AND canonical_key=? LIMIT 1 FOR SHARE`;
+            count = 2;
+            readonly = false;
+            break;
+        case 'document-insert':
+            text = `INSERT INTO ${target}(row_key,key_digest,canonical_key,document_payload,codec_version,schema_generation) VALUES(?,?,?,?,1,?)`;
+            count = 5;
+            readonly = false;
+            break;
+        case 'document-page':
+            // Internal pagination must stay exact for ordinary driver defaults,
+            // including BIGINT keys beyond JavaScript's safe integer range.
+            text = `SELECT CAST(row_key AS CHAR) AS row_key,CASE WHEN OCTET_LENGTH(canonical_key)+OCTET_LENGTH(document_payload)<=? THEN canonical_key END AS canonical_key,CASE WHEN OCTET_LENGTH(canonical_key)+OCTET_LENGTH(document_payload)<=? THEN document_payload END AS document_payload,codec_version,schema_generation,OCTET_LENGTH(canonical_key)+OCTET_LENGTH(document_payload) AS row_bytes FROM ${target} WHERE row_key>? ORDER BY row_key LIMIT 1`;
+            count = 3;
+            break;
+        default:
+            throw createError('SQL_POLICY_UNRESOLVED', 'Unknown internal MySQL document program');
+    }
+    const layout: SqlBindingLayout = Object.freeze({
+        backend: 'mysql',
+        style: 'positional',
+        slots: Object.freeze(Array.from({ length: count }, () => Object.freeze({ name: null, used: true }))),
+    });
+    const snapshot = snapshotSqlBindings(values, layout);
+    const receipt = Object.freeze({ kind });
+    templates.set(receipt, Object.freeze({ text, values: snapshot, layout, readonly }));
+    return receipt;
+}
+
+export function templateData(value: CompiledTemplate): TemplateData {
+    const data = templates.get(value);
+    if (!data) throw createError('SQL_POLICY_UNRESOLVED', 'MySQL template provenance is unavailable');
+    return data;
+}

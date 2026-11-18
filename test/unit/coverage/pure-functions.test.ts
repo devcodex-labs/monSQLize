@@ -926,7 +926,8 @@ describe('runtime compat accessors — direct branch coverage', () => {
             scopedCollection: (name: string, options: unknown) => { calls.push(['collection', name, options]); return { name, options }; },
             scopedModel: (name: string, options: unknown) => { calls.push(['model', name, options]); return { name, options }; },
         };
-        const scope = createPoolScope(runtime as any, 'analytics');
+        const database = {} as ReturnType<ReturnType<typeof createPoolScope>['db']>;
+        const scope = createPoolScope(runtime as any, 'analytics', name => { calls.push(['db', name]); return database; });
 
         scope.collection('users');
         scope.model('User');
@@ -935,6 +936,8 @@ describe('runtime compat accessors — direct branch coverage', () => {
 
         assert.equal(calls.length, 4);
         assert.deepEqual(calls[2], ['collection', 'logs', { pool: 'analytics', database: 'archive' }]);
+        assert.strictEqual(scope.db('warehouse'), database);
+        assert.deepEqual(calls[4], ['db', 'warehouse']);
     });
 
     it('metadata, database name, and model cache helpers cover fallback paths', () => {

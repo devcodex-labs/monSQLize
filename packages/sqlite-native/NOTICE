@@ -4,4 +4,11 @@ SQLite is dedicated to the public domain by its authors.
 Source and terms: https://sqlite.org/copyright.html
 
 The SQLite amalgamation is built from the pinned external source recorded in
-source-manifest.json. This foundation build uses the unmodified amalgamation.
+source-manifest.json. The observer patch is applied to the locked amalgamation
+before compilation. Its source, generator and actual generated C digest are
+part of the paired engine identity. The patch is maintained by monSQLize.
+
+QuickJS 2026-06-04 is embedded under its MIT license, included as LICENSE-QuickJS.
+The shared logical-value codec includes BSON 6.10.4 under Apache-2.0, included as
+LICENSE-BSON. The source-manifest and build record bind the embedded bundle and
+all codec inputs to the paired engine identity.

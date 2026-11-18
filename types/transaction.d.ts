@@ -19,6 +19,9 @@ export interface MongoSession {
 
 /** Options forwarded to the MongoDB driver when starting a transaction session. */
 export interface TransactionOptions {
+    /** Select the logical database and pool before the session's lease is fixed. */
+    database?: string;
+    pool?: string;
     readConcern?: {
         level: 'local' | 'majority' | 'snapshot' | 'linearizable' | 'available';
     };

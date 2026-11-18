@@ -1,8 +1,14 @@
 {
-  "comment": "BSON int8/int1 vector input validation brings the 2026-11-13 build to 899490 CJS and 896637 ESM bytes (+1660/+1572 over main), with no dependency change. Release preflight enforces these ceilings.",
+  "comment": "Root and CLI ceilings remain unchanged. SQL ownership and source state stay in one internal runtime asset per format. The 300000-byte SQL ceilings include newly reachable managed SQL, lexer, session and public transaction/policy code (measured 268950/266253 bytes on integration), rather than the earlier primitive-only 220000-byte estimate. Optional SQL drivers remain external. Shared configuration and errors are measured separately; every distributed asset is checked.",
   "artifacts": {
     "dist/cjs/index.cjs": 900000,
     "dist/esm/index.mjs": 897000,
-    "dist/cjs/cli/data-task.cjs": 50000
+    "dist/cjs/cli/data-task.cjs": 50000,
+    "dist/cjs/adapters/sql-runtime.cjs": 300000,
+    "dist/esm/adapters/sql-runtime.mjs": 300000,
+    "dist/cjs/runtime-configuration.cjs": 20000,
+    "dist/esm/runtime-configuration.mjs": 20000,
+    "dist/cjs/core/errors.cjs": 15000,
+    "dist/esm/core/errors.mjs": 15000
   }
 }

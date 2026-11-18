@@ -28,6 +28,7 @@ export type RuntimeDbFacadeHost = {
     _client: MongoClient;
     _logger: Logger;
     _runtimeDefaults: RuntimeDefaults;
+    poolName?: string;
     resolveAdapterCache(): CacheLike | null;
 };
 
@@ -60,7 +61,8 @@ export function createRuntimeDbFacade(host: RuntimeDbFacadeHost, databaseName: s
             getCache: () => host.resolveAdapterCache(),
             getQueryCache: () => host.resolveAdapterCache(),
             logger: host._logger,
-            defaults: scopedCacheDefaults(host._runtimeDefaults, host._client, host.resolveAdapterCache()),
+            defaults: scopedCacheDefaults(host._runtimeDefaults, host._client, host.resolveAdapterCache(), host.poolName),
+            ...(host.poolName === undefined ? {} : { poolName: host.poolName }),
             cacheAutoInvalidate,
         },
     ) as DbFacade;

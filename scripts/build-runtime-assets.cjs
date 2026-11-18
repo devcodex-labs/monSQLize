@@ -1,0 +1,81 @@
+'use strict';
+
+const { dirname, relative, resolve } = require('node:path');
+const { readFileSync } = require('node:fs');
+const { build } = require('esbuild');
+
+/**
+ * Keep the SQL source/lease graph together: splitting individual core modules
+ * would duplicate their private symbols, ownership receipts and weak maps.
+ * Configuration only exposes validation/snapshots and carries no runtime owner.
+ */
+function runtimeAssetBoundary(root, format) {
+    const extension = format === 'cjs' ? 'cjs' : 'mjs';
+    const targets = new Map([
+        [resolve(root, 'src/entry/runtime-sql-host-factory.ts'), './adapters/sql-runtime.' + extension],
+        [resolve(root, 'src/entry/runtime-defaults.ts'), './runtime-configuration.' + extension],
+        [resolve(root, 'src/entry/runtime-options-validation.ts'), './runtime-configuration.' + extension],
+    ]);
+    return {
+        name: 'runtime-asset-boundary',
+        setup(builder) {
+            builder.onResolve({ filter: /^\.\/runtime-(sql-host-factory|defaults|options-validation)(?:\.js)?$/ }, args => {
+                const source = resolve(args.resolveDir, args.path.replace(/\.js$/, '') + '.ts');
+                const target = targets.get(source);
+                return target ? { path: target, external: true } : undefined;
+            });
+        },
+    };
+}
+
+/** Use the same public registry/factories across root, configuration and SQL. */
+function errorAssetBoundary(root, format, outfile) {
+    const extension = format === 'cjs' ? 'cjs' : 'mjs';
+    const source = resolve(root, 'src/core/errors/index.ts');
+    const destination = resolve(root, 'dist/' + format + '/core/errors.' + extension);
+    const exports = [...new Set([...readFileSync(source, 'utf8').matchAll(/^export (?:const|function|class) (\w+)/gm)]
+        .map(match => match[1]))];
+    let specifier = relative(dirname(resolve(root, outfile)), destination).replace(/\\/g, '/');
+    if (!specifier.startsWith('.')) specifier = './' + specifier;
+    return {
+        name: 'shared-error-asset-boundary',
+        setup(builder) {
+            // A single facade coalesces external imports. Rewriting each
+            // consumer straight to external would repeat require/import glue.
+            builder.onLoad({ filter: /.*/, namespace: 'shared-error-asset' }, () => ({
+                contents: 'import * as errorModule from ' + JSON.stringify(specifier) + ';\n'
+                    + exports.map(name => 'export const ' + name + ' = errorModule.' + name + ';').join('\n'),
+                loader: 'js',
+            }));
+            builder.onResolve({ filter: /.*/, namespace: 'shared-error-asset' }, args =>
+                ({ path: args.path, external: true }));
+            builder.onResolve({ filter: /^\..*\/errors(?:\/index)?(?:\.js)?$/ }, args => {
+                const base = resolve(args.resolveDir, args.path.replace(/\.js$/, ''));
+                return base + '.ts' === source || resolve(base, 'index.ts') === source
+                    ? { path: 'registry', namespace: 'shared-error-asset' } : undefined;
+            });
+        },
+    };
+}
+
+async function buildRuntimeAssets(root, format, sourcemap) {
+    const extension = format === 'cjs' ? 'cjs' : 'mjs';
+    for (const [entry, destination] of [
+        ['src/core/errors/index.ts', 'core/errors'],
+        ['src/entry/runtime-sql-host-factory.ts', 'adapters/sql-runtime'],
+        ['src/entry/runtime-configuration.ts', 'runtime-configuration'],
+    ]) {
+        const outfile = 'dist/' + format + '/' + destination + '.' + extension;
+        await build({
+            absWorkingDir: root, entryPoints: [entry],
+            outfile,
+            bundle: true, packages: 'external', platform: 'node', format,
+            target: 'node18', sourcemap,
+            plugins: destination === 'core/errors' ? [] : [errorAssetBoundary(root, format, outfile)],
+            define: { MONSQLIZE_IMPORT_META_URL: format === 'cjs' ? 'undefined' : 'import.meta.url' },
+            logLevel: 'info',
+        });
+    }
+}
+
+module.exports = { runtimeAssetBoundary, errorAssetBoundary, buildRuntimeAssets };

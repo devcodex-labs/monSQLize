@@ -1,6 +1,7 @@
 const { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { build } = require('esbuild');
+const { runtimeAssetBoundary, errorAssetBoundary, buildRuntimeAssets } = require('./build-runtime-assets.cjs');
 
 const emitSourceMaps = process.env.MONSQLIZE_BUILD_SOURCEMAPS === '1';
 const removeOptions = { recursive: true, force: true, maxRetries: 10, retryDelay: 100 };
@@ -39,6 +40,9 @@ async function main() {
     mkdirSync('dist/esm', { recursive: true });
     mkdirSync('dist/types', { recursive: true });
 
+    await buildRuntimeAssets(process.cwd(), 'cjs', emitSourceMaps);
+    await buildRuntimeAssets(process.cwd(), 'esm', emitSourceMaps);
+
     await build({
         entryPoints: ['src/entry/index.ts'],
         outfile: 'dist/cjs/index.cjs',
@@ -48,6 +52,7 @@ async function main() {
         format: 'cjs',
         target: 'node18',
         sourcemap: emitSourceMaps,
+        plugins: [runtimeAssetBoundary(process.cwd(), 'cjs'), errorAssetBoundary(process.cwd(), 'cjs', 'dist/cjs/index.cjs')],
         define: {
             MONSQLIZE_IMPORT_META_URL: 'undefined',
         },
@@ -63,6 +68,7 @@ async function main() {
         format: 'esm',
         target: 'node18',
         sourcemap: emitSourceMaps,
+        plugins: [runtimeAssetBoundary(process.cwd(), 'esm'), errorAssetBoundary(process.cwd(), 'esm', 'dist/esm/index.mjs')],
         define: {
             MONSQLIZE_IMPORT_META_URL: 'import.meta.url',
         },
@@ -77,6 +83,7 @@ async function main() {
         platform: 'node',
         format: 'cjs',
         external: ['../index.cjs'],
+        plugins: [errorAssetBoundary(process.cwd(), 'cjs', 'dist/cjs/cli/data-task.cjs')],
         target: 'node18',
         sourcemap: emitSourceMaps,
         banner: {
@@ -100,6 +107,7 @@ async function main() {
             packages: 'external',
             platform: 'node',
             format: 'cjs',
+            plugins: [errorAssetBoundary(process.cwd(), 'cjs', outfile)],
             target: 'node18',
             sourcemap: emitSourceMaps,
             logLevel: 'info',

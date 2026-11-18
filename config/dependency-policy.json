@@ -5,6 +5,8 @@
     "eslint": 9,
     "mongodb": 6,
     "mongodb-memory-server": 10,
+    "mysql2": 3,
+    "pg": 8,
     "typescript": 5
   },
   "majorUpgradeRule": "A major-line change that raises the Node baseline requires an independent compatibility matrix and a semver/engine decision before implementation."

@@ -1,6 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sqlite3.h>
+#include "codec.h"
+#include "observer-functions.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -18,6 +20,10 @@ static void read_engine_hash(sqlite3_context *context, int argc, sqlite3_value *
 static int initialize_connection(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
     (void)error;
     (void)api;
+    int rc = monsqlize_register_codec(db);
+    if (rc != SQLITE_OK) return rc;
+    rc = monsqlize_register_observer_functions(db);
+    if (rc != SQLITE_OK) return rc;
     return sqlite3_create_function_v2(db, "monsqlize_engine_build_hash", 0,
         SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_DIRECTONLY, NULL,
         read_engine_hash, NULL, NULL, NULL);

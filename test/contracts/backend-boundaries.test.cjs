@@ -8,6 +8,8 @@ test('permits core consumption and the pinned legacy Mongo type import', () => {
     const files = new Map([
         ['src/core/cache-scope.ts', "import type { MongoClient } from 'mongodb'"],
         ['src/core/runtime/scope.ts', "import { randomUUID } from 'node:crypto'"],
+        ['src/core/runtime/value-codec.ts', "import { ObjectId, EJSON } from 'bson'"],
+        ['src/adapters/sqlite/value.ts', "import { Decimal128 } from 'bson'"],
         ['src/adapters/postgresql/client.ts', "import { Client } from 'pg'; export * from '../../core/runtime/scope'"],
     ]);
     assert.deepEqual(checkBoundaries(files), []);

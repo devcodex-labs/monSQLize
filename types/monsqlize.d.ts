@@ -1,3 +1,5 @@
+import type { BackendCollection, BackendDbAccessor } from './backend-accessors';
+import type { BackendTransaction, BackendTransactionOptions } from './sql';
 import type { LoggerLike } from './base';
 import type { SchemaDslRuntime, SchemaDslRuntimeOptions } from 'schema-dsl/runtime';
 
@@ -42,7 +44,9 @@ import type { DataTaskJobError } from './data-tasks';
 import type { Lock, LockOptions, LockStats } from './lock';
 import type { ModelAutoIndexOptions, ModelDescriptor, ModelEnsureAllIndexesOptions, ModelIndexEnsureSummary, ModelInstance } from './model';
 import type { MongoConnectConfig } from './mongodb';
-import type { ConnectionPoolManagerOptions, PoolConfig, PoolHealthStatus, PoolStats, PoolStrategy } from './pool';
+import type { ConnectionPoolManagerOptions, MySQLPoolConfig, PoolConfig, PoolHealthStatus, PoolStats, PoolStrategy, PostgreSQLPoolConfig, SQLitePoolConfig } from './pool';
+import type { SQLiteConnectConfig } from './sqlite';
+import type { MySQLConnectConfig, PostgreSQLConnectConfig } from './sql-server';
 import type {
     BatchQueue,
     CacheLike,
@@ -150,12 +154,29 @@ export interface SchemaDslRuntimeConfig {
     extensions?: readonly unknown[];
 }
 
-export interface MonSQLizeOptions {
-    type?: 'mongodb';
+export interface BackendConfigMap {
+    mongodb: MongoConnectConfig;
+    sqlite: SQLiteConnectConfig;
+    postgresql: PostgreSQLConnectConfig;
+    mysql: MySQLConnectConfig;
+}
+
+export interface BackendPoolMap {
+    mongodb: PoolConfig;
+    sqlite: SQLitePoolConfig;
+    postgresql: PostgreSQLPoolConfig;
+    mysql: MySQLPoolConfig;
+}
+
+export type DatabaseType = keyof BackendConfigMap;
+
+/** Defaults to the existing MongoDB interface; strict cross-backend inputs use DatabaseOptions. */
+export interface MonSQLizeOptions<Backend extends DatabaseType = 'mongodb'> {
+    type?: Backend;
     databaseName?: string;
     /** @alias databaseName — v1 compatibility */
     database?: string;
-    config?: MongoConnectConfig;
+    config?: BackendConfigMap[Backend];
     /**
      * Cache configuration. Accepts:
      * - A `MemoryCache` instance (direct injection)
@@ -214,7 +235,7 @@ export interface MonSQLizeOptions {
     logger?: LoggerLike | null;
     /** Isolated schema-dsl runtime configuration for Model schema compilation and validation. */
     schemaDsl?: false | SchemaDslRuntimeConfig;
-    pools?: PoolConfig[];
+    pools?: BackendPoolMap[Backend][];
     poolStrategy?: PoolStrategy;
     poolFallback?: ConnectionPoolManagerOptions['poolFallback'];
     maxPoolsCount?: number;
@@ -300,19 +321,28 @@ export interface MonSQLizeOptions {
     writePathPolicy?: WritePathPolicyOptions;
 }
 
-export interface MonSQLizeInstance {
+export type SQLiteOptions = MonSQLizeOptions<'sqlite'> & { type: 'sqlite'; config: SQLiteConnectConfig };
+export type PostgreSQLOptions = MonSQLizeOptions<'postgresql'> & { type: 'postgresql'; config: PostgreSQLConnectConfig };
+export type MySQLOptions = MonSQLizeOptions<'mysql'> & { type: 'mysql'; config: MySQLConnectConfig };
+export type DatabaseOptions = MonSQLizeOptions | SQLiteOptions | PostgreSQLOptions | MySQLOptions;
+
+type CorrelatedBackendOptions<Backend extends DatabaseType> = Backend extends 'mongodb'
+    ? MonSQLizeOptions<Backend>
+    : Backend extends DatabaseType ? MonSQLizeOptions<Backend> & { type: Backend; config: BackendConfigMap[Backend] } : never;
+
+export interface MonSQLizeInstance<Backend extends DatabaseType = 'mongodb'> {
     /**
      * Establish the database connection and return the top-level accessor bundle.
      * @returns Object containing `collection`, `db`, `use` shortcuts and the current instance reference.
      */
     connect(): Promise<{
-        collection: <TSchema = any>(name: string) => Collection<TSchema>;
-        db: (name?: string) => DbAccessor;
+        collection: <TSchema = any>(name: string) => BackendCollection<TSchema, Backend>;
+        db: (name?: string) => BackendDbAccessor<Backend>;
         use: (name: string) => {
-            collection: <TSchema = any>(collectionName: string) => Collection<TSchema>;
+            collection: <TSchema = any>(collectionName: string) => BackendCollection<TSchema, Backend>;
             model: ModelBindingAccessor;
         };
-        instance: MonSQLize;
+        instance: MonSQLize<Backend>;
     }>;
     /**
      * Return the active cache instance (MemoryCache, MultiLevelCache, or a custom CacheLike).
@@ -329,13 +359,13 @@ export interface MonSQLizeInstance {
      * Return a collection accessor for the given collection name.
      * @param name Collection name.
      */
-    collection<TSchema = any>(name: string): Collection<TSchema>;
-    collection(name: string): Collection<any>;
+    collection<TSchema = any>(name: string): BackendCollection<TSchema, Backend>;
+    collection(name: string): BackendCollection<any, Backend>;
     /**
      * Return a database accessor, optionally scoped to a specific database.
      * @param name Target database name; omit to use the default database.
      */
-    db(name?: string): DbAccessor;
+    db(name?: string): BackendDbAccessor<Backend>;
     /**
      * Open a GridFS bucket. The default bucket name is `fs`.
      * Call after `connect()`; otherwise this throws `NOT_CONNECTED`.
@@ -347,7 +377,7 @@ export interface MonSQLizeInstance {
      * @param name Target database name.
      */
     use(name: string): {
-        collection: <TSchema = any>(collectionName: string) => Collection<TSchema>;
+        collection: <TSchema = any>(collectionName: string) => BackendCollection<TSchema, Backend>;
         model: ModelBindingAccessor;
     };
     /**
@@ -355,10 +385,11 @@ export interface MonSQLizeInstance {
      * @param poolName Connection pool name.
      */
     pool(poolName: string): {
-        collection: <TSchema = any>(name: string) => Collection<TSchema>;
+        db: (name?: string) => BackendDbAccessor<Backend>;
+        collection: <TSchema = any>(name: string) => BackendCollection<TSchema, Backend>;
         model: ModelBindingAccessor;
         use: (dbName: string) => {
-            collection: <TSchema = any>(name: string) => Collection<TSchema>;
+            collection: <TSchema = any>(name: string) => BackendCollection<TSchema, Backend>;
             model: ModelBindingAccessor;
         };
     };
@@ -367,8 +398,8 @@ export interface MonSQLizeInstance {
      * @param name Collection name.
      * @param options Optional database scope options.
      */
-    scopedCollection<TSchema = any>(name: string, options?: { database?: string; pool?: string; }): Collection<TSchema>;
-    scopedCollection(name: string, options?: { database?: string; pool?: string; }): Collection<any>;
+    scopedCollection<TSchema = any>(name: string, options?: { database?: string; pool?: string; }): BackendCollection<TSchema, Backend>;
+    scopedCollection(name: string, options?: { database?: string; pool?: string; }): BackendCollection<any, Backend>;
     /**
      * Return a model instance scoped to the given database or connection pool.
      * @param name Model name.
@@ -396,13 +427,13 @@ export interface MonSQLizeInstance {
      * @param options Optional transaction options.
      * @returns The transaction session object.
      */
-    startSession(options?: TransactionOptions): Promise<Transaction>;
+    startSession(options?: BackendTransactionOptions<Backend>): Promise<BackendTransaction<Backend>>;
     /**
      * Execute a callback inside a transaction; commits on success, auto-rolls back on failure.
      * @param callback Async callback that receives the transaction session.
      * @param options Optional transaction options.
      */
-    withTransaction<T>(callback: (transaction: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;
+    withTransaction<T>(callback: (transaction: BackendTransaction<Backend>) => Promise<T>, options?: BackendTransactionOptions<Backend>): Promise<T>;
     /**
      * Execute a callback while holding a legacy monSQLize lock; the lock is released automatically on completion.
      * @deprecated Business locks are retained for compatibility. Prefer application/framework-level locking.
@@ -546,40 +577,42 @@ export interface MonSQLizeInstance {
     runCommand(command: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, unknown>>;
 }
 
-export default class MonSQLize implements MonSQLizeInstance {
-    constructor(options?: MonSQLizeOptions);
+export default class MonSQLize<Backend extends DatabaseType = 'mongodb'> implements MonSQLizeInstance<Backend> {
+    constructor(options: MonSQLizeOptions<Backend> & CorrelatedBackendOptions<Backend>);
+    constructor(...args: Backend extends 'mongodb' ? [options?: MonSQLizeOptions] : never);
     connect(): Promise<{
-        collection: <TSchema = any>(name: string) => Collection<TSchema>;
-        db: (name?: string) => DbAccessor;
+        collection: <TSchema = any>(name: string) => BackendCollection<TSchema, Backend>;
+        db: (name?: string) => BackendDbAccessor<Backend>;
         use: (name: string) => {
-            collection: <TSchema = any>(collectionName: string) => Collection<TSchema>;
+            collection: <TSchema = any>(collectionName: string) => BackendCollection<TSchema, Backend>;
             model: ModelBindingAccessor;
         };
-        instance: MonSQLize;
+        instance: MonSQLize<Backend>;
     }>;
     getCache(): CacheLike;
     getDefaults(): Record<string, unknown>;
     close(): Promise<void>;
     health(): Promise<HealthView>;
-    collection<TSchema = any>(name: string): Collection<TSchema>;
-    collection(name: string): Collection<any>;
-    db(name?: string): DbAccessor;
+    collection<TSchema = any>(name: string): BackendCollection<TSchema, Backend>;
+    collection(name: string): BackendCollection<any, Backend>;
+    db(name?: string): BackendDbAccessor<Backend>;
     /** @since v3.5.0 */
     gridfs(bucketName?: string, opts?: GridFSBucketOpenOptions): MonSQLizeGridFSBucket;
     use(name: string): {
-        collection: <TSchema = any>(collectionName: string) => Collection<TSchema>;
+        collection: <TSchema = any>(collectionName: string) => BackendCollection<TSchema, Backend>;
         model: ModelBindingAccessor;
     };
     pool(poolName: string): {
-        collection: <TSchema = any>(name: string) => Collection<TSchema>;
+        db: (name?: string) => BackendDbAccessor<Backend>;
+        collection: <TSchema = any>(name: string) => BackendCollection<TSchema, Backend>;
         model: ModelBindingAccessor;
         use: (dbName: string) => {
-            collection: <TSchema = any>(name: string) => Collection<TSchema>;
+            collection: <TSchema = any>(name: string) => BackendCollection<TSchema, Backend>;
             model: ModelBindingAccessor;
         };
     };
-    scopedCollection<TSchema = any>(name: string, options?: { database?: string; pool?: string; }): Collection<TSchema>;
-    scopedCollection(name: string, options?: { database?: string; pool?: string; }): Collection<any>;
+    scopedCollection<TSchema = any>(name: string, options?: { database?: string; pool?: string; }): BackendCollection<TSchema, Backend>;
+    scopedCollection(name: string, options?: { database?: string; pool?: string; }): BackendCollection<any, Backend>;
     /** @since v3.3.0 */
     scopedModel<TDocument>(descriptor: ModelDescriptor<string, TDocument>, options?: { database?: string; pool?: string; }): ModelInstance<TDocument>;
     scopedModel<TDocument = any>(name: string, options?: { database?: string; pool?: string; }): ModelInstance<TDocument>;
@@ -589,8 +622,8 @@ export default class MonSQLize implements MonSQLizeInstance {
     model<TDocument = any>(name: string): ModelInstance<TDocument>;
     model(name: string): ModelInstance<any>;
     ensureModelIndexes(options?: ModelEnsureAllIndexesOptions): Promise<ModelIndexEnsureSummary>;
-    startSession(options?: TransactionOptions): Promise<Transaction>;
-    withTransaction<T>(callback: (transaction: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;
+    startSession(options?: BackendTransactionOptions<Backend>): Promise<BackendTransaction<Backend>>;
+    withTransaction<T>(callback: (transaction: BackendTransaction<Backend>) => Promise<T>, options?: BackendTransactionOptions<Backend>): Promise<T>;
     /** @deprecated Business locks are retained for compatibility. Prefer application/framework-level locking. */
     withLock<T>(key: string, callback: () => Promise<T>, options?: LockOptions): Promise<T>;
     /** @deprecated Business locks are retained for compatibility. Prefer application/framework-level locking. */

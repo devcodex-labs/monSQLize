@@ -1,4 +1,6 @@
 import type { ChangeStream, Document, FindOptions as MongoFindOptions, Sort } from 'mongodb'; import type { SearchIndexManagement } from './search-index';
+import type { BackendDbSQLSurface, BackendOperationOptions, BackendProjection } from './sql';
+import type { DatabaseType } from './monsqlize';
 import type {
     MetaOptions,
     VectorSearchHit,
@@ -300,7 +302,7 @@ export type CursorValueType = 'date' | 'objectId' | 'string' | 'number' | 'boole
 
 export type CursorValueNormalizer = (field: string, value: unknown) => unknown;
 
-export interface FindPageOptions<TSchema = any> {
+export interface FindPageOptions<TSchema = any, Backend extends DatabaseType = 'mongodb'> {
     query?: Document;
     page?: number;
     limit?: number;
@@ -323,7 +325,7 @@ export interface FindPageOptions<TSchema = any> {
     cursorValueNormalizer?: CursorValueNormalizer;
     /** Stable strategy identity and version. A per-query normalizer needs its own explicit version. */
     cursorValueNormalizerVersion?: string;
-    options?: MongoFindOptions;
+    options?: BackendOperationOptions<Backend, MongoFindOptions>;
     /** Cursor-walking bookmark jump configuration */
     jump?: JumpOptions;
     /** Offset-based fallback for small page ranges */
@@ -685,9 +687,9 @@ export interface AdminAccessor {
     stats(options?: { scale?: number; }): Promise<DbStatsView>;
 }
 
-export interface Collection<TSchema = any> extends SearchIndexManagement {
+export interface Collection<TSchema = any, Backend extends DatabaseType = 'mongodb'> extends SearchIndexManagement {
     /** Returns the namespace descriptor (iid, db, collection) for this collection. */
-    getNamespace(): { iid: string; type: 'mongodb'; db: string; collection: string; pool?: string; };
+    getNamespace(): { iid: string; type: Backend; db: string; collection: string; pool?: string; };
     /** Returns the underlying native MongoDB Collection object. */
     raw(): unknown;
     /**
@@ -696,31 +698,31 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @param options - MongoDB FindOptions.
      * @returns The matched document, or null when not found.
      */
-    findOne(query: unknown | undefined, options: QueryMetaOption): Promise<ResultWithMeta<TSchema | null>>;
-    findOne(query?: unknown, options?: unknown): Promise<TSchema | null>;
+    findOne(query: unknown | undefined, options: BackendOperationOptions<Backend, QueryMetaOption>): Promise<ResultWithMeta<TSchema | null>>;
+    findOne(query?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<TSchema | null>;
     /**
      * Returns a chainable cursor over documents matching the query.
      * @param query - MongoDB filter query.
      * @param options - MongoDB FindOptions.
      * @returns A chainable FindChain that resolves to an array.
      */
-    find(query: unknown | undefined, options: QueryMetaOption): FindChain<TSchema, ResultWithMeta<TSchema[]>>;
-    find(query: unknown | undefined, projection: unknown, options?: unknown): FindChain<TSchema>;
-    find(query?: unknown, options?: unknown): FindChain<TSchema>;
+    find(query: unknown | undefined, options: BackendOperationOptions<Backend, QueryMetaOption>): FindChain<TSchema, ResultWithMeta<TSchema[]>>;
+    find(query: unknown | undefined, projection: unknown, options: BackendOperationOptions<Backend, unknown> | undefined): FindChain<TSchema>;
+    find(query?: unknown, options?: BackendOperationOptions<Backend, unknown> | BackendProjection<Backend>): FindChain<TSchema>;
     /**
      * Finds a single document by its `_id` value.
      * @param id - The `_id` value to look up.
      * @param options - MongoDB FindOptions.
      * @returns The matched document, or null when not found.
      */
-    findOneById(id: unknown, options?: unknown): Promise<TSchema | null>;
+    findOneById(id: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<TSchema | null>;
     /**
      * Fetches multiple documents by their `_id` values in a single query.
      * @param ids - Array of `_id` values to look up.
      * @param options - MongoDB FindOptions.
      * @returns Array of matched documents (order not guaranteed).
      */
-    findByIds(ids: unknown[], options?: unknown): Promise<TSchema[]>;
+    findByIds(ids: unknown[], options?: BackendOperationOptions<Backend, unknown>): Promise<TSchema[]>;
     /**
      * Finds documents matching the query and returns both the data array and
      * the total count unaffected by limit/skip.
@@ -728,29 +730,29 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @param options - MongoDB FindOptions.
      * @returns Object with `data` array and `total` count.
      */
-    findAndCount(query?: unknown, options?: unknown): Promise<FindAndCountResult<TSchema>>;
+    findAndCount(query?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<FindAndCountResult<TSchema>>;
     /**
      * Returns a Node.js ReadableStream of documents matching the query.
      * @param query - MongoDB filter query.
      * @param options - StreamOptions (projection, sort, limit, batchSize, …).
      * @returns Readable object-mode stream emitting one document per chunk.
      */
-    stream(query?: unknown, options?: unknown): NodeJS.ReadableStream;
+    stream(query?: unknown, options?: BackendOperationOptions<Backend, unknown>): NodeJS.ReadableStream;
     /**
      * Returns the MongoDB query execution plan without running the full query.
      * @param query - MongoDB filter query.
      * @param options - ExplainOptions including verbosity level.
      * @returns Raw explain output from MongoDB.
      */
-    explain(query?: unknown, options?: unknown): Promise<unknown>;
+    explain(query?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<unknown>;
     /**
      * Counts documents matching the query.
      * @param query - MongoDB filter query.
      * @param options - MongoDB CountDocumentsOptions.
      * @returns Number of matched documents.
      */
-    count(query: unknown | undefined, options: QueryMetaOption): Promise<ResultWithMeta<number>>;
-    count(query?: unknown, options?: unknown): Promise<number>;
+    count(query: unknown | undefined, options: BackendOperationOptions<Backend, QueryMetaOption>): Promise<ResultWithMeta<number>>;
+    count(query?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<number>;
     /**
      * Inserts a single document into the collection.
      * @param document - Document to insert.
@@ -758,7 +760,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns Acknowledged result with the inserted `_id`.
      * @since v1.0.0
      */
-    insertOne(document?: unknown, options?: unknown): Promise<InsertOneResult>;
+    insertOne(document?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<InsertOneResult>;
     /**
      * Inserts multiple documents into the collection in a single operation.
      * @param documents - Array of documents to insert.
@@ -766,7 +768,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns Acknowledged result with inserted count and `_id` map.
      * @since v1.0.0
      */
-    insertMany(documents?: unknown[], options?: unknown): Promise<InsertManyResult>;
+    insertMany(documents?: unknown[], options?: BackendOperationOptions<Backend, unknown>): Promise<InsertManyResult>;
     /**
      * Updates the first document matching the filter.
      * @param filter - MongoDB filter query.
@@ -775,7 +777,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns Update result with matched/modified counts.
      * @since v1.0.0
      */
-    updateOne(filter?: unknown, update?: unknown, options?: unknown): Promise<UpdateResult>;
+    updateOne(filter?: unknown, update?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<UpdateResult>;
     /**
      * Updates all documents matching the filter.
      * @param filter - MongoDB filter query.
@@ -784,7 +786,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns Update result with matched/modified counts.
      * @since v1.0.0
      */
-    updateMany(filter?: unknown, update?: unknown, options?: unknown): Promise<UpdateResult>;
+    updateMany(filter?: unknown, update?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<UpdateResult>;
     /**
      * Replaces the first document matching the filter with a new document.
      * @param filter - MongoDB filter query.
@@ -793,7 +795,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns Update result indicating match and modification.
      * @since v1.0.0
      */
-    replaceOne(filter?: unknown, replacement?: unknown, options?: unknown): Promise<UpdateResult>;
+    replaceOne(filter?: unknown, replacement?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<UpdateResult>;
     /**
      * Atomically finds the first matching document, replaces it, and returns a document.
      * @param filter - MongoDB filter query.
@@ -802,7 +804,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns The document before or after replacement, or null when not found.
      * @since v1.0.0
      */
-    findOneAndReplace(filter?: unknown, replacement?: unknown, options?: unknown): Promise<TSchema | null>;
+    findOneAndReplace(filter?: unknown, replacement?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<TSchema | null>;
     /**
      * Atomically finds the first matching document, applies an update, and returns a document.
      * @param filter - MongoDB filter query.
@@ -811,7 +813,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns The document before or after the update, or null when not found.
      * @since v1.0.0
      */
-    findOneAndUpdate(filter?: unknown, update?: unknown, options?: unknown): Promise<TSchema | null>;
+    findOneAndUpdate(filter?: unknown, update?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<TSchema | null>;
     /**
      * Atomically finds the first matching document, deletes it, and returns it.
      * @param filter - MongoDB filter query.
@@ -819,7 +821,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns The deleted document, or null when not found.
      * @since v1.0.0
      */
-    findOneAndDelete(filter?: unknown, options?: unknown): Promise<TSchema | null>;
+    findOneAndDelete(filter?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<TSchema | null>;
     /**
      * Updates the first matching document or inserts it when no match exists.
      * @param filter - MongoDB filter query.
@@ -828,7 +830,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns Update result; `upsertedId` is set when a new document was inserted.
      * @since v1.0.0
      */
-    upsertOne(filter?: unknown, update?: unknown, options?: unknown): Promise<UpdateResult>;
+    upsertOne(filter?: unknown, update?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<UpdateResult>;
     /**
      * Deletes the first document matching the filter.
      * @param filter - MongoDB filter query.
@@ -836,7 +838,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns Delete result with the deleted document count.
      * @since v1.0.0
      */
-    deleteOne(filter?: unknown, options?: unknown): Promise<DeleteResult>;
+    deleteOne(filter?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<DeleteResult>;
     /**
      * Deletes all documents matching the filter.
      * @param filter - MongoDB filter query.
@@ -844,7 +846,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns Delete result with the total deleted count.
      * @since v1.0.0
      */
-    deleteMany(filter?: unknown, options?: unknown): Promise<DeleteResult>;
+    deleteMany(filter?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<DeleteResult>;
     /**
      * Inserts a large document array in configurable batches with progress and retry support.
      * @param documents - Documents to insert.
@@ -852,7 +854,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns Aggregated insert result across all batches.
      * @since v1.2.0
      */
-    insertBatch(documents?: unknown[], options?: unknown): Promise<InsertBatchResult>;
+    insertBatch(documents?: unknown[], options?: BackendOperationOptions<Backend, unknown>): Promise<InsertBatchResult>;
     /**
      * Updates matched documents in configurable batches, walking via a cursor.
      * @param filter - MongoDB filter query.
@@ -861,7 +863,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns Aggregated update result across all batches.
      * @since v1.2.0
      */
-    updateBatch(filter?: unknown, update?: unknown, options?: unknown): Promise<UpdateBatchResult>;
+    updateBatch(filter?: unknown, update?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<UpdateBatchResult>;
     /**
      * Deletes matched documents in configurable batches.
      * @param filter - MongoDB filter query.
@@ -869,7 +871,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns Aggregated delete result across all batches.
      * @since v1.2.0
      */
-    deleteBatch(filter?: unknown, options?: unknown): Promise<DeleteBatchResult>;
+    deleteBatch(filter?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<DeleteBatchResult>;
     /**
      * Atomically increments a numeric field on the first matching document.
      * @param filter - MongoDB filter query.
@@ -879,7 +881,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns Result containing matched/modified counts and the returned document value.
      * @since v1.1.0
      */
-    incrementOne(filter?: unknown, field?: string | Record<string, number>, incrementOrOptions?: unknown, maybeOptions?: unknown): Promise<IncrementOneResult<TSchema>>;
+    incrementOne(filter?: unknown, field?: string | Record<string, number>, incrementOrOptions?: Backend extends 'mongodb' ? unknown : number | BackendOperationOptions<Backend>, maybeOptions?: BackendOperationOptions<Backend>): Promise<IncrementOneResult<TSchema>>;
     /**
      * Creates a single index on the collection.
      * @param keys - Index key specification.
@@ -887,7 +889,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns Object containing the created index name.
      * @since v1.0.0
      */
-    createIndex(keys: unknown, options?: unknown): Promise<IndexCreateResult>;
+    createIndex(keys: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<IndexCreateResult>;
     /**
      * Creates multiple indexes on the collection in one operation.
      * @param specs - Array of index specifications (each must include a `key` field).
@@ -921,34 +923,34 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @param options - MongoDB DistinctOptions.
      * @returns Array of unique field values.
      */
-    distinct(key: string, query: unknown | undefined, options: QueryMetaOption): Promise<ResultWithMeta<unknown[]>>;
-    distinct(key: string, query?: unknown, options?: unknown): Promise<unknown[]>;
+    distinct(key: string, query: unknown | undefined, options: BackendOperationOptions<Backend, QueryMetaOption>): Promise<ResultWithMeta<unknown[]>>;
+    distinct(key: string, query?: unknown, options?: BackendOperationOptions<Backend, unknown>): Promise<unknown[]>;
     /**
      * Builds and executes an aggregation pipeline, returning a chainable object.
      * @param pipeline - Array of aggregation stage documents.
      * @param options - MongoDB AggregateOptions.
      * @returns AggregateChain that resolves to the result array.
     */
-    aggregate<TResult = unknown>(pipeline: unknown[] | undefined, options: QueryMetaOption): AggregateChain<TResult, ResultWithMeta<TResult[]>>;
-    aggregate<TResult = unknown>(pipeline?: unknown[], options?: unknown): AggregateChain<TResult>;
+    aggregate<TResult = unknown>(pipeline: unknown[] | undefined, options: BackendOperationOptions<Backend, QueryMetaOption>): AggregateChain<TResult, ResultWithMeta<TResult[]>>;
+    aggregate<TResult = unknown>(pipeline?: unknown[], options?: BackendOperationOptions<Backend, unknown>): AggregateChain<TResult>;
     /**
      * Searches a MongoDB Vector Search index and returns each document with its score.
      * Requires a compatible MongoDB deployment and a pre-created Vector Search index.
      */
-    vectorSearch<TDocument = TSchema>(options: VectorSearchOptions): Promise<Array<VectorSearchHit<TDocument>>>;
+    vectorSearch<TDocument = TSchema>(options: BackendOperationOptions<Backend, VectorSearchOptions>): Promise<Array<VectorSearchHit<TDocument>>>;
     /** Stream mode: returns a readable stream of page documents when `stream: true`. */
-    findPage(options: FindPageOptions<TSchema> & { stream: true }): NodeJS.ReadableStream;
+    findPage(options: BackendOperationOptions<Backend, FindPageOptions<TSchema, Backend> & { stream: true }>): NodeJS.ReadableStream;
     /** Sync totals mode guarantees `totals.total` and `totals.totalPages` are immediately available. */
-    findPage(options: FindPageOptions<TSchema> & { totals: { mode: 'sync'; } & Record<string, unknown> }): Promise<Omit<FindPageResult<TSchema>, 'totals'> & { totals: LegacySyncTotalsInfo<TSchema> }>;
+    findPage(options: BackendOperationOptions<Backend, FindPageOptions<TSchema, Backend> & { totals: { mode: 'sync'; } & Record<string, unknown> }>): Promise<Omit<FindPageResult<TSchema>, 'totals'> & { totals: LegacySyncTotalsInfo<TSchema> }>;
     /** Returns a cursor-based paginated result set. */
-    findPage(options?: FindPageOptions<TSchema>): Promise<FindPageResult<TSchema>>;
+    findPage(options?: BackendOperationOptions<Backend, FindPageOptions<TSchema, Backend>>): Promise<FindPageResult<TSchema>>;
     /**
      * Opens a MongoDB change stream to listen for collection-level change events.
      * @param pipeline - Optional aggregation pipeline to filter/transform events.
      * @param options - MongoDB ChangeStreamOptions.
      * @returns A ChangeStream instance emitting change event documents.
      */
-    watch(pipeline?: unknown[], options?: unknown): ChangeStream;
+    watch(pipeline?: unknown[], options?: BackendOperationOptions<Backend, unknown>): ChangeStream;
     /**
      * Manually invalidates cached query results for the specified operation type.
      * @param op - Operation whose cache entries to clear; omit to clear all.
@@ -969,7 +971,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * @returns True when the collection was created successfully.
      * @since v1.3.0
      */
-    createCollection(name?: string, options?: Record<string, unknown>): Promise<boolean>;
+    createCollection(name?: string, options?: BackendOperationOptions<Backend, Record<string, unknown>>): Promise<boolean>;
     /**
      * Creates a MongoDB view backed by an aggregation pipeline over a source collection.
      * @param name - Name of the view to create.
@@ -989,7 +991,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      * Sets the JSON Schema validator and optional validation settings.
      * @since v1.3.0
      */
-    setValidator(validator: unknown, options?: { validationLevel?: string; validationAction?: string }): Promise<{ ok: number; collection: string }>;
+    setValidator(validator: unknown, options?: BackendOperationOptions<Backend, { validationLevel?: string; validationAction?: string }>): Promise<{ ok: number; collection: string }>;
     /** Sets the collection validation level. @since v1.3.0 */
     setValidationLevel(level: 'off' | 'moderate' | 'strict' | string): Promise<{ ok: number; validationLevel: string }>;
     /** Sets the collection validation action. @since v1.3.0 */
@@ -997,16 +999,16 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
     /** Reads the current collection validator and validation settings. @since v1.3.0 */
     getValidator(): Promise<{ validator: Record<string, unknown> | null; validationLevel: string; validationAction: string }>;
     /** Returns collection storage and index statistics. @since v1.3.0 */
-    stats(options?: { scale?: number }): Promise<{ ns: string; count: number; size: number; storageSize: number; totalIndexSize: number; nindexes: number; avgObjSize?: number; scaleFactor?: number }>;
+    stats(options?: BackendOperationOptions<Backend, { scale?: number }>): Promise<{ ns: string; count: number; size: number; storageSize: number; totalIndexSize: number; nindexes: number; avgObjSize?: number; scaleFactor?: number }>;
     /** Renames the collection, optionally dropping an existing target. @since v1.3.0 */
-    renameCollection(newName: string, options?: { dropTarget?: boolean }): Promise<{ renamed: boolean; from: string; to: string }>;
+    renameCollection(newName: string, options?: BackendOperationOptions<Backend, { dropTarget?: boolean }>): Promise<{ renamed: boolean; from: string; to: string }>;
     /** Runs a `collMod` command against the collection. @since v1.3.0 */
     collMod(modifications: Record<string, unknown>): Promise<Record<string, unknown>>;
     /** Converts the collection to capped storage. @since v1.3.0 */
-    convertToCapped(size: number, options?: { max?: number }): Promise<{ ok: number; collection: string; capped: boolean; size: number }>;
+    convertToCapped(size: number, options?: BackendOperationOptions<Backend, { max?: number }>): Promise<{ ok: number; collection: string; capped: boolean; size: number }>;
 }
 
-export interface DbAccessor {
+export interface DbAccessor extends BackendDbSQLSurface<'mongodb'> {
     /**
      * Returns a typed Collection accessor for the named collection.
      * @param name - MongoDB collection name.

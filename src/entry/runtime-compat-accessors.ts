@@ -12,6 +12,7 @@
 
 import {
     MongoCollectionAccessor as CollectionFacade,
+    MongoDbAccessor as DbFacade,
 } from '../adapters/mongodb/common/accessors';
 import { MemoryCache } from '../capabilities/cache';
 import { ErrorCodes, createError } from '../core/errors';
@@ -37,6 +38,7 @@ export type RuntimeDbInstanceLike = {
  * Created by `createPoolScope` and exposed externally via the `pool(name)` method.
  */
 export type RuntimePoolScope = {
+    db: (name?: string) => DbFacade;
     collection: (name: string) => CollectionFacade;
     model: <TDocument = Record<string, unknown>>(
         model: string | ModelDescriptor<string, TDocument>,
@@ -144,8 +146,9 @@ export function assertCompatPoolExists(poolManager: Record<string, unknown>, poo
  * Create a scoped accessor object for the named pool.
  * The returned object supports `collection` / `model` / `use` operations within that pool.
  */
-export function createPoolScope(runtime: RuntimePoolScopeHost, poolName: string): RuntimePoolScope {
+export function createPoolScope(runtime: RuntimePoolScopeHost, poolName: string, database: (name?: string) => DbFacade): RuntimePoolScope {
     return {
+        db: database,
         collection: (name: string) => runtime.scopedCollection(name, { pool: poolName }),
         model: <TDocument = Record<string, unknown>>(model: string | ModelDescriptor<string, TDocument>) => runtime.scopedModel<TDocument>(model, { pool: poolName }),
         use: (dbName: string) => ({

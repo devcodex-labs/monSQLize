@@ -53,6 +53,34 @@ export const ErrorCodes = {
     INVALID_CONFIG: 'INVALID_CONFIG',
     OPERATION_TIMEOUT: 'OPERATION_TIMEOUT',
     UNSUPPORTED_DATABASE: 'UNSUPPORTED_DATABASE',
+    UNSUPPORTED_OPERATION: 'UNSUPPORTED_OPERATION',
+    /** Shared SQL adapters and native companion failures. */
+    CONNECTION_IN_USE: 'CONNECTION_IN_USE',
+    CODEC_VERSION_UNSUPPORTED: 'CODEC_VERSION_UNSUPPORTED',
+    EXTENSION_MISMATCH: 'EXTENSION_MISMATCH',
+    EXTENSION_UNAVAILABLE: 'EXTENSION_UNAVAILABLE',
+    FILE_IDENTITY_COLLISION: 'FILE_IDENTITY_COLLISION',
+    MAPPING_INVALID: 'MAPPING_INVALID',
+    MAPPING_STALE: 'MAPPING_STALE',
+    OPERATION_CANCELLED: 'OPERATION_CANCELLED',
+    RESOURCE_LIMIT: 'RESOURCE_LIMIT',
+    SQL_BINDING_INVALID: 'SQL_BINDING_INVALID',
+    SQL_OPERATION_FORBIDDEN: 'SQL_OPERATION_FORBIDDEN',
+    SQL_POLICY_UNRESOLVED: 'SQL_POLICY_UNRESOLVED',
+    ATOMICITY_UNAVAILABLE: 'ATOMICITY_UNAVAILABLE',
+    SQL_RESULT_AMBIGUOUS: 'SQL_RESULT_AMBIGUOUS',
+    STATEMENT_BUSY: 'STATEMENT_BUSY',
+    STATEMENT_CLOSED: 'STATEMENT_CLOSED',
+    STATEMENT_STALE: 'STATEMENT_STALE',
+    TRANSACTION_STATE_INVALID: 'TRANSACTION_STATE_INVALID',
+    COMMIT_OUTCOME_UNKNOWN: 'COMMIT_OUTCOME_UNKNOWN',
+    SQLITE_DRIVER_UNAVAILABLE: 'SQLITE_DRIVER_UNAVAILABLE',
+    POSTGRESQL_DRIVER_UNAVAILABLE: 'POSTGRESQL_DRIVER_UNAVAILABLE',
+    MYSQL_DRIVER_UNAVAILABLE: 'MYSQL_DRIVER_UNAVAILABLE',
+    SQLITE_READONLY: 'SQLITE_READONLY',
+    TRANSACTION_SCOPE_MISMATCH: 'TRANSACTION_SCOPE_MISMATCH',
+    VALUE_DECODE_FAILED: 'VALUE_DECODE_FAILED',
+    VALUE_ENCODE_FAILED: 'VALUE_ENCODE_FAILED',
     /** v1 compat: insertOne requires a non-null, non-array object document */
     DOCUMENT_REQUIRED: 'DOCUMENT_REQUIRED',
     /** v1 compat: MongoDB duplicate key (error code 11000) */
@@ -116,13 +144,15 @@ export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];
  * Creates a standard error object.
  * @since v1.3.0
  */
+export function createError(code: ErrorCode | string, message: string, details?: unknown[], cause?: Error): MonSQLizeError;
+export function createError<Details>(code: ErrorCode | string, message: string, details: Details, cause?: Error): MonSQLizeError<Details>;
 export function createError(
     code: ErrorCode | string,
     message: string,
-    details?: unknown[],
+    details?: unknown,
     cause?: Error,
-): MonSQLizeError {
-    const error = new Error(message) as MonSQLizeError;
+): MonSQLizeError<unknown> {
+    const error = new Error(message) as MonSQLizeError<unknown>;
     error.code = code;
     if (details !== undefined) {
         error.details = details;
