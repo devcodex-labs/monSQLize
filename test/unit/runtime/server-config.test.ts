@@ -4,6 +4,30 @@ import { test } from 'node:test';
 import { normalizePostgreSQLConfig } from '../../../src/adapters/postgresql/config';
 import { normalizeMySQLConfig } from '../../../src/adapters/mysql/config';
 
+test('PostgreSQL separates native whitespace names from logical aliases',()=>{
+    const endpoint={host:'localhost',database:'   ',user:' ',tls:{mode:'disable' as const}};
+    const config=normalizePostgreSQLConfig({source:{endpoint},schema:'  ',databases:{other:{source:{endpoint},schema:'    '}}},'app');
+    assert.ok(config.source.endpoint);assert.equal(config.source.endpoint.database,'   ');assert.equal(config.source.endpoint.user,' ');
+    assert.equal(config.schema,'  ');assert.equal(config.databases!.other!.schema,'    ');
+    assert.throws(()=>normalizePostgreSQLConfig({source:{endpoint}},' '),{code:'INVALID_CONFIG'});
+    assert.equal(normalizePostgreSQLConfig({source:{endpoint}}).source.endpoint!.database,'   ');
+});
+
+test('PostgreSQL physical names preserve quoting but reject truncation and UTF-8 replacement before admission',()=>{
+    const endpoint={host:'localhost',database:'shop',user:'app'};
+    for(const invalid of ['', 'x'.repeat(64), '\ud800', 'bad\0name']){
+        for(const field of ['database','user'])assert.throws(()=>normalizePostgreSQLConfig({source:{endpoint:{...endpoint,[field]:invalid}}},'app'),{code:'INVALID_CONFIG'});
+        assert.throws(()=>normalizePostgreSQLConfig({source:{endpoint},schema:invalid},'app'),{code:'INVALID_CONFIG'});
+    }
+    assert.throws(()=>normalizePostgreSQLConfig({source:{endpoint},schema:null},'app'),{code:'INVALID_CONFIG'});
+    const actual=normalizePostgreSQLConfig({source:{endpoint},schema:'\t \n',capture:{publication:' '}},'app');
+    assert.equal(actual.schema,'\t \n');assert.equal(actual.capture!.publication,' ');
+    for(const valid of ['x'.repeat(63),'\ufffd','quoted"name','\ud83d\ude00'.repeat(15)+'abc'])assert.equal(normalizePostgreSQLConfig({source:{endpoint},schema:valid},'app').schema,valid);
+    assert.throws(()=>normalizePostgreSQLConfig({source:{endpoint},schema:'\ud83d\ude00'.repeat(16)},'app'),{code:'INVALID_CONFIG'});
+    const physical={...endpoint,database:' '};assert.ok(normalizePostgreSQLConfig({source:{endpoint:physical},mappings:{'[" ","items"]':{mode:'document'}}}).mappings);
+    assert.throws(()=>normalizePostgreSQLConfig({source:{endpoint:physical},mappings:{'[" ","items"]':{mode:'document'}}},'app'),{code:'INVALID_CONFIG'});
+});
+
 for (const profile of [
     { backend: 'postgresql', normalize: normalizePostgreSQLConfig, port: 5432 },
     { backend: 'mysql', normalize: normalizeMySQLConfig, port: 3306 },

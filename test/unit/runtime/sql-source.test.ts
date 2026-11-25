@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { SqlSource } from '../../../src/core/runtime/sql-source';
+import { SqlSource, beforeSqlUnitReturn, bindSqlUnitCleanupContext, invalidateSqlUnit } from '../../../src/core/runtime/sql-source';
 import type { SourceBinding } from '../../../src/core/runtime/ports';
 import type { SqlExecutionContext, SqlPhysicalOperations } from '../../../src/core/runtime/sql-port';
+import {unusableSqlConnection} from '../../../src/core/runtime/sql-port';
 
 function barrier() {
     let release!: () => void;
@@ -25,6 +26,95 @@ function fixture(overrides: Partial<SqlPhysicalOperations> = {}) {
     return { source, calls, context, raw };
 }
 
+test('private return restoration runs after physical rollback and before the next unit', async () => {
+    const f = fixture(), unit = await f.source.acquire(f.context), foreign = fixture(); let restored = false;
+    await unit.begin(f.context);
+    assert.throws(() => beforeSqlUnitReturn(f.source, {} as typeof unit, () => {}), {code: 'INVALID_OPERATION'});
+    assert.throws(() => beforeSqlUnitReturn(foreign.source, unit, () => {}), {code: 'TRANSACTION_SCOPE_MISMATCH'});
+    beforeSqlUnitReturn(f.source, unit, () => { assert.deepEqual(f.calls, ['begin', 'rollback']); restored = true; });
+    const next = f.source.acquire(f.context).then(value => { assert.equal(restored, true); return value; });
+    const releasing = unit.release();
+    assert.throws(() => beforeSqlUnitReturn(f.source, unit, () => {}), {code: 'CONNECTION_CLOSED'});
+    await releasing; await (await next).release(); await f.source.close(); await foreign.source.close();
+});
+
+test('failed return restoration preserves known rollback and rejects queued successors', async () => {
+    const f = fixture(), unit = await f.source.acquire(f.context), primary = new Error('local restore failed'); const calls: number[] = [];
+    await unit.begin(f.context);
+    beforeSqlUnitReturn(f.source, unit, () => { calls.push(1); throw primary; });
+    beforeSqlUnitReturn(f.source, unit, () => { calls.push(2); });
+    const rejected = assert.rejects(f.source.acquire(f.context), {code: 'CONNECTION_CLOSED'});
+    await assert.rejects(unit.release(), error => error === primary); await rejected;
+    assert.equal(unit.transactionState, 'idle'); assert.deepEqual(calls, [1, 2]);
+    await f.source.close(); assert.deepEqual(f.calls, ['begin', 'rollback', 'dispose:quarantine']);
+});
+
+test('asynchronous return restoration is refused and never admits a successor', async () => {
+    const f = fixture(), unit = await f.source.acquire(f.context);
+    beforeSqlUnitReturn(f.source, unit, async () => { throw new Error('asynchronous restore failed'); });
+    await assert.rejects(unit.release(), {code: 'INVALID_OPERATION'});
+    await assert.rejects(f.source.acquire(f.context), {code: 'CONNECTION_CLOSED'}); await f.source.close();
+});
+
+test('a rejected commit still uses physical rollback and the return hook before reuse', async () => {
+    const primary = Object.assign(new Error('commit was not dispatched'), {context: {outcome: 'not-started'}});
+    const f = fixture({async commit() { throw primary; }}), unit = await f.source.acquire(f.context); let restored = false;
+    await unit.begin(f.context); beforeSqlUnitReturn(f.source, unit, () => { restored = true; });
+    await assert.rejects(unit.commit(f.context), error => error === primary);
+    await assert.rejects(unit.rollback(f.context), {code: 'INVALID_OPERATION'});
+    const next = f.source.acquire(f.context).then(value => { assert.equal(restored, true); return value; });
+    await unit.release(); await (await next).release(); await f.source.close();
+    assert.deepEqual(f.calls, ['begin', 'rollback', 'dispose:clean']);
+});
+
+test('cleanup bindings authenticate the unit and an old disposer cannot remove a new binding of the same getter', async () => {
+    const f = fixture(), foreign = fixture(), unit = await f.source.acquire(f.context); let calls = 0;
+    const context = () => { calls++; return f.context; };
+    assert.throws(() => bindSqlUnitCleanupContext(f.source, {} as typeof unit, context), {code: 'INVALID_OPERATION'});
+    assert.throws(() => bindSqlUnitCleanupContext(foreign.source, unit, context), {code: 'TRANSACTION_SCOPE_MISMATCH'});
+    const previous = bindSqlUnitCleanupContext(f.source, unit, context); previous();
+    bindSqlUnitCleanupContext(f.source, unit, context); previous();
+    await unit.begin(f.context); await unit.release(); assert.equal(calls, 1);
+    await f.source.close(); await foreign.source.close();
+});
+
+test('a foreign cleanup context quarantines before physical rollback and grants no rollback evidence', async () => {
+    const f = fixture(), foreign = fixture(), unit = await f.source.acquire(f.context); let evidence: unknown;
+    bindSqlUnitCleanupContext(f.source, unit, () => foreign.context);
+    beforeSqlUnitReturn(f.source, unit, fact => { evidence = fact.rollback; });
+    await unit.begin(f.context); await assert.rejects(unit.release(), {code: 'TRANSACTION_SCOPE_MISMATCH'});
+    assert.equal(evidence, 'unknown'); assert.equal(unit.transactionState, 'unknown');
+    await assert.rejects(f.source.acquire(f.context), {code: 'CONNECTION_CLOSED'});
+    await f.source.close(); await foreign.source.close(); assert.deepEqual(f.calls, ['begin', 'dispose:quarantine']);
+});
+
+for (const invalid of [null, undefined]) test('a bound ' + invalid + ' cleanup result cannot fall back to a renewed allowance', async () => {
+    const f = fixture(), unit = await f.source.acquire(f.context); let evidence: unknown;
+    bindSqlUnitCleanupContext(f.source, unit, () => invalid as unknown as SqlExecutionContext);
+    beforeSqlUnitReturn(f.source, unit, fact => { evidence = fact.rollback; });
+    await unit.begin(f.context); await assert.rejects(unit.release(), {code: 'TRANSACTION_SCOPE_MISMATCH'});
+    assert.equal(evidence, 'unknown'); assert.equal(unit.transactionState, 'unknown');
+    await f.source.close(); assert.deepEqual(f.calls, ['begin', 'dispose:quarantine']);
+});
+
+test('physical quarantine authenticates the exact source and unit and dispatches no recovery SQL', async () => {
+    const a = fixture(), b = fixture(), unit = await a.source.acquire(a.context); await unit.begin(a.context);
+    assert.throws(() => invalidateSqlUnit(a.source, {} as typeof unit), {code: 'INVALID_OPERATION'});
+    assert.throws(() => invalidateSqlUnit(b.source, unit), {code: 'TRANSACTION_SCOPE_MISMATCH'});
+    assert.equal(unit.transactionState, 'active');
+    invalidateSqlUnit(a.source, unit); assert.equal(unit.transactionState, 'unknown');
+    await assert.rejects(unit.execute(a.context, {text: 'must-not-run', bindings: []}), {code: 'CONNECTION_CLOSED'});
+    await unit.release(); await a.source.close(); await b.source.close();
+    assert.deepEqual(a.calls, ['begin', 'dispose:quarantine']);
+});
+
+for (const terminal of ['commit', 'rollback'] as const) test('quarantine preserves already confirmed idle after ' + terminal, async () => {
+    const f = fixture(), unit = await f.source.acquire(f.context); await unit.begin(f.context); await unit[terminal](f.context);
+    invalidateSqlUnit(f.source, unit); assert.equal(unit.transactionState, 'idle'); await unit.release();
+    await assert.rejects(f.source.acquire(f.context), {code: 'CONNECTION_CLOSED'}); await f.source.close();
+    assert.deepEqual(f.calls, ['begin', terminal, 'dispose:quarantine']);
+});
+
 test('SQL source close retains both cleanup failures and retries disposal while admission stays closed', async () => {
     const rollback = new Error('rollback failed'); const disposal = new Error('disposal failed');
     let disposals = 0;
@@ -40,6 +130,41 @@ test('SQL source close retains both cleanup failures and retries disposal while 
     await assert.rejects(source.acquire(context), { code: 'CONNECTION_CLOSED' });
     await source.close(); assert.equal(disposals, 2);
     assert.deepEqual(calls, ['begin', 'rollback', 'dispose:quarantine', 'dispose:quarantine']);
+});
+
+test('confirmed rollback followed by a post failure retains idle and does not repeat rollback on release',async()=>{
+    const primary=Object.assign(new Error('Post rollback observation failed'),{context:{backend:'sqlite',phase:'post',outcome:'rolled-back',operationId:'op'}});
+    const {source,context,calls}=fixture({async rollback(){calls.push('rollback');throw primary;}});
+    const unit=await source.acquire(context);await unit.begin(context);await assert.rejects(unit.rollback(context),error=>error===primary);
+    assert.equal(unit.transactionState,'idle');await unit.release();assert.deepEqual(calls,['begin','rollback']);
+    const next=await source.acquire(context);await next.release();await source.close();assert.deepEqual(calls,['begin','rollback','dispose:clean']);
+});
+
+test('unconfirmed rollback on an unusable connection becomes unknown and is never retried on release',async()=>{
+    const primary=Object.assign(new Error('Rollback acknowledgement is unavailable'),{[unusableSqlConnection]:true,context:{backend:'sqlite',phase:'execute',outcome:'unknown',operationId:'op'}});
+    const {source,context,calls}=fixture({async rollback(){calls.push('rollback');throw primary;}});
+    const unit=await source.acquire(context);await unit.begin(context);await assert.rejects(unit.rollback(context),error=>error===primary);
+    assert.equal(unit.transactionState,'unknown');await unit.release();await assert.rejects(source.acquire(context),{code:'CONNECTION_CLOSED'});
+    await source.close();assert.deepEqual(calls,['begin','rollback','dispose:quarantine']);
+});
+
+for(const terminal of ['commit','rollback'] as const)test('confirmed '+terminal+' does not make an unusable physical connection reusable',async()=>{
+    const primary=Object.assign(new Error('Confirmed settlement with failed connection'),{[unusableSqlConnection]:true,context:{backend:'sqlite',phase:'post',outcome:terminal==='commit'?'committed':'rolled-back',operationId:'op'}});
+    const {source,context,calls}=fixture({[terminal]:async()=>{calls.push(terminal);throw primary;}});
+    const unit=await source.acquire(context);await unit.begin(context);await assert.rejects(unit[terminal](context),error=>error===primary);
+    assert.equal(unit.transactionState,'idle');await unit.release();await assert.rejects(source.acquire(context),{code:'CONNECTION_CLOSED'});
+    await source.close();assert.deepEqual(calls,['begin',terminal,'dispose:quarantine']);
+});
+
+for(const trigger of ['execute','inspect'] as const)test(trigger+' known terminal error never permits queued or later work on an unusable autocommit unit',async()=>{
+    const primary=Object.assign(new Error('Post statement connection failure'),{[unusableSqlConnection]:true,context:{backend:'sqlite',phase:'post',outcome:'rolled-back',operationId:'op'}});
+    const {source,context,calls}=fixture({[trigger]:async(_context:SqlExecutionContext,_request:unknown)=>{calls.push(trigger);throw primary;}});
+    const unit=await source.acquire(context),first=trigger==='execute'?unit.execute(context,{text:'first',bindings:[]}):unit.inspect(context,'first');
+    const queuedExecute=unit.execute(context,{text:'queued',bindings:[]}),queuedInspect=unit.inspect(context,'queued');
+    await assert.rejects(first,error=>error===primary);await assert.rejects(queuedExecute,{code:'CONNECTION_CLOSED'});await assert.rejects(queuedInspect,{code:'CONNECTION_CLOSED'});
+    assert.equal(unit.transactionState,'idle');await assert.rejects(unit.execute(context,{text:'later',bindings:[]}),{code:'CONNECTION_CLOSED'});
+    await assert.rejects(unit.inspect(context,'later'),{code:'CONNECTION_CLOSED'});await assert.rejects(unit.begin(context),{code:'CONNECTION_CLOSED'});
+    await unit.release();await assert.rejects(source.acquire(context),{code:'CONNECTION_CLOSED'});await source.close();assert.deepEqual(calls,[trigger,'dispose:quarantine']);
 });
 
 test('SQL sources with equal physical identity reject contexts from another actual lease', async () => {

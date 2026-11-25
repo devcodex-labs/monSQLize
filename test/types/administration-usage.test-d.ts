@@ -1,0 +1,22 @@
+import {expectError,expectType} from 'tsd';
+import MonSQLize from '../..';
+import {bootstrapLocalInstallations,installLocalPostgreSQL,resumeLocalPostgreSQL,type BootstrapLocalInstallationsOptions,type InstallLocalPostgreSQLOptions,type ResumeLocalPostgreSQLOptions} from 'monsqlize/administration';
+import type {PostgreSQLEndpoint} from '../../types/sql-server';
+
+declare const endpoint:PostgreSQLEndpoint;
+declare const installation:InstallLocalPostgreSQLOptions;
+declare const recovery:ResumeLocalPostgreSQLOptions;
+declare const bootstrap:BootstrapLocalInstallationsOptions;
+const postgres=new MonSQLize({type:'postgresql',config:{source:{endpoint}}});
+const mongo=new MonSQLize({type:'mongodb'});
+const sqlite=new MonSQLize({type:'sqlite',config:{source:{memory:true}}});
+expectType<Promise<void>>(installLocalPostgreSQL(installation));
+expectType<Promise<void>>(resumeLocalPostgreSQL(recovery));
+expectType<Promise<void>>(bootstrapLocalInstallations(postgres,bootstrap));
+expectError(bootstrapLocalInstallations(mongo,bootstrap));
+expectError(bootstrapLocalInstallations(sqlite,bootstrap));
+expectError(resumeLocalPostgreSQL(installation));
+expectError(installLocalPostgreSQL({...installation,grantInstalledAuthorization:'true'}));
+expectError(installLocalPostgreSQL({...installation,schema:1}));
+expectError(bootstrapLocalInstallations(postgres,{installations:[{type:'postgresql',manifestPath:'approval.json',scopes:[{database:'app'}]}]}));
+expectError(bootstrapLocalInstallations(postgres,{...bootstrap,timeoutMS:'10000'}));

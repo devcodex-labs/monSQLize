@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createError } from '../../core/errors';
-import { attachFailureContext, combineCleanupFailure } from '../../core/errors/cleanup';
+import { combineCleanupFailure } from '../../core/errors/cleanup';
 import { newDocumentIdentity } from '../../core/runtime/bson-values';
 import { decodeLogicalValue, encodeLogicalValue, logicalIdentity } from '../../core/runtime/value-codec';
 import { matchesLogicalEquality, snapshotLogicalEquality } from '../../core/query/logical-equality';
 import { claimLogicalAliases, logicalAliasKey, validateLogicalAlias, type LogicalAlias } from '../../core/runtime/logical-alias';
 import type { SqlExecutionContext, SqlSourcePort, SqlUnitOfWork } from '../../core/runtime/sql-port';
+import {deriveSqlReadContext} from '../../core/runtime/sql-session';
+import {withMySQLUnit} from './operation';
 import { MySQLResourceOwner } from './owner';
 import { attachCanonicalMySQLSource, templateExecution } from './physical';
 import { compileTemplate, quoteIdentifier, type TemplateKind } from './compiler';
@@ -61,43 +63,15 @@ function verifyDirectoryName(value: unknown): asserts value is Uint8Array {
     catch (cause) { throw createError('MAPPING_STALE', 'Stored MySQL physical name is invalid', undefined, cause as Error); }
 }
 
-async function withUnit<T>(source: SqlSourcePort, context: SqlExecutionContext,
+async function withUnit<T>(owner: MySQLResourceOwner, source: SqlSourcePort, context: SqlExecutionContext,
     action: (unit: SqlUnitOfWork) => Promise<T>): Promise<T> {
-    const unit = await source.acquire(context);
-    let failure: { error: unknown } | undefined;
-    let result!: T;
-    let began = false;
-    let committing = false;
-    let committed = false;
-    try {
-        await unit.begin(context);
-        began = true;
-        result = await action(unit);
-        committing = true;
-        await unit.commit(context);
-        committed = true;
-    } catch (error) { failure = { error }; }
-    try { await unit.release(); }
-    catch (cleanup) {
-        failure = { error: failure ? combineCleanupFailure(failure.error, cleanup, 'MySQL document operation and cleanup failed') : cleanup };
-    }
-    if (failure) {
-        if (failure.error instanceof Error) {
-            const original = Object.getOwnPropertyDescriptor(failure.error, 'context')?.value as ReturnType<typeof createError>['context'];
-            const outcome = committed ? 'committed' : committing ? 'unknown'
-                : unit.transactionState === 'idle' ? began ? 'rolled-back' : 'not-started' : 'unknown';
-            throw attachFailureContext(failure.error, { ...original, backend: 'mysql', phase: committed ? 'post' : original?.phase ?? 'execute',
-                outcome, operationId: context.operationId, ...(context.transactionId === undefined ? {} : { transactionId: context.transactionId }) });
-        }
-        throw failure.error;
-    }
-    return result;
+    return withMySQLUnit(owner, source, context, action);
 }
 
 /** Resolve a name through the parser and the same transaction's actual MDL. */
 async function actualPhysicalName(owner: MySQLResourceOwner, source: SqlSourcePort, context: SqlExecutionContext,
     database: string, requested: string): Promise<string> {
-    return withUnit(source, context, async unit => {
+    return withUnit(owner, source, context, async unit => {
         const execute = (kind: TemplateKind, values: readonly unknown[] = []) => unit.execute(context,
             templateExecution(owner, context, compileTemplate(kind, database, requested, values)));
         await execute('name-open');
@@ -144,7 +118,8 @@ export class MySQLDocumentStore {
             policyFingerprint: 'sealed-document-v1', projectionFingerprint: 'logical-v1', operationId: 'resolve-actual-name', readOnly: true };
         const physicalName = await actualPhysicalName(owner, source, reading, installationDatabase(installation), scope.table);
         const store = new MySQLDocumentStore(storeConstruction, owner, installation, { ...scope, table: physicalName }, source, runtimeId, scopeGeneration);
-        await withUnit(source, store.context('open-document', true), unit => store.resolve(unit, store.context('open-document', true), false));
+        const context = store.context('open-document', true);
+        await withUnit(owner, source, context, unit => store.resolve(unit, context, false));
         return store;
     }
 
@@ -227,7 +202,7 @@ export class MySQLDocumentStore {
         const snapshot = decodeLogicalValue(payload.toString('utf8')) as Record<string, unknown>;
         const canonical = Buffer.from(logicalIdentity(snapshot._id), 'utf8');
         const digest = createHash('sha256').update(canonical).digest();
-        return withUnit(this.#source, context, async unit => {
+        return withUnit(this.#owner, this.#source, context, async unit => {
             const target = await this.resolve(unit, context, true);
             const bucket = (await this.execute(unit, context, 'bucket-read', [digest, canonical])).rows;
             if (bucket.length) {
@@ -242,8 +217,8 @@ export class MySQLDocumentStore {
 
     async findEqual(context: SqlExecutionContext, input: Readonly<Record<string, unknown>>): Promise<Record<string, unknown> | null> {
         const criteria = snapshotLogicalEquality(input);
-        const reading = Object.freeze({ ...context, readOnly: true });
-        return withUnit(this.#source, reading, async unit => {
+        const reading = deriveSqlReadContext(context);
+        return withUnit(this.#owner, this.#source, reading, async unit => {
             const target = await this.resolve(unit, reading, false);
             let after = 0n;
             let bytes = 0;
@@ -355,7 +330,7 @@ async function installDocumentBody(owner: MySQLResourceOwner, installation: Appr
         const source = await attachCanonicalMySQLSource(owner, canonical, 'mysql-document-management');
         const context: SqlExecutionContext = { source: source.source, runtimeId: 'mysql-document-management', leaseId: source.leaseId,
             scopeGeneration: 1, policyFingerprint: 'sealed-document-v1', projectionFingerprint: 'logical-v1', operationId: 'register-alias' };
-        await withUnit(source, context, async unit => {
+        await withUnit(owner, source, context, async unit => {
             const execute = (kind: TemplateKind, values: readonly unknown[] = []) => unit.execute(context,
                 templateExecution(owner, context, compileTemplate(kind, database, scope.table, values)));
             await execute('document-lock');

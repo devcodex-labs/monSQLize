@@ -1,6 +1,7 @@
 {
   "categories": [
     { "name": "source", "root": "src", "suffix": ".ts", "excludeDeclarationFiles": true, "warn": 800, "error": 1200 },
+    { "name": "source-commonjs", "root": "src", "suffix": ".cts", "excludeDeclarationFiles": true, "warn": 800, "error": 1200 },
     { "name": "types", "root": "types", "suffix": ".d.ts", "excludeDeclarationFiles": false, "warn": 800, "error": 1200 },
     { "name": "tests", "root": "test", "suffix": ".ts", "excludeDeclarationFiles": false, "warn": 1200, "error": 1800 }
   ],

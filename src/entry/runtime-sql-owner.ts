@@ -9,6 +9,7 @@ import type { SQLiteDatabaseSlice } from './runtime-sqlite-public';
 import type { SqlPublicTransaction, SqlTransactionOptions } from '../core/runtime/sql-public-transaction';
 export type { SqlPublicTransaction, SqlTransactionOptions } from '../core/runtime/sql-public-transaction';
 import type { TransactionStats } from '../../types/transaction';
+import type { SqlRootLifecycle } from '../types/internal/sql-root-lifecycle';
 export type SqlBackend = 'sqlite' | 'postgresql' | 'mysql';
 export interface SqlCollectionSlice {
     getNamespace(): { iid: string; type: SqlBackend; db: string; collection: string };
@@ -53,14 +54,17 @@ export class RuntimeSqlOwner<TRuntime extends object> {
     readonly #runtime: TRuntime;
     readonly #factory: (generation: number) => SqlRootHost;
     readonly #onState: (state: 'connected' | 'closed') => void;
+    readonly #beforeAdmission: SqlRootLifecycle['beforeAdmission'];
+    readonly #closeRequested: SqlRootLifecycle['closeRequested'];
     #owner: SqlRootHost | undefined;
     #published: SqlRootHost | undefined;
     #connecting: Promise<SqlConnectSlice<TRuntime>> | undefined;
     #closing: Promise<void> | undefined;
     #generation = 0;
 
-    constructor(runtime: TRuntime, factory: (generation: number) => SqlRootHost, onState: (state: 'connected' | 'closed') => void = () => {}) {
+    constructor(runtime: TRuntime, factory: (generation: number) => SqlRootHost, onState: (state: 'connected' | 'closed') => void = () => {}, lifecycle: SqlRootLifecycle = {}) {
         this.#runtime = runtime; this.#factory = factory; this.#onState = onState;
+        this.#beforeAdmission=lifecycle.beforeAdmission;this.#closeRequested=lifecycle.closeRequested;
     }
     get connecting(): Promise<SqlConnectSlice<TRuntime>> | undefined { return this.#connecting; }
     get connected(): boolean { return this.#published !== undefined; }
@@ -77,6 +81,7 @@ export class RuntimeSqlOwner<TRuntime extends object> {
         const connecting = (async () => {
             if (this.#owner) { await this.#owner.close(); this.#owner = undefined; }
             current();
+            this.#beforeAdmission?.();
             const owner = this.#factory(generation); this.#owner = owner;
             try {
                 await owner.connect(); current();
@@ -96,17 +101,21 @@ export class RuntimeSqlOwner<TRuntime extends object> {
     close(): Promise<void> {
         if (this.#closing) return this.#closing;
         this.#generation++; this.#published = undefined;
+        let administrative: Promise<void>;
+        try { administrative=Promise.resolve(this.#closeRequested?.()); } catch(error) { administrative=Promise.reject(error); }
         const owner = this.#owner, pending = this.#connecting;
         // Invoking close now closes backend admission before waiting for connect.
         let stopping: Promise<void>;
         try { stopping = owner ? owner.close() : Promise.resolve(); }
         catch (error) { stopping = Promise.reject(error); }
         // Observe early rejection while pending startup is still settling.
-        const stopped = stopping.then(() => ({ ok: true as const }), error => ({ ok: false as const, error }));
+        const stopped = Promise.allSettled([stopping,administrative]);
         const closing = (async () => {
             await pending?.catch(() => {});
-            const outcome = await stopped;
-            if (!outcome.ok) throw outcome.error;
+            const outcomes = await stopped;
+            const errors=outcomes.flatMap(outcome=>outcome.status==='rejected'?[outcome.reason as unknown]:[]);
+            if(errors.length>1)throw combineCleanupFailure(errors[0],errors[1],'SQL root and administrative cleanup failed');
+            if(errors.length)throw errors[0];
             if (this.#owner === owner) this.#owner = undefined;
             this.#onState('closed');
         })().finally(() => { if (this.#closing === closing) this.#closing = undefined; });

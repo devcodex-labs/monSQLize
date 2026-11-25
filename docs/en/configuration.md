@@ -4,6 +4,8 @@ No new constructor options are required for these corrections. Review the Change
 
 This page is the public reference for `new MonSQLize(options)`. It focuses on the constructor configuration surface. Method-level options such as `find(..., { cache, maxTimeMS })` are documented on the corresponding method pages.
 
+The four-backend development candidate documents explicit PostgreSQL setup in [Approved local installations](./local-installations.md). Administrative approval is outside constructor configuration; this candidate has not completed whole-product acceptance.
+
 Use this page when you want to answer:
 
 - What is the smallest valid constructor config?

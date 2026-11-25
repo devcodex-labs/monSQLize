@@ -2,6 +2,7 @@ import { observeSqlCancellation } from '../../core/runtime/cancellation';
 import { types } from 'node:util';
 import { reserveCore } from './gate-core';
 import { codeOf, failure, property } from './errors';
+import {forwardPostgreSQLReadyFailure,forwardPostgreSQLReadyResult} from './ready-receipt';
 import type { BudgetEvidence, NativeConnection, PgDriver, PgResult, PostgreSQLGate, QueryControl, QueryOutput, ResultLimits } from './driver-protocol';
 
 const commandTags = new WeakMap<PgResult, string>();
@@ -87,12 +88,12 @@ export function reserveClient(driver: PgDriver, client: unknown): PostgreSQLGate
             try {
                 let pending: Promise<QueryOutput>; constructing = state;
                 try { pending = gate.query(text, bindings, { ...control, signal: state.stop.signal }); } finally { constructing = undefined; }
-                const output = await pending; state.settlementEvidence = 'READY_RESPONSE'; if (state.failure) throw budgetFailure(); return output;
+                const output = await pending; state.settlementEvidence = 'READY_RESPONSE'; if (state.failure) {const error=budgetFailure();forwardPostgreSQLReadyResult(gate.client,text,output,error);throw error;} return output;
             } catch (error) {
                 const details = property(error, 'details');
                 const evidence = property(details, 'evidence');
                 state.settlementEvidence ??= typeof evidence === 'string' ? evidence : 'DRIVER_ERROR';
-                if (state.failure) throw budgetFailure(); throw error;
+                if (state.failure) {const wrapped=budgetFailure();forwardPostgreSQLReadyFailure(gate.client,text,error,wrapped);throw wrapped;} throw error;
             } finally {
                 stopObserving?.();
                 lastEvidence = Object.freeze({ limits, retainedRows: state.retainedRows, retainedBytes: state.retainedBytes,

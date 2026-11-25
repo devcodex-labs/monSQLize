@@ -43,6 +43,18 @@ async function main() {
     await buildRuntimeAssets(process.cwd(), 'cjs', emitSourceMaps);
     await buildRuntimeAssets(process.cwd(), 'esm', emitSourceMaps);
 
+    for (const format of ['cjs', 'esm']) {
+        const extension = format === 'cjs' ? 'cjs' : 'mjs';
+        const outfile = 'dist/' + format + '/administration.' + extension;
+        await build({
+            entryPoints: ['src/entry/administration.ts'], outfile, bundle: true,
+            packages: 'external', platform: 'node', format, target: 'node18',
+            sourcemap: emitSourceMaps,
+            plugins: [runtimeAssetBoundary(process.cwd(), format), errorAssetBoundary(process.cwd(), format, outfile)],
+            logLevel: 'info',
+        });
+    }
+
     await build({
         entryPoints: ['src/entry/index.ts'],
         outfile: 'dist/cjs/index.cjs',

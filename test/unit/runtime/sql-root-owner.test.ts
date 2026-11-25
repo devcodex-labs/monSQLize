@@ -16,6 +16,39 @@ function host(overrides: Partial<SqlRootHost> = {}): SqlRootHost {
         }) }), ...overrides };
 }
 
+test('SQL root admission hook rejects before factory work and permits an unadmitted retry', async () => {
+    let blocked=true,factories=0,checks=0;
+    const primary=Object.assign(new Error('Bootstrap has not settled'),{code:'INVALID_OPERATION'});
+    const owner=new RuntimeSqlOwner({},()=>{factories++;return host();},()=>{},{beforeAdmission:()=>{checks++;if(blocked)throw primary;}});
+    await assert.rejects(owner.connect(),error=>error===primary);
+    assert.equal(factories,0);assert.equal(owner.retainedCleanupOwner,false);
+    blocked=false;await owner.connect();assert.equal(factories,1);assert.equal(checks,2);await owner.close();
+});
+
+test('SQL root close synchronously invalidates administrative startup even before a host exists', async () => {
+    const pending=deferred();let cancelled=false,finished=false,factories=0;
+    const owner=new RuntimeSqlOwner({},()=>{factories++;return host();},()=>{},{
+        beforeAdmission:()=>{if(cancelled)throw Object.assign(new Error('Administrative startup was closed'),{code:'CONNECTION_CLOSED'});},
+        closeRequested:()=>{cancelled=true;return pending.promise;},
+    });
+    const closing=owner.close();assert.equal(cancelled,true);assert.equal(factories,0);assert.equal(closing,owner.close());
+    void closing.then(()=>{finished=true;});await Promise.resolve();assert.equal(finished,false);
+    pending.resolve();await closing;await assert.rejects(owner.connect(),{code:'CONNECTION_CLOSED'});assert.equal(factories,0);
+});
+
+test('SQL root retains both administrative and host cleanup failures until a successful retry', async () => {
+    const primary=Object.assign(new Error('Host cleanup failed'),{code:'CONNECTION_FAILED'});
+    const administrative=new Error('Administrative cleanup failed');let fail=true,closes=0;
+    const owner=new RuntimeSqlOwner({},()=>host({close:async()=>{closes++;if(fail)throw primary;}}),()=>{},
+        {closeRequested:()=>{if(fail)throw administrative;}});
+    await owner.connect();
+    await assert.rejects(owner.close(),error=>error instanceof AggregateError
+        &&Object.getOwnPropertyDescriptor(error,'cause')?.value===primary&&error.errors.includes(primary)&&error.errors.includes(administrative));
+    assert.equal(owner.connected,false);assert.equal(owner.retainedCleanupOwner,true);assert.equal(closes,1);
+    fail=false;await owner.close();assert.equal(owner.retainedCleanupOwner,false);assert.equal(closes,2);
+    await owner.connect();await owner.close();
+});
+
 test('SQL root shares startup and closes admission before settling late startup', async () => {
     const gate = deferred(); let closes = 0;
     const owner = new RuntimeSqlOwner({}, () => host({

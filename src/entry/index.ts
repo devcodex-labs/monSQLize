@@ -2,7 +2,8 @@
  * monSQLize main entry point (barrel).
  *
  * Re-exports the MonSQLize main class and all capability sub-module public APIs.
- * This is the only recommended import entry point for consumers.
+ * Business capabilities use this root. Explicit installation management uses
+ * the separate monsqlize/administration subpath.
  */
 import {
     adaptLegacyCacheLike,

@@ -18,6 +18,14 @@
             "require": "./dist/cjs/index.cjs",
             "import": "./dist/esm/index.mjs"
         },
+        "./administration": {
+            "types": {
+                "import": "./dist/types/administration.d.mts",
+                "require": "./dist/types/administration.d.ts"
+            },
+            "require": "./dist/cjs/administration.cjs",
+            "import": "./dist/esm/administration.mjs"
+        },
         "./package.json": "./package.json"
     },
     "files": [
@@ -129,6 +137,8 @@
         "probe:server-matrix": "node scripts/validation/probe-memory-server-matrix.cjs",
         "test:server-matrix": "node scripts/validation/run-memory-server-matrix.cjs",
         "test:backend-fixtures": "npm run build && npm run build:tests && tsd --files test/types/backend-ports.test-d.ts && node --test --test-concurrency=1 test/contracts/backend-boundaries.test.cjs .generated/test-dist/test/contracts/backend-fixtures.test.js .generated/test-dist/test/contracts/backend-core-control.test.js",
+        "test:postgresql:real": "npm run build && npm run build:tests && node --test --test-concurrency=1 test/integration/postgresql/native-guard.test.cjs test/integration/postgresql/metadata-currentness.test.cjs test/integration/postgresql/public-root.test.cjs test/integration/postgresql/transaction-admission.test.cjs",
+        "test:mysql:real": "npm run build && npm run build:tests && node --test --test-concurrency=1 test/integration/mysql/source-admission.test.cjs test/integration/mysql/object-witness.test.cjs .generated/test-dist/test/integration/mysql/execution-control.test.js .generated/test-dist/test/integration/mysql/format-coexistence.test.js .generated/test-dist/test/integration/mysql/gate-installation.test.js .generated/test-dist/test/integration/mysql/operation.test.js .generated/test-dist/test/integration/mysql/source-opening.test.js",
         "test:search-index:real": "npm run build && node scripts/validation/run-search-index-real-env.cjs",
         "test:search:real": "npm run build && node scripts/validation/run-search-real-env.cjs",
         "test:real-env:private": "node scripts/validation/run-private-real-env-checks.cjs",
@@ -144,7 +154,7 @@
         "test:coverage": "node scripts/run-coverage.cjs",
         "test:audit": "npm audit --omit=dev --registry=https://registry.npmjs.org/",
         "test": "npm run build && npm run build:tests && node test/run-tests.cjs",
-        "type-check": "npm run build && tsc -p tsconfig.json --noEmit && tsd --files test/types/root-import.test-d.ts --files test/types/cache-usage.test-d.ts --files test/types/model-usage.test-d.ts --files test/types/pool-usage.test-d.ts --files test/types/sync-usage.test-d.ts --files test/types/slow-query-log-usage.test-d.ts --files test/types/saga-usage.test-d.ts --files test/types/data-tasks-usage.test-d.ts --files test/types/search-index-usage.test-d.ts --files test/types/gridfs-usage.test-d.ts --files test/types/database-options.test-d.ts --files test/types/sql-usage.test-d.ts",
+        "type-check": "npm run build && tsc -p tsconfig.json --noEmit && tsd --files test/types/root-import.test-d.ts --files test/types/cache-usage.test-d.ts --files test/types/model-usage.test-d.ts --files test/types/pool-usage.test-d.ts --files test/types/sync-usage.test-d.ts --files test/types/slow-query-log-usage.test-d.ts --files test/types/saga-usage.test-d.ts --files test/types/data-tasks-usage.test-d.ts --files test/types/search-index-usage.test-d.ts --files test/types/gridfs-usage.test-d.ts --files test/types/database-options.test-d.ts --files test/types/sql-usage.test-d.ts --files test/types/administration-usage.test-d.ts",
         "check:test-language": "node scripts/check-test-language.cjs",
         "check:docs-examples": "node scripts/validation/check-doc-example-matrix.cjs",
         "check:release-candidate": "node scripts/check-release-candidate.cjs",

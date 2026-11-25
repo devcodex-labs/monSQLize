@@ -9,6 +9,7 @@ interface TemplateData {
     readonly values: readonly SqlBindingValue[];
     readonly layout: SqlBindingLayout;
     readonly readonly: boolean;
+    readonly business: boolean;
 }
 
 /** Module-private provenance, independent of any caller-supplied trusted flag. */
@@ -115,7 +116,8 @@ export function compileTemplate(kind: TemplateKind, database: string, table: str
     });
     const snapshot = snapshotSqlBindings(values, layout);
     const receipt = Object.freeze({ kind });
-    templates.set(receipt, Object.freeze({ text, values: snapshot, layout, readonly }));
+    const business = ['aliases-update', 'counter-update', 'bucket-read', 'document-insert', 'document-page'].includes(kind);
+    templates.set(receipt, Object.freeze({ text, values: snapshot, layout, readonly, business }));
     return receipt;
 }
 

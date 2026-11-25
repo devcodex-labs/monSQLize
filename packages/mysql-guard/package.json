@@ -1,0 +1,9 @@
+{
+  "name": "@monsqlize/mysql-guard",
+  "version": "0.1.0",
+  "description": "Exact-build Windows MySQL fixed metadata effects observer for monSQLize",
+  "private": true,
+  "license": "Apache-2.0",
+  "files": ["src", "vendor", "tools", "profiles", "build.cjs", "install.sql", "README.md", "THIRD_PARTY_NOTICES.md"],
+  "scripts": {"build": "node build.cjs"}
+}

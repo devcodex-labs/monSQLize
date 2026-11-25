@@ -49,6 +49,13 @@ const UNIT = [
     'test/unit/runtime/value-codec.test.js',
     'test/unit/runtime/sql-source.test.js',
     'test/unit/runtime/sql-root-owner.test.js',
+    'test/unit/runtime/administration.test.js',
+    'test/unit/runtime/local-approval.test.js',
+    'test/unit/runtime/postgresql-metadata-budget.test.js',
+      'test/unit/runtime/mysql-catalog-manifest.test.js',
+      'test/unit/runtime/mysql-current-effects-errors.test.js',
+    'test/unit/runtime/administrative-files.test.js',
+    'test/unit/runtime/administrative-settlement.test.cjs',
     'test/unit/runtime/sqlite-column-codec.test.js',
     'test/unit/runtime/row-presence.test.js',
     'test/unit/runtime/sql-bindings.test.js',
@@ -150,6 +157,7 @@ const UNIT = [
 
 const INTEGRATION = [
     'test/integration/sqlite/managed-sql.test.cjs',
+    'test/integration/sqlite/public-capability.test.js',
     'test/integration/sqlite/native-budget.test.js',
     'test/integration/sqlite/startup-recovery.test.js',
     'test/integration/sqlite/source-registry.test.js',

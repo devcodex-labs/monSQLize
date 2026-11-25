@@ -213,6 +213,7 @@ const sidebarSource: SidebarGroupSource[] = [
     items: [
       { en: 'Connection Management', zh: '连接管理', link: '/connection' },
       { en: 'Configuration Reference', zh: '完整配置参考', link: '/configuration' },
+      { en: 'Approved Local Installations', zh: '本机安装批准', link: '/local-installations' },
       { en: 'Collection Management', zh: '集合管理', link: '/collection-management' },
       { en: 'Database Operations', zh: '数据库操作', link: '/database-ops' },
       { en: 'readPreference', zh: 'readPreference', link: '/readPreference' }

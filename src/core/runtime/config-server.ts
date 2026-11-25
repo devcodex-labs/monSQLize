@@ -8,6 +8,7 @@ import type { ServerTLSOptions, ServerValueKind } from '../../../types/sql-serve
 export interface ServerEndpointProfile {
     defaultPort: number;
     socketPort: boolean;
+    physicalName?(value:unknown,field:string,kind:'database'|'user'|'schema'):string;
 }
 
 interface NormalizedEndpoint {
@@ -39,8 +40,8 @@ export function normalizeServerEndpoint(value: unknown, field: string, profile: 
     const input = configRecord(value, field, ['host', 'socketPath', 'port', 'database', 'user', 'password', 'tls']);
     if ((input.host === undefined) === (input.socketPath === undefined)) invalidConfig(field, 'TRANSPORT_BRANCH_REQUIRED');
     const result: NormalizedEndpoint = {
-        database: configName(input.database, `${field}.database`),
-        user: configName(input.user, `${field}.user`),
+        database: profile.physicalName?profile.physicalName(input.database,`${field}.database`,'database'):configName(input.database, `${field}.database`),
+        user: profile.physicalName?profile.physicalName(input.user,`${field}.user`,'user'):configName(input.user, `${field}.user`),
     };
     if (input.password !== undefined) {
         if (typeof input.password !== 'string' || input.password.includes('\0')) invalidConfig(`${field}.password`, 'PASSWORD_STRING_REQUIRED');
@@ -101,7 +102,7 @@ export function normalizeServerConfig<Capture>(value: unknown, database: string 
         const declaration = configRecord(value, field, fields);
         databases[name] = {
             source: serverSource(declaration.source, `${field}.source`, profile),
-            ...(profile.schemaDefault === undefined ? {} : { schema: configName(declaration.schema === undefined ? profile.schemaDefault : declaration.schema, `${field}.schema`, { identifier: true }) }),
+            ...(profile.schemaDefault === undefined ? {} : { schema: profile.physicalName?profile.physicalName(declaration.schema===undefined?profile.schemaDefault:declaration.schema,`${field}.schema`,'schema'):configName(declaration.schema === undefined ? profile.schemaDefault : declaration.schema, `${field}.schema`, { identifier: true }) }),
             capture: profile.capture(declaration.capture, `${field}.capture`),
         };
     }
@@ -109,8 +110,13 @@ export function normalizeServerConfig<Capture>(value: unknown, database: string 
     for (const [key, value] of Object.entries(configRecord(input.mappings === undefined ? {} : input.mappings, 'config.mappings'))) {
         let names: unknown;
         try { names = JSON.parse(key); } catch { invalidConfig('config.mappings', 'CANONICAL_MAPPING_KEY_REQUIRED'); }
-        if (!Array.isArray(names) || names.length !== 2 || names.some(name => typeof name !== 'string' || !name.trim() || name.includes('\0')) || JSON.stringify(names) !== key) {
+        if (!Array.isArray(names) || names.length !== 2 || names.some(name => typeof name !== 'string' || !name.length || name.includes('\0')) || !names[1].trim() || JSON.stringify(names) !== key) {
             invalidConfig('config.mappings', 'CANONICAL_MAPPING_KEY_REQUIRED');
+        }
+        if(!names[0].trim()){
+            const inferred=database===undefined&&(source.connection!==undefined||names[0]===source.endpoint?.database);
+            if(!inferred||!profile.physicalName)invalidConfig('config.mappings','CANONICAL_MAPPING_KEY_REQUIRED');
+            profile.physicalName(names[0],'config.mappings','database');
         }
         mappings[key] = normalizeSqlMapping(value, `config.mappings.${key}`, serverKinds, { requireKeyCodecs: true, allowWritable: true });
     }
@@ -119,7 +125,7 @@ export function normalizeServerConfig<Capture>(value: unknown, database: string 
     if (injected && maxConnections !== 1) invalidConfig('config.maxConnections', 'INJECTED_CONNECTION_LIMIT');
     return {
         source, databases, mappings,
-        ...(profile.schemaDefault === undefined ? {} : { schema: configName(input.schema === undefined ? profile.schemaDefault : input.schema, 'config.schema', { identifier: true }) }),
+        ...(profile.schemaDefault === undefined ? {} : { schema: profile.physicalName?profile.physicalName(input.schema===undefined?profile.schemaDefault:input.schema,'config.schema','schema'):configName(input.schema === undefined ? profile.schemaDefault : input.schema, 'config.schema', { identifier: true }) }),
         readonly: configBoolean(input.readonly, 'config.readonly', false),
         connectTimeoutMS: configInteger(input.connectTimeoutMS, 'config.connectTimeoutMS', 10000, 1, 300000),
         maxConnections,

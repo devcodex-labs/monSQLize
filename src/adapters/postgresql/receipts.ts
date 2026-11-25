@@ -4,6 +4,7 @@ import type { SqlSource } from '../../core/runtime/sql-source';
 import { createError } from '../../core/errors';
 import { snapshotLimits } from './driver-gate';
 import { openPlan, type SealedPlan } from './compiler';
+import type { PostgreSQLGuardExecution, PostgreSQLGuardOperation } from '../../types/internal/postgresql-guard';
 
 export type InternalRead = 'one' | 'rows-three' | 'pause' | 'large-rows' | 'backend';
 const sql = new Map<InternalRead, string>([
@@ -19,6 +20,7 @@ interface Receipt {
     readonly policyFingerprint: string; readonly projectionFingerprint: string; readonly operationId: string; readonly transactionId?: string;
     readonly readOnly?: boolean; readonly signal?: AbortSignal; readonly deadlineMs?: number;
     readonly text: string; readonly bindings: readonly unknown[]; readonly privateBindings: readonly unknown[]; consumed: boolean;
+    readonly guard?: PostgreSQLGuardOperation; readonly ddlGuard?: boolean; readonly businessDispatch?: boolean; readonly cleanupControl?:boolean;
 }
 const receipts = new WeakMap<SqlExecution, Receipt>();
 const sourceValues = (source: SourceBinding): readonly unknown[] => [source.physicalSourceId, source.generation, source.namespace, source.proof, source.codecVersion];
@@ -39,7 +41,7 @@ export class ExecutionScope {
     issue(kind: InternalRead | SealedPlan, context: SqlExecutionContext, limits?: SqlExecution['limits']): SqlExecution {
         const source = this.#source; const plan = typeof kind === 'string' ? undefined : openPlan(kind); const text = typeof kind === 'string' ? sql.get(kind) : plan?.text;
         if (!this.#issuing || !this.#live || !this.ownerOpen() || !source) throw createError('CONNECTION_CLOSED', 'PostgreSQL execution scope is closing');
-        if (!text) throw createError('INVALID_OPERATION', 'No finite PostgreSQL internal plan exists for this request', { reason: 'SQL_PROOF_UNAVAILABLE' });
+        if (text === undefined || text.length === 0 && !plan?.guard) throw createError('INVALID_OPERATION', 'No finite PostgreSQL internal plan exists for this request', { reason: 'SQL_PROOF_UNAVAILABLE' });
         if ((this.readonlySource || context.readOnly) && plan?.readOnly === false) throw createError('INVALID_OPERATION', 'PostgreSQL template is not allowed on a read only source', { reason: 'READ_ONLY_SOURCE' });
         if (context.source !== source.source || context.runtimeId !== this.#runtimeId || context.leaseId !== source.leaseId || context.scopeGeneration !== this.#generation
             || !sameSource(context.source, sourceValues(source.source))) throw createError('TRANSACTION_SCOPE_MISMATCH', 'PostgreSQL receipt context belongs to another scope');
@@ -50,10 +52,10 @@ export class ExecutionScope {
             sourceValues: sourceValues(source.source), runtimeId: context.runtimeId, leaseId: context.leaseId, scopeGeneration: context.scopeGeneration,
             policyFingerprint: context.policyFingerprint, projectionFingerprint: context.projectionFingerprint, operationId: context.operationId,
             transactionId: context.transactionId, readOnly: context.readOnly, signal: context.signal, deadlineMs: context.deadlineMs,
-            text, bindings, privateBindings, consumed: false });
+            text, bindings, privateBindings, consumed: false, guard: plan?.guard, ddlGuard: plan?.ddlGuard, businessDispatch: plan?.businessDispatch, cleanupControl:plan?.cleanupControl });
         return statement;
     }
-    consume(statement: SqlExecution, context: SqlExecutionContext): SqlExecution {
+    consume(statement: SqlExecution, context: SqlExecutionContext): PostgreSQLGuardExecution {
         const receipt = receipts.get(statement); const source = this.#source;
         if (!this.#live || !receipt || receipt.consumed || receipt.scope !== this.#scope || !source || receipt.source !== source.source
             || receipt.context !== context || receipt.contextSource !== context.source || !sameSource(context.source, receipt.sourceValues)
@@ -65,6 +67,6 @@ export class ExecutionScope {
             throw createError('INVALID_OPERATION', 'PostgreSQL execution has no current private plan receipt', { reason: 'SQL_PROOF_UNAVAILABLE' });
         }
         receipt.consumed = true;
-        return { text: receipt.text, bindings: receipt.privateBindings, limits: statement.limits };
+        return { text: receipt.text, bindings: receipt.privateBindings, limits: statement.limits, guard: receipt.guard, ddlGuard: receipt.ddlGuard, businessDispatch: receipt.businessDispatch, cleanupControl:receipt.cleanupControl };
     }
 }

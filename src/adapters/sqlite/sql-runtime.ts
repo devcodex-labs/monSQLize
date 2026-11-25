@@ -164,42 +164,45 @@ export class SQLiteManagedSql {
 
 class SQLiteManagedStatement implements ManagedStatement {
     #closed=false; #busy=false; #active?:Promise<unknown>; #controller?:AbortController; #return?:()=>Promise<void>; #finalizing?:Promise<void>;
-    constructor(private readonly runtime:SQLiteManagedSql,private readonly text:string,private readonly defaults:Options,private plan:SQLiteSqlPlan){}
+    readonly #runtime: SQLiteManagedSql; readonly #text: string; readonly #defaults: Options; #plan: SQLiteSqlPlan;
+    constructor(runtime:SQLiteManagedSql,text:string,defaults:Options,plan:SQLiteSqlPlan){
+        this.#runtime=runtime;this.#text=text;this.#defaults=defaults;this.#plan=plan;
+    }
     get closed():boolean{return this.#closed;}
-    private begin(input:SQLOptions|undefined):Options{
+    #begin(input:SQLOptions|undefined):Options{
         if(this.#closed)throw createError('STATEMENT_CLOSED','SQL statement is finalized');
         if(this.#busy)throw createError('STATEMENT_BUSY','SQL statement already has a consumer');
-        const value=options(input,this.defaults);
-        if(value.session!==this.defaults.session)throw createError('TRANSACTION_SCOPE_MISMATCH','Prepared SQL cannot change its session');
-        if(value.session&&!this.runtime.sessions.isActive(value.session))throw createError('STATEMENT_STALE','Prepared SQL session has ended');
+        const value=options(input,this.#defaults);
+        if(value.session!==this.#defaults.session)throw createError('TRANSACTION_SCOPE_MISMATCH','Prepared SQL cannot change its session');
+        if(value.session&&!this.#runtime.sessions.isActive(value.session))throw createError('STATEMENT_STALE','Prepared SQL session has ended');
         this.#busy=true;this.#controller=new AbortController();return value;
     }
-    private settled():void{this.#busy=false;this.#active=undefined;this.#controller=undefined;this.#return=undefined;}
+    #settled():void{this.#busy=false;this.#active=undefined;this.#controller=undefined;this.#return=undefined;}
     execute(bindings?:SQLBindings,input?:SQLOptions):Promise<SQLiteSqlResult>{
-        try{const settings=this.begin(input);let captured:ReturnType<typeof captureBindings>;
-            try{captured=captureBindings(bindings);}catch(error){this.settled();throw error;}
-            const operation=this.runtime.executeCaptured({text:this.text,bindings:captured},settings,this.plan,undefined,this.#controller)
-                .then(value=>{this.plan=value.plan;return value.result;}).finally(()=>this.settled());
+        try{const settings=this.#begin(input);let captured:ReturnType<typeof captureBindings>;
+            try{captured=captureBindings(bindings);}catch(error){this.#settled();throw error;}
+            const operation=this.#runtime.executeCaptured({text:this.#text,bindings:captured},settings,this.#plan,undefined,this.#controller)
+                .then(value=>{this.#plan=value.plan;return value.result;}).finally(()=>this.#settled());
             this.#active=operation;return operation;
-        }catch(error){return Promise.reject(this.runtime.validation(error));}
+        }catch(error){return Promise.reject(this.#runtime.validation(error));}
     }
     iterate(bindings?:SQLBindings,input?:SQLOptions):AsyncIterable<Record<string,SQLValue>|readonly SQLValue[]>{
-        const settings=this.begin(input),controller=this.#controller!;let captured:ReturnType<typeof captureBindings>;
-        try{captured=captureBindings(bindings);}catch(error){this.settled();throw this.runtime.validation(error);}
+        const settings=this.#begin(input),controller=this.#controller!;let captured:ReturnType<typeof captureBindings>;
+        try{captured=captureBindings(bindings);}catch(error){this.#settled();throw this.#runtime.validation(error);}
         let started=false,ended=false,index=0,finish!:(complete:boolean)=>void,ready!:(result:SQLiteSqlResult)=>void,fail!:(error:unknown)=>void;
-        let releaseWrite=settings.session&&!this.plan.compilation.readonly?this.runtime.sessions.reserveWriteIterator(settings.session):()=>{};
+        let releaseWrite=settings.session&&!this.#plan.compilation.readonly?this.#runtime.sessions.reserveWriteIterator(settings.session):()=>{};
         const readyPromise=new Promise<SQLiteSqlResult>((resolve,reject)=>{ready=resolve;fail=reject;});void readyPromise.catch(()=>{});
         const finishPromise=new Promise<boolean>(resolve=>{finish=resolve;});
         let operation:Promise<unknown>|undefined;
         const start=()=>{
             if(started)return;started=true;
-            operation=this.runtime.executeCaptured({text:this.text,bindings:captured},settings,this.plan,async(result,plan)=>{
-                this.plan=plan;if(plan.compilation.readonly){releaseWrite();releaseWrite=()=>{};}
+            operation=this.#runtime.executeCaptured({text:this.#text,bindings:captured},settings,this.#plan,async(result,plan)=>{
+                this.#plan=plan;if(plan.compilation.readonly){releaseWrite();releaseWrite=()=>{};}
                 ready(result);if(!await finishPromise)throw new IteratorExit('SQL iteration ended before exhaustion');
-            },controller).catch(error=>{fail(error);if(!(error instanceof IteratorExit)&&!(ended&&controller.signal.aborted&&(error as MonSQLizeError)?.code==='OPERATION_CANCELLED'&&(error as MonSQLizeError)?.context?.outcome!=='unknown'))throw error;}).finally(()=>{releaseWrite();this.settled();});
+            },controller).catch(error=>{fail(error);if(!(error instanceof IteratorExit)&&!(ended&&controller.signal.aborted&&(error as MonSQLizeError)?.code==='OPERATION_CANCELLED'&&(error as MonSQLizeError)?.context?.outcome!=='unknown'))throw error;}).finally(()=>{releaseWrite();this.#settled();});
             this.#active=operation;void operation.catch(()=>{});
         };
-        const close=async()=>{if(ended)return;ended=true;if(!started){releaseWrite();this.settled();return;}controller.abort();finish(false);await operation;};
+        const close=async()=>{if(ended)return;ended=true;if(!started){releaseWrite();this.#settled();return;}controller.abort();finish(false);await operation;};
         this.#return=close;
         const iterator:AsyncIterator<Record<string,SQLValue>|readonly SQLValue[]> & AsyncIterable<Record<string,SQLValue>|readonly SQLValue[]>={
             [Symbol.asyncIterator](){return this;},
@@ -215,6 +218,6 @@ class SQLiteManagedStatement implements ManagedStatement {
         const close=this.#return,active=this.#active;
         this.#finalizing=(async()=>{try{if(close)await close();else await active;}catch(error){
             if(error instanceof AggregateError||(error as MonSQLizeError)?.context?.outcome==='unknown')throw error;
-        }finally{this.runtime.forget(this);}})();return this.#finalizing;
+        }finally{this.#runtime.forget(this);}})();return this.#finalizing;
     }
 }

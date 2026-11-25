@@ -4,6 +4,8 @@
 
 本页是 `new MonSQLize(options)` 的公开配置参考，只说明构造函数配置。`find(..., { cache, maxTimeMS })` 这类方法级选项放在对应 API 文档中说明。
 
+四库开发候选的 PostgreSQL 显式准备见[本机安装批准](./local-installations.md)。管理批准不属于构造配置；该候选尚未完成产品整体验收。
+
 当你需要确认下面这些问题时，优先看本页：
 
 - 最小可用配置怎么写？

@@ -3,6 +3,7 @@ import { observeSqlCancellation } from '../../core/runtime/cancellation';
 import { sendCancel, type CancelDelivery } from './cancel';
 import { codeOf, failure } from './errors';
 import type { NativeClient, NativeConnection, NativeQuery, PgDriver, PostgreSQLGate, QueryControl, QueryOutput, TransactionStatus } from './driver-protocol';
+import {issuePostgreSQLReadyReceipt,issuePostgreSQLReadyFailure} from './ready-receipt';
 
 const locks = new WeakMap<object, boolean>();
 type GateCore = Omit<PostgreSQLGate, 'budgetEvidence'>;
@@ -64,13 +65,15 @@ export function reserveCore(driver: PgDriver, input: unknown): GateCore {
     } catch (error) { restore(); throw error; }
     const pristine = !Object.prototype.hasOwnProperty.call(client, 'hasExecuted');
     const status = (): TransactionStatus => {
-        if (failed) return null;
+        // pg may retain the last ReadyForQuery state after a fatal backend or
+        // socket close. A cached T/E is not a live settlement observation.
+        if (failed || !client._queryable || client._ended || ending || connection.stream.destroyed) {failed=true;return null;}
         const state = driver.Client.prototype.getTransactionStatus.call(client);
         return state === 'I' || state === 'T' || state === 'E' ? state : null;
     };
     const assertHeld = (): void => {
         if (released || !locks.has(client) || client._queryQueue !== queue || client.connection !== connection || client._ending || failed) throw failure('NATIVE_GATE_LOST');
-        if (!client._queryable || client._ended) { failed = true; throw failure('NATIVE_GATE_LOST'); }
+        if (!client._queryable || client._ended || connection.stream.destroyed) { failed = true; throw failure('NATIVE_GATE_LOST'); }
     };
     const query = async (text: string, bindings: readonly unknown[] = [], control: QueryControl = {}): Promise<QueryOutput> => {
         assertHeld();
@@ -87,6 +90,7 @@ export function reserveCore(driver: PgDriver, input: unknown): GateCore {
         return new Promise<QueryOutput>((resolve, reject) => {
             let outcome: QueryOutput | undefined; let callbackError: unknown; let active: NativeQuery | undefined;
             let settled = false; let readySeen = false; let stopReason: string | undefined;
+            let wireState:TransactionStatus|undefined;
             let cancellation: Promise<CancelDelivery> | undefined;
             let deadlineTimer: ReturnType<typeof setTimeout> | undefined; let settlementTimer: ReturnType<typeof setTimeout> | undefined;
             let stopObserving: (() => void) | undefined;
@@ -97,6 +101,7 @@ export function reserveCore(driver: PgDriver, input: unknown): GateCore {
             };
             const settle = (error: unknown, output?: QueryOutput): void => {
                 if (settled) return;
+                if(error&&readySeen&&wireState!==undefined)issuePostgreSQLReadyFailure(client,text,error,wireState,outcome&&!Array.isArray(outcome)?outcome.command:null,codeOf(callbackError));
                 settled = true; cleanup();
                 if (error) reject(error); else if (output) resolve(output); else reject(failure('RESULT_WITHOUT_SETTLEMENT'));
             };
@@ -109,13 +114,17 @@ export function reserveCore(driver: PgDriver, input: unknown): GateCore {
             const abort = (): void => stop('OPERATION_CANCELLED');
             const ready = (): void => {
                 readySeen = true;
+                const observed=driver.Client.prototype.getTransactionStatus.call(client);wireState=observed==='I'||observed==='T'||observed==='E'?observed:null;
                 void (async () => {
                     const delivery = cancellation ? await cancellation : undefined;
                     if (delivery?.sent && codeOf(callbackError) !== '57014') { failed = true; settle(failure('LATE_CANCEL_REQUIRES_ISOLATION', stopReason)); return; }
                     if (callbackError) {
                         if (stopReason && codeOf(callbackError) === '57014') { const error = failure('SERVER_CONFIRMED_QUERY_CANCELLED', stopReason); error.nativeCode = '57014'; settle(error); }
                         else settle(callbackError);
-                    } else if (!outcome) { failed = true; settle(failure('RESULT_WITHOUT_SETTLEMENT')); } else settle(undefined, outcome);
+                    } else if (!outcome) { failed = true; settle(failure('RESULT_WITHOUT_SETTLEMENT')); } else {
+                        issuePostgreSQLReadyReceipt(client,text,outcome,wireState??null);
+                        settle(undefined, outcome);
+                    }
                 })().catch(() => { failed = true; settle(failure('CANCEL_SETTLEMENT_UNPROVEN', stopReason)); });
             };
             const ended = (): void => { failed = true; settle(failure('CONNECTION_ENDED')); };

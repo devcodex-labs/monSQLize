@@ -58,7 +58,50 @@ function errorAssetBoundary(root, format, outfile) {
     };
 }
 
+/** Management settlement crosses formats, while SQL/source authority does not.
+ * Keep the default CJS import external at one exact emitted physical path. */
+function administrativeSettlementBoundary(root, outfile) {
+    const source = resolve(root, 'src/core/runtime/administrative-settlement.cts');
+    const destination = resolve(root, 'dist/shared/administrative-settlement.cjs');
+    let specifier = relative(dirname(resolve(root, outfile)), destination).replace(/\\/g, '/');
+    if (!specifier.startsWith('.')) specifier = './' + specifier;
+    return { name: 'administrative-settlement-boundary', setup(builder) {
+        builder.onResolve({ filter: /administrative-settlement\.cjs$/ }, args => {
+            const actual = resolve(args.resolveDir, args.path.replace(/\.cjs$/, '.cts'));
+            return actual === source ? { path: specifier, external: true } : undefined;
+        });
+    } };
+}
+
+/** A real mysql2 prototype has one gate even when both entry formats are used.
+ * Keep the native coordination asset external to both private SQL graphs. */
+function mysqlNativeGateBoundary(root, outfile, destination = resolve(root, 'dist/shared/mysql-native-gate.cjs')) {
+    const source = resolve(root, 'src/adapters/mysql/native-gate-installation.cts');
+    let specifier = relative(dirname(resolve(root, outfile)), destination).replace(/\\/g, '/');
+    if (!specifier.startsWith('.')) specifier = './' + specifier;
+    return { name: 'mysql-native-gate-boundary', setup(builder) {
+        builder.onResolve({ filter: /native-gate-installation\.cjs$/ }, args => {
+            const actual = resolve(args.resolveDir, args.path.replace(/\.cjs$/, '.cts'));
+            return actual === source ? { path: specifier, external: true } : undefined;
+        });
+    } };
+}
+
+async function buildMySQLNativeGate(root, outfile = 'dist/shared/mysql-native-gate.cjs', sourcemap = false) {
+    return build({
+        absWorkingDir: root, entryPoints: ['src/adapters/mysql/native-gate-installation.cts'],
+        outfile, bundle: true, packages: 'external', platform: 'node', format: 'cjs',
+        target: 'node18', sourcemap, metafile: true, logLevel: 'info',
+    });
+}
+
 async function buildRuntimeAssets(root, format, sourcemap) {
+    if (format === 'cjs') await buildMySQLNativeGate(root, undefined, sourcemap);
+    if (format === 'cjs') await build({
+        absWorkingDir: root, entryPoints: ['src/core/runtime/administrative-settlement.cts'],
+        outfile: 'dist/shared/administrative-settlement.cjs', bundle: true, packages: 'external',
+        platform: 'node', format: 'cjs', target: 'node18', sourcemap, logLevel: 'info',
+    });
     const extension = format === 'cjs' ? 'cjs' : 'mjs';
     for (const [entry, destination] of [
         ['src/core/errors/index.ts', 'core/errors'],
@@ -71,11 +114,11 @@ async function buildRuntimeAssets(root, format, sourcemap) {
             outfile,
             bundle: true, packages: 'external', platform: 'node', format,
             target: 'node18', sourcemap,
-            plugins: destination === 'core/errors' ? [] : [errorAssetBoundary(root, format, outfile)],
+            plugins: destination === 'core/errors' ? [] : [errorAssetBoundary(root, format, outfile), administrativeSettlementBoundary(root, outfile), mysqlNativeGateBoundary(root, outfile)],
             define: { MONSQLIZE_IMPORT_META_URL: format === 'cjs' ? 'undefined' : 'import.meta.url' },
             logLevel: 'info',
         });
     }
 }
 
-module.exports = { runtimeAssetBoundary, errorAssetBoundary, buildRuntimeAssets };
+module.exports = { runtimeAssetBoundary, errorAssetBoundary, buildRuntimeAssets, mysqlNativeGateBoundary, buildMySQLNativeGate };

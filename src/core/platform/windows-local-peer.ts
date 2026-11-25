@@ -4,6 +4,9 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync, s
 import { Socket } from 'node:net';
 import { join } from 'node:path';
 import { types } from 'node:util';
+import { open as openFile,realpath as realpathFile,stat as statFile } from 'node:fs/promises';
+import type { AdministrativeControl } from '../runtime/administration-input';
+import { combineCleanupFailure } from '../errors/cleanup';
 import { createError } from '../errors';
 
 interface FileIdentity { readonly path: string; readonly dev: string; readonly ino: string; readonly size: string }
@@ -18,6 +21,7 @@ export interface WindowsServerPaths {
     readonly dataDirectory: string;
     readonly pidFile: string;
     readonly pidFileFormat?: 'single-pid' | 'postgresql-postmaster-v1';
+    readonly deadlineMs?: number;
 }
 interface SocketTuple { readonly localAddress: string; readonly localPort: number; readonly remoteAddress: string; readonly remotePort: number }
 interface PeerData {
@@ -62,7 +66,8 @@ function sameFile(left: FileIdentity, right: FileIdentity, includeSize: boolean)
     return left.dev === right.dev && left.ino === right.ino && (!includeSize || left.size === right.size);
 }
 
-function executableIdentity(file: string): FileIdentity & { readonly sha256: string } {
+function executableIdentity(file: string,deadlineMs?:number): FileIdentity & { readonly sha256: string } {
+    const current=()=>{if(deadlineMs!==undefined&&Date.now()>=deadlineMs)throw createError('QUERY_TIMEOUT','Windows executable observation deadline expired');};current();
     const before = identity(file, false);
     const hash = createHash('sha256');
     const descriptor = openSync(before.path, 'r');
@@ -72,7 +77,9 @@ function executableIdentity(file: string): FileIdentity & { readonly sha256: str
         if (!opened.isFile() || opened.dev.toString() !== before.dev || opened.ino.toString() !== before.ino
             || opened.size.toString() !== before.size) fail('EXECUTABLE_OPENED_FILE_CHANGED');
         for (;;) {
+            current();
             const bytes = readSync(descriptor, buffer, 0, buffer.length, null);
+            current();
             if (!bytes) break;
             hash.update(buffer.subarray(0, bytes));
         }
@@ -113,6 +120,50 @@ export function reopenWindowsLocalApproval(value: unknown): WindowsLocalInstalla
     if (!sameFile(record.directory, actual.directory, false) || !sameFile(record.executable, actual.executable, true)
         || record.executable.sha256 !== actual.executable.sha256) fail('APPROVAL_FILE_IDENTITY_CHANGED');
     return fresh;
+}
+
+/** Explicit bootstrap re-observes potentially large executable files through
+ * cancellable chunked IO. No receipt is issued after the publication token ends. */
+export async function reopenWindowsLocalApprovalAsync(value:unknown,control:AdministrativeControl,approvedDataDirectory?:string):Promise<WindowsLocalInstallationApproval>{
+    return observeWindowsApprovalAsync(value,control,approvedDataDirectory,false);
+}
+export async function approveWindowsLocalInstallationAsync(dataDirectory:string,executable:string,control:AdministrativeControl):Promise<WindowsLocalInstallationApproval>{
+    return observeWindowsApprovalAsync({version:1,directory:{path:dataDirectory},executable:{path:executable,sha256:''}},control,dataDirectory,true);
+}
+async function observeWindowsApprovalAsync(value:unknown,control:AdministrativeControl,approvedDataDirectory:string|undefined,initial:boolean):Promise<WindowsLocalInstallationApproval>{
+    if(process.platform!=='win32')fail('WINDOWS_PROFILE_REQUIRED');
+    if(!value||typeof value!=='object'||types.isProxy(value))fail('APPROVAL_RECORD_SHAPE');
+    const expected=value as WindowsLocalApprovalRecord;
+    if(expected.version!==1||!expected.directory||!expected.executable||typeof expected.directory.path!=='string'||typeof expected.executable.path!=='string'
+        ||typeof expected.executable.sha256!=='string'||!initial&&!/^[a-f0-9]{64}$/.test(expected.executable.sha256))fail('APPROVAL_RECORD_SHAPE');
+    const observe=async(path:string,directory:boolean):Promise<FileIdentity>=>{
+        control.check();const resolved=await realpathFile(path);control.check();const actual=await statFile(resolved,{bigint:true});control.check();
+        if((directory?!actual.isDirectory():!actual.isFile())||actual.dev<=0n||actual.ino<=0n)fail('LOCAL_FILE_IDENTITY_UNAVAILABLE');
+        return Object.freeze({path:resolved,dev:String(actual.dev),ino:String(actual.ino),size:String(actual.size)});
+    };
+    const operation=(async()=>{
+        const directory=await observe(expected.directory.path,true),before=await observe(expected.executable.path,false);
+        if(approvedDataDirectory!==undefined&&!sameFile(directory,await observe(approvedDataDirectory,true),false))fail('APPROVAL_FILE_IDENTITY_CHANGED');
+        if(!initial&&(!sameFile(expected.directory,directory,false)||!sameFile(expected.executable,before,true)))fail('APPROVAL_FILE_IDENTITY_CHANGED');
+        const hash=createHash('sha256'),buffer=Buffer.allocUnsafe(65536);control.check();const handle=await openFile(before.path,'r');
+        let failure:unknown;let sha256='';
+        try{
+            control.check();const opened=await handle.stat({bigint:true});
+            if(!opened.isFile()||String(opened.dev)!==before.dev||String(opened.ino)!==before.ino||String(opened.size)!==before.size)fail('EXECUTABLE_OPENED_FILE_CHANGED');
+            let position=0;
+            for(;;){control.check();const {bytesRead}=await handle.read(buffer,0,buffer.length,position);control.check();if(!bytesRead)break;position+=bytesRead;if(BigInt(position)>opened.size)fail('EXECUTABLE_CHANGED_DURING_READ');hash.update(buffer.subarray(0,bytesRead));}
+            const final=await handle.stat({bigint:true});control.check();
+            if(BigInt(position)!==opened.size||final.dev!==opened.dev||final.ino!==opened.ino||final.size!==opened.size||final.mtimeNs!==opened.mtimeNs||final.ctimeNs!==opened.ctimeNs)fail('EXECUTABLE_HANDLE_CHANGED_DURING_READ');
+            sha256=hash.digest('hex');
+        }catch(error){failure=error;}
+        try{await handle.close();}catch(cleanup){failure=failure?combineCleanupFailure(failure,cleanup,'Executable approval read and handle cleanup failed'):cleanup;}
+        if(failure)throw failure;
+        const after=await observe(expected.executable.path,false);
+        if(!sameFile(before,after,true)||!initial&&sha256!==expected.executable.sha256)fail('APPROVAL_FILE_IDENTITY_CHANGED');
+        control.check();const record:WindowsLocalApprovalRecord=Object.freeze({version:1,directory,executable:Object.freeze({...after,sha256})});
+        const receipt:WindowsLocalInstallationApproval=Object.freeze({profile:'windows-local-process-v1'});approvals.set(receipt,record);return receipt;
+    })();
+    return control.wait(operation);
 }
 
 function socketTuple(socket: Socket): SocketTuple {
@@ -161,6 +212,7 @@ $after|ConvertTo-Json -Compress
 export function observeWindowsLocalPeer(socket: Socket, approval: WindowsLocalInstallationApproval,
     paths: WindowsServerPaths): WindowsLocalPeerReceipt {
     if (process.platform !== 'win32') fail('WINDOWS_PROFILE_REQUIRED');
+    if(paths.deadlineMs!==undefined&&(!Number.isFinite(paths.deadlineMs)||Date.now()>=paths.deadlineMs))throw createError('QUERY_TIMEOUT','Windows local peer observation deadline expired');
     const expected = windowsLocalApprovalRecord(approval);
     const actualDirectory = identity(paths.dataDirectory, true);
     if (!sameFile(expected.directory, actualDirectory, false)) fail('ACTUAL_DATA_DIRECTORY_CHANGED');
@@ -191,14 +243,15 @@ export function observeWindowsLocalPeer(socket: Socket, approval: WindowsLocalIn
         const powershell = join(process.env.SystemRoot || 'C:/Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
         const output = execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', osProgram], {
             input: JSON.stringify({ ...tuple, clientPid: process.pid, serverPid }), encoding: 'utf8',
-            windowsHide: true, timeout: 15000, maxBuffer: 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true, timeout: paths.deadlineMs===undefined?15000:Math.max(1,Math.min(15000,Math.ceil(paths.deadlineMs-Date.now()))), maxBuffer: 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'],
         });
         observed = JSON.parse(output.trim()) as typeof observed;
     } catch (cause) {
+        if(paths.deadlineMs!==undefined&&Date.now()>=paths.deadlineMs)throw createError('QUERY_TIMEOUT','Windows local peer observation deadline expired',undefined,cause instanceof Error?cause:undefined);
         return fail('OS_PEER_OBSERVATION_FAILED', cause instanceof Error ? cause : undefined);
     }
     if (observed.pid !== serverPid || typeof observed.executable !== 'string' || typeof observed.created !== 'string') fail('OS_PEER_RESULT_SHAPE');
-    const actualExecutable = executableIdentity(observed.executable);
+    const actualExecutable = executableIdentity(observed.executable,paths.deadlineMs);
     if (!sameFile(expected.executable, actualExecutable, true) || expected.executable.sha256 !== actualExecutable.sha256) fail('ACTUAL_SERVER_EXECUTABLE_CHANGED');
     if (!sameFile(pidIdentity, identity(paths.pidFile, false), true) || !readFileSync(paths.pidFile).equals(pidBytes) || nativeHandle(socket) !== handle
         || JSON.stringify(socketTuple(socket)) !== JSON.stringify(tuple)) fail('PEER_CHANGED_DURING_OBSERVATION');

@@ -1,0 +1,403 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const { resolve } = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { before, after, test } = require('node:test');
+const pg = require('pg');
+const { runPublicBusiness } = require('../../contracts/public-business.cjs');
+
+// This explicit real-server suite must fail, rather than skip, without a fixture.
+const address = process.env.MONSQLIZE_TEST_PG_URL;
+assert.ok(address, 'MONSQLIZE_TEST_PG_URL must identify a dedicated PostgreSQL fixture');
+const url = new URL(address);
+const role = 'b02_sdk_' + randomUUID().replaceAll('-', '');
+const oracle = new pg.Client({ connectionString: address, ssl: false });
+oracle.on('error', () => {});
+before(async () => {
+    await oracle.connect();
+    assert.equal((await oracle.query("SELECT current_setting('monsqlize.b02_nonce') AS n")).rows[0].n,
+        process.env.MONSQLIZE_TEST_PG_NONCE, 'Fixture identity changed');
+    await oracle.query('CREATE ROLE ' + role + ' LOGIN');
+    await require('./fixture-guard.cjs').prepareGuardRole(oracle,role);
+    await oracle.query('REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC');
+});
+after(() => oracle.end());
+
+async function fixture(t, format) {
+    const schema = 'b02_' + randomUUID().replaceAll('-', '');
+    await oracle.query('CREATE SCHEMA ' + schema);
+    await oracle.query('GRANT USAGE,CREATE ON SCHEMA ' + schema + ' TO ' + role);
+    const api = format === 'cjs' ? require('../../../dist/cjs/index.cjs')
+        : (await import(pathToFileURL(resolve(__dirname, '../../../dist/esm/index.mjs')).href)).default;
+    const endpoint = { host: url.hostname, port: Number(url.port), database: url.pathname.slice(1), user: role, tls: { mode: 'disable' } };
+    const options = extra => ({ type: 'postgresql', database: 'shop', maxTimeMS: 5000,
+        config: { source: { endpoint }, schema, connectTimeoutMS: 10000, ...extra } });
+    const runtimes = [], clients = [];
+    t.after(async () => {
+        const failures = [];
+        for (const runtime of runtimes.reverse()) try { await runtime.close(); } catch (error) { failures.push(error); }
+        for (const client of clients) try { await client.end(); } catch (error) { failures.push(error); }
+        if (failures.length) throw new AggregateError(failures, 'PostgreSQL fixture cleanup failed');
+    });
+    return { api, schema, endpoint, options,
+        root(extra, top = {}) { const root = new api({ ...options(extra), ...top }); runtimes.push(root); return root; },
+        async native() {
+            const client = new pg.Client({ host: endpoint.host, port: endpoint.port, database: endpoint.database, user: role, ssl: false });
+            clients.push(client); client.on('error', () => {}); await client.connect(); return client;
+        },
+        async absent(name) { assert.equal((await oracle.query('SELECT to_regclass($1) AS t', [schema + '.' + name])).rows[0].t, null); },
+    };
+}
+
+for (const format of ['cjs', 'esm']) {
+    for (const caseId of ['public.document-roundtrip', 'public.transaction-abort', 'public.transaction-commit', 'public.with-transaction', 'public.transaction-opaque']) {
+        test(format + ' default PostgreSQL entry: ' + caseId, async t => {
+            const f = await fixture(t, format);
+            const native = await f.native();
+            await assert.rejects(native.query('SELECT * FROM pg_control_system()'), { code: '42501' });
+            const result = await runPublicBusiness({ Constructor: f.api, config: f.options(), caseId });
+            assert.equal(result.namespace.db, 'shop');
+            if (result.visibility === 'present') {
+                const rows = (await oracle.query('SELECT canonical_key FROM ' + f.schema + '.w10_public_items')).rows;
+                assert.equal(rows.length, 1);
+                assert.deepEqual(rows[0].canonical_key, Buffer.from('msq1:' + Buffer.from(JSON.stringify(result.documentId)).toString('base64url')));
+            } else await f.absent('w10_public_items');
+        });
+    }
+
+    test(format + ' lazy catalog and first document DDL roll back with the real transaction', async t => {
+        const f = await fixture(t, format), root = f.root();
+        const access = await root.connect(), items = access.collection('items');
+        assert.equal(await items.findOne({ _id: 'none' }), null);
+        await f.absent('__msq_catalog');
+        const tx = await root.startSession();
+        try {
+            await tx.start(); await items.insertOne({ _id: 'abort' }, { session: tx.session });
+            assert.equal((await items.findOne({ _id: 'abort' }, { session: tx.session }))._id, 'abort');
+            await tx.abort(); await f.absent('items'); await f.absent('__msq_catalog');
+        } finally { await tx.end(); }
+        await items.insertOne({ _id: 'retry' });
+        assert.deepEqual((await oracle.query('SELECT row_key::text AS k FROM ' + f.schema + '.items')).rows, [{ k: '1' }]);
+    });
+
+    test(format + ' identical endpoint configs retain independent session scopes', async t => {
+        const f = await fixture(t, format), root = f.root({ databases: { other: { source: { endpoint: f.endpoint }, schema: f.schema } } });
+        const access = await root.connect(), tx = await root.startSession();
+        try {
+            await tx.start(); await access.collection('items').insertOne({ _id: 'pending' }, { session: tx.session });
+            await assert.rejects(access.db('other').collection('items').insertOne({ _id: 'wrong' }, { session: tx.session }), { code: 'TRANSACTION_SCOPE_MISMATCH' });
+            await tx.abort(); await f.absent('items');
+        } finally { await tx.end(); }
+    });
+
+    test(format + ' exact native Client aliases share a transaction and borrowed close returns the handle', async t => {
+        const f = await fixture(t, format), native = await f.native(); let ended = 0;
+        native.on('end', () => ended++);
+        const root = f.root({ source: { connection: native }, databases: { other: { source: { connection: native }, schema: f.schema } } });
+        const access = await root.connect(), tx = await root.startSession();
+        try {
+            await tx.start(); await access.collection('items').insertOne({ _id: 'alias' }, { session: tx.session });
+            assert.equal((await access.db('other').collection('items').findOne({ _id: 'alias' }, { session: tx.session }))._id, 'alias');
+            await tx.commit();
+        } finally { await tx.end(); }
+        await root.close(); assert.equal(ended, 0);
+        assert.equal((await native.query('SELECT 31::int AS n')).rows[0].n, 31);
+    });
+
+    for (const first of ['owned', 'borrowed']) test(format + ' native alias ownership conflict rejects before handoff: ' + first, async t => {
+        const f = await fixture(t, format), native = await f.native(); let ended = 0;
+        native.on('end', () => ended++);
+        const root = f.root({ source: { connection: native, ownership: first }, databases: { other: {
+            source: { connection: native, ownership: first === 'owned' ? 'borrowed' : 'owned' }, schema: f.schema,
+        } } });
+        await assert.rejects(root.connect(), { code: 'INVALID_CONFIG' });
+        await root.close(); assert.equal(ended, 0);
+        assert.equal((await native.query('SELECT 41::int AS n')).rows[0].n, 41);
+        await f.absent('__msq_catalog');
+    });
+
+    test(format + ' accepted owned Client closes exactly once', async t => {
+        const f = await fixture(t, format), native = await f.native(); let ended = 0;
+        native.on('end', () => ended++);
+        const root = f.root({ source: { connection: native, ownership: 'owned' } });
+        const access = await root.connect(); await access.collection('items').insertOne({ _id: 'owned' });
+        await root.close(); await root.close(); assert.equal(ended, 1);
+    });
+
+    test(format + ' later mapping rejection transfers neither of two owned native Clients', async t => {
+        const f = await fixture(t, format), first = await f.native(), second = await f.native(); let ended = 0;
+        first.on('end', () => ended++); second.on('end', () => ended++);
+        await oracle.query('CREATE TABLE ' + f.schema + '.foreign_table(id int)');
+        const root = f.root({ source: { connection: first, ownership: 'owned' }, databases: {
+            other: { source: { connection: second, ownership: 'owned' }, schema: f.schema },
+        }, mappings: { '["other","invalid"]': { mode: 'document', table: 'foreign_table' } } });
+        await assert.rejects(root.connect(), { code: 'MAPPING_INVALID' });
+        await root.close(); assert.equal(ended, 0);
+        for (const native of [first, second]) assert.equal((await native.query('SELECT 71::int AS n')).rows[0].n, 71);
+        await f.absent('__msq_catalog');
+    });
+
+    test(format + ' failed owned mapping admission returns the original native Client without end', async t => {
+        const f = await fixture(t, format), native = await f.native(); let ended = 0;
+        native.on('end', () => ended++);
+        await oracle.query('CREATE TABLE ' + f.schema + '.foreign_table(id int)');
+        const root = f.root({ source: { connection: native, ownership: 'owned' }, mappings: {
+            '["shop","mapped"]': { mode: 'document', table: 'foreign_table' },
+        } });
+        await assert.rejects(root.connect(), { code: 'MAPPING_INVALID' });
+        await root.close(); assert.equal(ended, 0);
+        assert.equal((await native.query('SELECT 51::int AS n')).rows[0].n, 51);
+        await f.absent('__msq_scope_source');
+    });
+
+    test(format + ' same-source strict alias blocks writes before any catalog DDL', async t => {
+        const f = await fixture(t, format), native = await f.native();
+        const root = f.root({ source: { connection: native }, databases: { other: { source: { connection: native }, schema: f.schema } }, mappings: {
+            '["shop","items"]': { mode: 'document', table: 'shared_items' },
+            '["other","strict"]': { mode: 'document', table: 'shared_items' },
+        } }, { writePathPolicy: { namespaces: { 'other.strict': 'model-only' } } });
+        const access = await root.connect();
+        await assert.rejects(access.collection('items').insertOne({ _id: 'denied' }), { code: 'INVALID_OPERATION' });
+        await f.absent('shared_items'); await f.absent('__msq_catalog');
+    });
+
+    test(format + ' prior runtime aliases do not import private write policies into the current runtime', async t => {
+        const f = await fixture(t, format);
+        const prior = f.root({ mappings: { '["old","oldItems"]': { mode: 'document', table: 'shared_items' } } }, { database: 'old' });
+        const priorAccess = await prior.connect(); await priorAccess.collection('oldItems').insertOne({ _id: 'prior' }); await prior.close();
+        const current = f.root({ mappings: { '["new","public"]': { mode: 'document', table: 'shared_items' } } }, {
+            database: 'new', writePathPolicy: { default: 'model-only', namespaces: { 'new.public': 'allow-both' } },
+        });
+        const access = await current.connect(); await access.collection('public').insertOne({ _id: 'current' });
+        assert.equal((await access.collection('public').findOne({ _id: 'current' }))._id, 'current');
+        assert.equal((await oracle.query('SELECT count(*)::int AS n FROM ' + f.schema + '.shared_items')).rows[0].n, 2);
+    });
+
+    test(format + ' transaction admission errors retain validate context without invoking callbacks', async t => {
+        const f = await fixture(t, format), root = f.root(); await root.connect();
+        const check = code => error => {
+            assert.equal(error.code, code); assert.equal(error.context.backend, 'postgresql');
+            assert.equal(error.context.phase, 'validate'); assert.equal(error.context.outcome, 'not-started');
+            assert.equal(typeof error.context.operationId, 'string'); return true;
+        };
+        await assert.rejects(root.startSession({ readConcern: { level: 'majority' } }), check('INVALID_ARGUMENT'));
+        await assert.rejects(root.startSession({ pool: 'unknown' }), check('POOL_NOT_FOUND'));
+        await assert.rejects(root.startSession({ database: 'unknown' }), check('INVALID_DATABASE_NAME'));
+        await assert.rejects(root.withTransaction(null), check('INVALID_ARGUMENT'));
+        let invoked = false;
+        await assert.rejects(root.withTransaction(async () => { invoked = true; }, { timeout: -1 }), check('INVALID_ARGUMENT'));
+        assert.equal(invoked, false); await f.absent('__msq_catalog');
+    });
+
+    test(format + ' public transaction defaults override role RR and readonly defaults', async t => {
+        const f = await fixture(t, format);
+        const seed = f.root(), seedAccess = await seed.connect();
+        await seedAccess.collection('items').insertOne({ _id: 'visible', value: 'before' });
+        await seed.close();
+        await oracle.query("ALTER ROLE " + role + " SET default_transaction_isolation TO 'repeatable read'");
+        await oracle.query('ALTER ROLE ' + role + ' SET default_transaction_read_only TO on');
+        let root;
+        try {
+            const native = await f.native();
+            assert.deepEqual((await native.query("SELECT current_setting('transaction_isolation') AS isolation,current_setting('transaction_read_only') AS readonly")).rows,
+                [{ isolation: 'repeatable read', readonly: 'on' }]);
+            root = f.root(); const access = await root.connect(), tx = await root.startSession();
+            try {
+                await tx.start();
+                assert.equal((await access.collection('items').findOne({ _id: 'visible' }, { session: tx.session })).value, 'before');
+                await oracle.query('UPDATE ' + f.schema + '.items SET document_payload=convert_to($1,\'UTF8\')',
+                    [JSON.stringify({ _id: 'visible', value: 'after' })]);
+                assert.equal((await access.collection('items').findOne({ _id: 'visible' }, { session: tx.session })).value, 'after',
+                    'READ COMMITTED must see a native commit after the first transaction read');
+                await access.collection('items').insertOne({ _id: 'explicit-write' }, { session: tx.session });
+                assert.equal((await access.collection('items').findOne({ _id: 'explicit-write' }, { session: tx.session }))._id, 'explicit-write');
+                await tx.abort();
+                assert.equal(Number((await oracle.query('SELECT count(*) AS n FROM ' + f.schema + '.items')).rows[0].n), 1);
+            } finally { await tx.end(); }
+        } finally {
+            const failures = [];
+            for (const action of [() => root?.close(),
+                () => oracle.query('ALTER ROLE ' + role + ' RESET default_transaction_isolation'),
+                () => oracle.query('ALTER ROLE ' + role + ' RESET default_transaction_read_only')]) {
+                try { await action(); } catch (error) { failures.push(error); }
+            }
+            if (failures.length) throw new AggregateError(failures, 'Role default restoration failed');
+        }
+    });
+
+    for (const [sourceReadonly, transactionReadonly] of [[false, true], [true, true], [true, false]]) test(format + ' readonly precedence: source=' + sourceReadonly + ', transaction=' + transactionReadonly, async t => {
+        const f = await fixture(t, format), root = f.root({ readonly: sourceReadonly }), access = await root.connect();
+        const tx = await root.startSession({ readOnly: transactionReadonly, isolationLevel: 'serializable' });
+        try {
+            await tx.start();
+            await assert.rejects(access.collection('items').insertOne({ _id: 'denied' }, { session: tx.session }), error => {
+                assert.equal(error.code, 'INVALID_OPERATION');
+                assert.equal(error.details.reason, sourceReadonly ? 'READ_ONLY_SOURCE' : 'READ_ONLY_TRANSACTION');
+                assert.equal(error.context.phase, 'validate'); assert.equal(error.context.outcome, 'not-started'); return true;
+            });
+            assert.equal(tx.state, 'active');
+            assert.equal(await access.collection('items').findOne({ _id: 'denied' }, { session: tx.session }), null);
+            await tx.commit(); await f.absent('items'); await f.absent('__msq_catalog');
+        } finally { await tx.end(); }
+    });
+
+    test(format + ' repeatable read retains the first snapshot across a native commit', async t => {
+        const f = await fixture(t, format), root = f.root(), access = await root.connect(), items = access.collection('items');
+        await items.insertOne({ _id: 'visible', value: 'before' });
+        const tx = await root.startSession({ isolationLevel: 'repeatable-read' });
+        try {
+            await tx.start(); assert.equal((await items.findOne({ _id: 'visible' }, { session: tx.session })).value, 'before');
+            await oracle.query('UPDATE ' + f.schema + '.items SET document_payload=convert_to($1,\'UTF8\')', [JSON.stringify({ _id: 'visible', value: 'after' })]);
+            assert.equal((await items.findOne({ _id: 'visible' }, { session: tx.session })).value, 'before');
+            await tx.abort();
+        } finally { await tx.end(); }
+        assert.equal((await items.findOne({ _id: 'visible' })).value, 'after');
+    });
+
+    test(format + ' confirmed serializable conflict retries the whole public callback once', async t => {
+        const f = await fixture(t, format), root = f.root(), access = await root.connect(), items = access.collection('items'), native = await f.native();
+        await items.insertOne({ _id: 'visible', value: 0 }); let calls = 0;
+        const marker = {};
+        const result = await root.withTransaction(async tx => {
+            calls++;
+            if (calls === 1) {
+                await native.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+                await native.query('SELECT count(*) FROM ' + f.schema + '.items');
+                assert.equal((await items.findOne({ _id: 'visible' }, { session: tx.session })).value, 0);
+                await native.query('UPDATE ' + f.schema + '.items SET document_payload=convert_to($1,\'UTF8\')', [JSON.stringify({ _id: 'visible', value: 1 })]);
+                await native.query('COMMIT');
+            } else assert.equal((await items.findOne({ _id: 'visible' }, { session: tx.session })).value, 1);
+            await items.insertOne({ _id: 'committed' }, { session: tx.session }); return marker;
+        }, { isolationLevel: 'serializable', maxRetries: 1, retryDelay: 0, enableRetry: true });
+        assert.strictEqual(result, marker); assert.equal(calls, 2);
+        assert.equal((await oracle.query('SELECT count(*)::int AS n FROM ' + f.schema + '.items')).rows[0].n, 2);
+    });
+
+    test(format + ' commit-time serializable conflict confirms rollback before callback retry', async t => {
+        const f = await fixture(t, format), root = f.root(), access = await root.connect(), items = access.collection('items'), native = await f.native();
+        const readItems = access.collection('read_items');
+        await items.insertOne({ _id: 'seed' }); await readItems.insertOne({ _id: 'visible', value: 0 }); let calls = 0, firstCallbackCompleted = false;
+        const result = await root.withTransaction(async tx => {
+            calls++;
+            if (calls === 1) {
+                await native.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+                await native.query('SAVEPOINT read_probe');
+                await native.query('SELECT count(*) FROM ' + f.schema + '.items');
+                await native.query('ROLLBACK TO SAVEPOINT read_probe');
+                const locks = (await native.query('SELECT mode FROM pg_locks WHERE pid=pg_backend_pid() AND relation=to_regclass($1)', [f.schema + '.items'])).rows.map(row => row.mode);
+                assert(locks.includes('SIReadLock'), 'The native transaction must retain a real SSI predicate dependency');
+                assert.equal(locks.includes('AccessShareLock'), false, 'Release the ordinary relation lock before SDK exclusive document protection');
+                assert.equal((await readItems.findOne({ _id: 'visible' }, { session: tx.session })).value, 0);
+                await native.query('UPDATE ' + f.schema + '.read_items SET document_payload=convert_to($1,\'UTF8\')', [JSON.stringify({ _id: 'visible', value: 1 })]);
+            }
+            await items.insertOne({ _id: 'committed' }, { session: tx.session });
+            if (calls === 1) { await native.query('COMMIT'); firstCallbackCompleted = true; }
+            else assert.equal(firstCallbackCompleted, true, 'The original callback completed before the SDK COMMIT conflict');
+            return 'committed';
+        }, { isolationLevel: 'serializable', maxRetries: 1, retryDelay: 0, enableRetry: true });
+        assert.equal(result, 'committed'); assert.equal(calls, 2); assert.equal(firstCallbackCompleted, true);
+        assert.equal((await oracle.query('SELECT count(*)::int AS n FROM ' + f.schema + '.items')).rows[0].n, 2);
+    });
+
+    test(format + ' callback failures preserve their identity and real rollback', async t => {
+        const f = await fixture(t, format), root = f.root(), access = await root.connect();
+        const sentinel = Object.assign(new Error('application callback failed'), { code: 'WRITE_CONFLICT' }); let calls = 0;
+        await assert.rejects(root.withTransaction(async tx => {
+            calls++;
+            await access.collection('items').insertOne({ _id: 'rollback' }, { session: tx.session });
+            throw sentinel;
+        }), error => error === sentinel);
+        assert.equal(calls, 1, 'A user error code cannot fabricate native retry authority');
+        await f.absent('items'); await f.absent('__msq_catalog');
+    });
+
+    test(format + ' public inputs snapshot before queueing and closed accessors reject', async t => {
+        const f = await fixture(t, format), root = f.root(), access = await root.connect(), items = access.collection('items');
+        const tx = await root.startSession(); await tx.start();
+        const document = { _id: 'before', nested: { value: 'before' } }, pending = items.insertOne(document);
+        document._id = 'after'; document.nested.value = 'after';
+        await tx.abort(); await tx.end(); await pending;
+        assert.equal((await items.findOne({ _id: 'before' })).nested.value, 'before');
+        assert.equal(await items.findOne({ _id: 'after' }), null);
+        await root.close(); assert.throws(() => items.findOne({}), { code: 'CONNECTION_CLOSED' });
+    });
+
+    test(format+' empty connect and session allocation do not install or require a metadata module',async t=>{
+        const f=await fixture(t,format),unqualified='plain_'+randomUUID().replaceAll('-','');
+        await oracle.query('CREATE ROLE '+unqualified+' LOGIN');
+        t.after(async()=>{await oracle.query('DROP OWNED BY '+unqualified);await oracle.query('DROP ROLE '+unqualified);});
+        await oracle.query('GRANT USAGE,CREATE ON SCHEMA '+f.schema+' TO '+unqualified);
+        const root=f.root({source:{endpoint:{...f.endpoint,user:unqualified}}}),db=await root.connect();
+        await assert.rejects(db.collection('items').findOne({}),error=>error.code==='EXTENSION_UNAVAILABLE'&&error.details.reason==='PG_METADATA_GUARD_REQUIRED'&&error.context.phase==='validate'&&error.context.outcome==='not-started');
+        await f.absent('__msq_scope_source');await f.absent('__msq_catalog');
+        const tx=await root.startSession();await tx.start();await tx.commit();await tx.end();
+    });
+
+    for(const stop of ['sdk-signal','sdk-deadline','external-cancel'])test(format+' guard lock wait '+stop+' preserves cancellation attribution and session recovery',async t=>{
+        const f=await fixture(t,format),native=await f.native(),root=f.root({source:{connection:native,ownership:'borrowed'}}),db=await root.connect();
+        const items=db.collection('items'),prior=db.collection('prior');await items.insertOne({_id:'kept',value:1});
+        const tx=await root.startSession({isolationLevel:'repeatable-read',timeout:15000});await tx.start();
+        let pending,locked=false,committed=false;
+        try{
+            await prior.insertOne({_id:'previous',value:7},{session:tx.session});
+            await oracle.query('BEGIN');await oracle.query('LOCK TABLE '+f.schema+'.items IN ACCESS EXCLUSIVE MODE');locked=true;
+            const controller=new AbortController();
+            pending=items.findOne({_id:'kept'},{session:tx.session,signal:controller.signal,maxTimeMS:stop==='sdk-deadline'?1000:5000}).then(value=>({value}),error=>({error}));
+            let waiting=false;
+            for(let attempt=0;attempt<100;attempt++){
+                waiting=(await oracle.query("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a ON a.pid=l.pid WHERE l.pid=$1 AND l.relation=$2::regclass AND NOT l.granted AND a.query LIKE '%WITH request AS MATERIALIZED%' AND a.query LIKE '%monsqlize_guard.reply%') AS waiting",[native.processID,f.schema+'.items'])).rows[0].waiting;
+                if(waiting)break;await new Promise(resolve=>setTimeout(resolve,20));
+            }
+            assert.equal(waiting,true,'The actual guard must be waiting for the protected target lock');
+            if(stop==='sdk-signal')controller.abort();
+            if(stop==='external-cancel')assert.equal((await oracle.query('SELECT pg_catalog.pg_cancel_backend($1) AS cancelled',[native.processID])).rows[0].cancelled,true);
+            const {error}=await pending;
+            assert.equal(error?.code,stop==='sdk-signal'?'OPERATION_CANCELLED':stop==='sdk-deadline'?'QUERY_TIMEOUT':'DATABASE_ERROR');
+            assert.equal(error.context.nativeCode,'57014');assert.equal(error.context.phase,'execute');assert.equal(error.context.outcome,'rolled-back');
+            await oracle.query('ROLLBACK');locked=false;
+            assert.equal((await items.findOne({_id:'kept'},{session:tx.session})).value,1);
+            await tx.commit();committed=true;assert.equal((await prior.findOne({_id:'previous'})).value,7);
+        }finally{
+            if(locked)await oracle.query('ROLLBACK');
+            if(pending)await pending;
+            if(!committed)await tx.abort();await tx.end();
+        }
+    });
+    test(format+' catalog generation committed during guard wait invalidates the old runtime before business dispatch',async t=>{
+        const f=await fixture(t,format),native=await f.native(),root=f.root({source:{connection:native,ownership:'borrowed'}}),db=await root.connect();
+        const items=db.collection('items');await items.insertOne({_id:'kept',value:3});await items.findOne({_id:'kept'});
+        const tx=await root.startSession({isolationLevel:'repeatable-read',timeout:15000});await tx.start();
+        const table=f.schema+'."__msq_scope_source"';let locked=false,pending;
+        try{
+            await oracle.query('BEGIN');locked=true;await oracle.query('UPDATE '+table+' SET source_generation=$1',[randomUUID()]);
+            pending=items.findOne({_id:'kept'},{session:tx.session}).then(value=>({value}),error=>({error}));
+            let waiting=false;
+            for(let attempt=0;attempt<100;attempt++){
+                waiting=(await oracle.query("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a ON a.pid=l.pid WHERE l.pid=$1 AND l.relation=$2::regclass AND NOT l.granted AND a.query LIKE '%monsqlize_guard.reply%') AS waiting",[native.processID,table])).rows[0].waiting;
+                if(waiting)break;await new Promise(resolve=>setTimeout(resolve,20));
+            }
+            assert.equal(waiting,true);await oracle.query('COMMIT');locked=false;
+            const {error}=await pending;assert.equal(error?.code,'MAPPING_STALE');assert.equal(error.context.phase,'validate');assert.equal(error.context.outcome,'not-started');
+            await tx.abort();await tx.end();
+            const fresh=f.root(),access=await fresh.connect();assert.equal((await access.collection('items').findOne({_id:'kept'})).value,3);
+        }finally{if(locked)await oracle.query('ROLLBACK');if(pending)await pending;}
+    });
+    test(format+' first managed DDL refuses an enabled callback before the same-role side effect',async t=>{
+        const f=await fixture(t,format),event='sdk_event_'+randomUUID().replaceAll('-',''),sequence=f.schema+'.counter';
+        await oracle.query('CREATE SEQUENCE '+sequence);await oracle.query('GRANT USAGE ON SEQUENCE '+sequence+' TO '+role);
+        await oracle.query('CREATE FUNCTION '+f.schema+'.audit_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.nextval(\''+sequence+'\'::regclass); END $$');
+        await oracle.query('CREATE EVENT TRIGGER '+event+' ON ddl_command_start EXECUTE FUNCTION '+f.schema+'.audit_ddl()');
+        try{
+            await oracle.query('SET ROLE '+role);await oracle.query('BEGIN');
+            try{await oracle.query('CREATE TABLE '+f.schema+'.positive(value int)');}finally{await oracle.query('ROLLBACK');await oracle.query('RESET ROLE');}
+            assert.equal((await oracle.query('SELECT is_called FROM '+sequence)).rows[0].is_called,true);
+            await oracle.query('ALTER SEQUENCE '+sequence+' RESTART WITH 1');assert.equal((await oracle.query('SELECT is_called FROM '+sequence)).rows[0].is_called,false);
+            const root=f.root(),db=await root.connect();
+            await assert.rejects(db.collection('items').insertOne({_id:'blocked'}),error=>error.code==='SQL_POLICY_UNRESOLVED'&&error.context.phase==='validate'&&error.context.outcome==='not-started');
+            assert.equal((await oracle.query('SELECT is_called FROM '+sequence)).rows[0].is_called,false);
+            await f.absent('__msq_scope_source');await f.absent('__msq_catalog');await f.absent('items');
+        }finally{await oracle.query('DROP EVENT TRIGGER '+event);}
+    });
+}

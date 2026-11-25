@@ -7,6 +7,11 @@ import { SQLitePublicRootHost } from './runtime-sqlite-public';
 import type { Logger } from '../core/logger';
 import { normalizePostgreSQLConfig } from '../adapters/postgresql/config';
 import { normalizeMySQLConfig } from '../adapters/mysql/config';
+import { createPostgreSQLHostFactory } from './runtime-postgresql-public';
+import { PostgreSQLInstallationRegistry } from '../adapters/postgresql/installation-registry';
+import { registerPostgreSQLAdministrativeTarget } from './runtime-administration';
+export { bootstrapLocalInstallations } from './runtime-administration';
+export { installLocalPostgreSQL,resumeLocalPostgreSQL } from '../adapters/postgresql/installation-manager';
 
 export interface RuntimeSqlHostContext {
     /** Owner-facing capability only; never return the business driver handle. */
@@ -51,11 +56,12 @@ export function createRuntimeSqlOwner<TRuntime extends { emit(event: string, pay
     }
     if (isPostgreSQL(options)) {
         const normalized: PostgreSQLOptions = Object.freeze({ ...options, config: normalizePostgreSQLConfig(options.config, options.database ?? options.databaseName) });
-        const selected = additional.postgresql;
+        const approvals=new PostgreSQLInstallationRegistry();
+        const lifecycle=registerPostgreSQLAdministrativeTarget(runtime,approvals);
+        const selected = additional.postgresql ?? createPostgreSQLHostFactory(approvals);
         return new RuntimeSqlOwner(runtime, generation => {
-            if (!selected) throw createError('INVALID_OPERATION', 'PostgreSQL root host must be registered by the entry composition');
             return selected(normalized, identity(), generation, context);
-        }, onState);
+        }, onState,lifecycle);
     }
     if (isMySQL(options)) {
         const normalized: MySQLOptions = Object.freeze({ ...options, config: normalizeMySQLConfig(options.config, options.database ?? options.databaseName) });

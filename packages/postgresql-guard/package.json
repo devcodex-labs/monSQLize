@@ -1,0 +1,9 @@
+{
+  "name": "@monsqlize/postgresql-guard",
+  "version": "0.1.0",
+  "description": "Controlled PostgreSQL server metadata guard for monSQLize",
+  "license": "Apache-2.0",
+  "private": true,
+  "files": ["src", "build.cjs", "install.sql", "upgrade-0.1.0-metadata-2.sql", "README.md"],
+  "scripts": { "build": "node build.cjs" }
+}
