@@ -8,12 +8,17 @@ import {MySQLObjectWitnesses} from './object-witness';
 import {MySQLManifestCatalog} from './manifest-catalog';
 import {withMySQLUnit} from './operation';
 import {stampMySQLPreDispatch} from './operation-evidence';
+import type {MySQLCatalogManifest,MySQLManifestLimits} from './catalog-manifest';
+import {withMySQLMetadataBudget} from './metadata-budget';
+import {observeMySQLReservedNames} from './directory-observation';
 
 /** Internal catalog capability, never a public configuration value. A stored
  * server UUID or registration generation does not upgrade its source proof. */
 export interface MySQLCatalogAuthority {readonly profile:'connection-local-observation'}
 export interface MySQLCatalogAbsenceObservation {readonly kind:'unresolved-absence'}
-interface State {readonly owner:MySQLResourceOwner;readonly source:SqlSourcePort;readonly catalog:MySQLManifestCatalog}
+export interface MySQLRegisteredCatalogObservation {readonly kind:'registered';readonly manifest:MySQLCatalogManifest}
+type Observation=MySQLCatalogAbsenceObservation|MySQLRegisteredCatalogObservation;
+interface State {readonly owner:MySQLResourceOwner;readonly source:SqlSourcePort;readonly catalog:MySQLManifestCatalog;readonly limits:MySQLManifestLimits}
 const authorities=new WeakMap<MySQLCatalogAuthority,State>();
 
 function current(authority:MySQLCatalogAuthority,source:SqlSourcePort,context:SqlExecutionContext):State {
@@ -22,18 +27,26 @@ function current(authority:MySQLCatalogAuthority,source:SqlSourcePort,context:Sq
     return value;
 }
 
-function visibilityUnresolved(context:SqlExecutionContext):Error{return attachFailureContext(createError('SQL_POLICY_UNRESOLVED','MySQL complete reserved-name visibility proof is not yet available',{reason:'MYSQL_DIRECTORY_VISIBILITY_UNPROVEN'}),{backend:'mysql',phase:'validate',outcome:'not-started',operationId:context.operationId,...(context.transactionId===undefined?{}:{transactionId:context.transactionId})});}
-/** An I_S empty result can mean ACL-hidden metadata. It never authorizes
- * initialization. Positive fixed rows also cannot exclude a hidden legacy
- * object. Until that separate proof exists, refuse operational admission. */
-export async function readMySQLCatalogAuthority(authority:MySQLCatalogAuthority,source:SqlSourcePort,context:SqlExecutionContext,unit:SqlUnitOfWork):Promise<MySQLCatalogAbsenceObservation>{
-    const manifest=await current(authority,source,context).catalog.read(context,unit);
-    if(manifest)throw stampMySQLPreDispatch(context,visibilityUnresolved(context));
-    return Object.freeze({kind:'unresolved-absence'});
+async function observe(value:State,context:SqlExecutionContext,unit:SqlUnitOfWork):Promise<Observation>{
+    return withMySQLMetadataBudget(value.owner,context,value.limits,async budget=>{
+        const manifest=await value.catalog.read(context,unit);
+        // The empty ordinary connection remains usable without a module.
+        // Its permission-filtered absence still grants no initialization.
+        if(!manifest)return Object.freeze({kind:'unresolved-absence'});
+        const mask=await observeMySQLReservedNames(value.owner,value.source,context,unit,value.source.source.namespace,budget);
+        if(mask!==3){const error=attachFailureContext(createError(mask&12?'MAPPING_INVALID':'MAPPING_STALE','MySQL fixed directory is mixed or incomplete',{reason:'MYSQL_DIRECTORY_PROFILE_CHANGED',mask}),{backend:'mysql',phase:'validate',outcome:'not-started',operationId:context.operationId,...(context.transactionId===undefined?{}:{transactionId:context.transactionId})});throw stampMySQLPreDispatch(context,error);}
+        await value.catalog.verifyStorage(context,unit);
+        return Object.freeze({kind:'registered',manifest});
+    });
+}
+/** Positive observations have current dictionary name protection and actual
+ * storage validation. Neither result grants initialization or strong identity. */
+export async function readMySQLCatalogAuthority(authority:MySQLCatalogAuthority,source:SqlSourcePort,context:SqlExecutionContext,unit:SqlUnitOfWork):Promise<Observation>{
+    return observe(current(authority,source,context),context,unit);
 }
 
-/** Candidate ordinary-source observer, not the default public host. Complete
- * reserved-name visibility remains pending; existing catalogs fail closed.
+/** Ordinary-source catalog observer, not the default public host. Its current
+ * four-name proof is separate from installation/prefix/routine conflict checks.
  * The registry retains responsibility for
  * all-or-none admission and every early/late failure. No endpoint equivalence,
  * installation receipt or persistent database identity is inferred here. */
@@ -49,8 +62,8 @@ export async function prepareMySQLCatalog(input:MySQLCatalogPreparation):Promise
     const context:SqlExecutionContext=Object.freeze({...input.control,source:source.source,leaseId:source.leaseId,runtimeId:input.runtimeId,scopeGeneration:input.generation,
         policyFingerprint:'mysql-catalog-admission-v1',projectionFingerprint:'metadata',readOnly:true});
     // Retention above precedes this first catalog await, including failure.
-    const manifest=await withMySQLUnit(input.owner,source,context,unit=>catalog.read(context,unit));
-    if(manifest)throw visibilityUnresolved(context);
-    authorities.set(authority,{owner:input.owner,source,catalog});
+    const state:State={owner:input.owner,source,catalog,limits:input.limits};
+    await withMySQLUnit(input.owner,source,context,unit=>observe(state,context,unit));
+    authorities.set(authority,state);
     return Object.freeze({source,authority});
 }

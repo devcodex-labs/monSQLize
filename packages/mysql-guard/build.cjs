@@ -10,14 +10,14 @@ function options(args){
 }
 async function build(args){
     const selected=options(args);if(process.platform!=='win32'||process.arch!=='x64')throw Error('Only the qualified Windows x64 build route is available');
-    const profile=JSON.parse(fs.readFileSync(path.join(__dirname,'profiles/windows-x64-mysql-8.4.13.json')));
+    const profilePath='profiles/windows-x64-mysql-8.4.13.json',profileBytes=fs.readFileSync(path.join(__dirname,profilePath)),profile=JSON.parse(profileBytes);
     const server=fs.realpathSync(selected.server),pdb=fs.realpathSync(selected.pdb),compiler=fs.realpathSync(selected.compiler),output=path.resolve(selected.output);
     for(const file of [server,pdb,compiler])if(!fs.statSync(file).isFile())throw Error('Build inputs must be ordinary files');
     if(fs.existsSync(output))throw Error('The build output must be a new directory');
     if(await hashFile(server)!==profile.serverSHA256||await hashFile(pdb)!==profile.pdbSHA256)throw Error('Exact supported server and publisher PDB are required');
-    const inputs=['build.cjs','tools/generate-layout.cjs','tools/layout-probe.c','src/guard.c','vendor/mysql-udf-types.h','vendor/LICENSE.mysql.txt','profiles/windows-x64-mysql-8.4.13.json','package.json','README.md','install.sql','THIRD_PARTY_NOTICES.md'];
+    const inputs=['build.cjs','tools/generate-layout.cjs','tools/generate-directory-layout.cjs','tools/layout-probe.c','tools/directory-symbols.c','src/guard.c','src/directory.inc','vendor/mysql-udf-types.h','vendor/LICENSE.mysql.txt','profiles/windows-x64-mysql-8.4.13.json','package.json','README.md','install.sql','THIRD_PARTY_NOTICES.md'];
     fs.mkdirSync(output,{recursive:true});
-    const captured=inputs.map(relative=>{const file=path.join(__dirname,relative),bytes=fs.readFileSync(file),snapshot=path.join(output,'source',relative);fs.mkdirSync(path.dirname(snapshot),{recursive:true});fs.writeFileSync(snapshot,bytes,{flag:'wx'});return{file:relative,snapshot:path.relative(output,snapshot),bytes:bytes.length,sha256:sha(bytes)};});
+    const captured=inputs.map(relative=>{const file=path.join(__dirname,relative),bytes=relative===profilePath?profileBytes:fs.readFileSync(file),snapshot=path.join(output,'source',relative);fs.mkdirSync(path.dirname(snapshot),{recursive:true});fs.writeFileSync(snapshot,bytes,{flag:'wx'});return{file:relative,snapshot:path.relative(output,snapshot),bytes:bytes.length,sha256:sha(bytes)};});
     const receipt={status:'building',componentOnly:true,wholeProductAcceptance:false,profile:profile.id,platform:process.platform,arch:process.arch,node:process.version,
         server:{file:server,sha256:profile.serverSHA256},pdb:{file:pdb,sha256:profile.pdbSHA256},compiler:{file:compiler,sha256:await hashFile(compiler)},inputs:captured,commands:[]};
     const writeReceipt=()=>fs.writeFileSync(path.join(output,'build.json'),JSON.stringify(receipt,null,2)+'\n');
@@ -37,11 +37,17 @@ async function build(args){
         const {generateLayout}=require(path.join(output,'source/tools/generate-layout.cjs'));
         const provenance=generateLayout({server,layoutFile,pdb:receipt.pdb,output:path.join(include,'mysql-observer-layout.h')});
         if(provenance.header.sha256!==profile.generatedHeaderSHA256)throw Error('Generated ABI layout differs from the reviewed profile');
+        const directoryProbe=path.join(output,'directory-symbols.exe');
+        run(compiler,['cc','-target','x86_64-windows-gnu','-O2','-Wall','-Werror',path.join(output,'source/tools/directory-symbols.c'),'-ldbghelp','-o',directoryProbe],'compile-directory-symbols');
+        const directorySymbols=run(directoryProbe,[server,path.dirname(pdb)],'extract-directory-symbols'),symbolsFile=path.join(output,'directory-symbols.json');fs.writeFileSync(symbolsFile,directorySymbols,{flag:'wx'});
+        const {generateDirectoryLayout}=require(path.join(output,'source/tools/generate-directory-layout.cjs'));
+        const directory=generateDirectoryLayout({server,layoutFile,symbolsFile,output:path.join(include,'mysql-directory-layout.h'),baseValues:provenance.values});
+        if(directory.headerSHA256!==profile.generatedDirectoryHeaderSHA256)throw Error('Generated directory ABI differs from the reviewed profile');
         fs.copyFileSync(path.join(output,'source/vendor/mysql-udf-types.h'),path.join(include,'mysql-udf-types.h'),fs.constants.COPYFILE_EXCL);
         const library=path.join(output,'monsqlize_mysql_guard_v1.dll');
         run(compiler,['cc','-target','x86_64-windows-gnu','-shared','-O2','-Wall','-Werror','-I',include,path.join(output,'source/src/guard.c'),'-lbcrypt','-o',library],'compile-guard');
         if(await hashFile(server)!==profile.serverSHA256||await hashFile(pdb)!==profile.pdbSHA256)throw Error('Build inputs changed while building');
-        Object.assign(receipt,{status:'compiled-unverified',library:{file:library,sha256:await hashFile(library)},layout:provenance});writeReceipt();
+        Object.assign(receipt,{status:'compiled-unverified',library:{file:library,sha256:await hashFile(library)},layout:provenance,directory});writeReceipt();
         process.stdout.write(JSON.stringify({output,status:receipt.status,library:receipt.library})+'\n');return receipt;
     }catch(error){receipt.status='build-failed';receipt.error=error instanceof Error?error.message:String(error);writeReceipt();throw error;}
 }

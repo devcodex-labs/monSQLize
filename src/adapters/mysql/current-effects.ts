@@ -5,11 +5,11 @@ import {executeSqlUnit} from '../../core/runtime/sql-source';
 import {assertMySQLSource,metadataExecution} from './physical';
 import type {MySQLResourceOwner} from './owner';
 import {quoteIdentifier} from './compiler';
-import {decodeText} from './catalog';
 import {stampMySQLPreDispatch} from './operation-evidence';
 import type {MySQLMetadataBudget} from './metadata-budget';
+import {lockMySQLNativeObserver} from './native-observer-registration';
 
-const functionName='__msq_mysql_guard_v1',library='monsqlize_mysql_guard_v1.dll';
+const functionName='__msq_mysql_guard_v1';
 const binding=(count:number)=>({backend:'mysql' as const,style:'positional' as const,slots:Array.from({length:count},()=>({name:null,used:true}))});
 function scopedFailure(context:Pick<SqlExecutionContext,'operationId'|'transactionId'>,reason:string,cause?:Error,trigger=false):Error {
     const error=createError(trigger?'MAPPING_INVALID':'SQL_POLICY_UNRESOLVED',trigger?'MySQL internal metadata has an indirect trigger effect':'MySQL current metadata effects proof is unavailable',{reason},cause);
@@ -38,13 +38,10 @@ export async function assertMySQLCurrentMetadataEffects(owner:MySQLResourceOwner
             // Lock before parsing ANY observer call. CREATE/DROP UDF uses an
             // incompatible mysql.func MDL, retained here until this unit ends.
             // A combined SELECT would parse a stored-function fallback first.
-            const registered=rows(await lease.query('SELECT name,ret,dl,type FROM mysql.func WHERE name=? LIMIT 2 FOR SHARE',[functionName],binding(1)));
-            if(registered.length!==1||decodeText(registered[0]!.name)!==functionName||String(registered[0]!.ret)!=='2'||decodeText(registered[0]!.dl)!==library||decodeText(registered[0]!.type)!=='function')throw failure(context,'MYSQL_EFFECTS_REGISTRATION_UNAVAILABLE');
             // P_S reads actual udf_hash, rather than trusting persistent rows.
             // Its native all-UDF materialization is a separate budget axis;
             // LIMIT bounds this response, not that internal server work.
-            const cached=rows(await lease.query('SELECT UDF_NAME,UDF_RETURN_TYPE,UDF_TYPE,UDF_LIBRARY FROM performance_schema.user_defined_functions WHERE UDF_NAME=? LIMIT 2',[functionName],binding(1)));
-            if(cached.length!==1||decodeText(cached[0]!.UDF_NAME)!==functionName||decodeText(cached[0]!.UDF_RETURN_TYPE)!=='integer'||decodeText(cached[0]!.UDF_TYPE)!=='function'||decodeText(cached[0]!.UDF_LIBRARY)!==library)throw failure(context,'MYSQL_EFFECTS_CACHE_UNAVAILABLE');
+            await lockMySQLNativeObserver(lease,context,'effects');
             const column=table==='__msq_scope_catalog'?'format':'object_generation';
             const query='SELECT '+functionName+'(CONVERT(? USING utf8mb4),CONVERT(? USING utf8mb4)) AS proof,actual.'+quoteIdentifier(column)+' AS unused FROM (SELECT 1) AS seed LEFT JOIN '+quoteIdentifier(database)+'.'+quoteIdentifier(table)+' AS actual ON FALSE';
             // Always a fresh COM_QUERY after the registration fence. Do not

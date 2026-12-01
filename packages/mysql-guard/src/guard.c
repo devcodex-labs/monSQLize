@@ -7,7 +7,7 @@
 #include "mysql-udf-types.h"
 #include "mysql-observer-layout.h"
 
-/* Exact-build observer, limited to two fixed metadata tables. It reads no
+/* Exact-build effects observer, limited to two fixed metadata tables. It reads no
  * trigger body, invokes no C++ method, and never caches a TABLE across calls. */
 typedef void *(__cdecl *current_thread_fn)(void);
 static INIT_ONCE image_once=INIT_ONCE_STATIC_INIT;
@@ -80,3 +80,5 @@ __declspec(dllexport) long long __cdecl __msq_mysql_guard_v1(UDF_INIT *init,UDF_
     return matches==1?result:-1;
 }
 __declspec(dllexport) void __cdecl __msq_mysql_guard_v1_deinit(UDF_INIT *init) {(void)init;}
+
+#include "directory.inc"

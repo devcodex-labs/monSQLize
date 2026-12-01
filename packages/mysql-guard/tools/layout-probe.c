@@ -113,7 +113,7 @@ int main(int argc,char **argv) {
     printf(",\"pdbAge\":%lu,\"pdbGuid\":\"%08lx-%04x-%04x-",(unsigned long)module.PdbAge,(unsigned long)module.PdbSig70.Data1,module.PdbSig70.Data2,module.PdbSig70.Data3);
     for (int index=0;index<8;index++) {if(index==2)putchar('-');printf("%02x",module.PdbSig70.Data4[index]);}
     printf("\",\"types\":[");
-    const char *names[]={"THD","Open_tables_state","TABLE","TABLE_SHARE","Table_trigger_dispatcher","LEX_CSTRING"};int okay=1;
+    const char *names[]={"THD","Open_tables_state","TABLE","TABLE_SHARE","Table_trigger_dispatcher","LEX_CSTRING","MDL_context","MDL_request","MDL_key"};int okay=1;
     for (size_t index=0;index<sizeof(names)/sizeof(names[0]);index++) {if(index)putchar(',');if(!dump_type(process,base,names[index]))okay=0;}
     printf("]}\n");SymUnloadModule64(process,base);SymCleanup(process);return okay?0:6;
 }

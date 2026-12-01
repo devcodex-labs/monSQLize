@@ -72,6 +72,9 @@ export class MySQLManifestCatalog {
         });
         if(counter)this.#counter=proof;else this.#catalog=proof;
     }
+    /** Presence alone does not authorize a view, a different storage shape or
+     * an inaccessible companion table. Called by the full directory reader. */
+    async verifyStorage(context:SqlExecutionContext,unit:SqlUnitOfWork):Promise<void>{await this.pin(context,unit);await this.pin(context,unit,true);}
     /** The same current read holds the one authority row through unit end.
      * RC and RR use identical S/X barriers, including READ ONLY readers. */
     read(context:SqlExecutionContext,unit:SqlUnitOfWork,write=false):Promise<MySQLCatalogManifest|undefined>{

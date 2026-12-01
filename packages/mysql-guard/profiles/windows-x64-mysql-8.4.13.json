@@ -5,6 +5,7 @@
   "pdbGuid": "ed84ecaf-8fc8-4df6-9f4c-92b665c36e08",
   "pdbAge": 1,
   "generatedHeaderSHA256": "cd1f89ad22095583770a43658b00294f9754ed766d1ceabf49b1461bb28d5d17",
+  "generatedDirectoryHeaderSHA256": "26b0e0239f6821b9ee876217543e2f21a285d5d0f983b7e824fd6fe17a9102f2",
   "publisherArchive": "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13-winx64.zip",
   "pdbEntry": "mysql-8.4.13-winx64/bin/mysqld.pdb",
   "apiSource": "https://raw.githubusercontent.com/mysql/mysql-server/mysql-8.4.13/include/mysql/udf_registration_types.h",
