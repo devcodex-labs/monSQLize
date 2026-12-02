@@ -41,6 +41,7 @@ const COMPAT = [
 ];
 
 const UNIT = [
+    'test/contracts/sql-asset-boundaries.test.cjs',
     'test/unit/runtime/postgresql-sql-result.test.js',
     'test/unit/management/sql-dialect-boundary.test.js',
     'test/contracts/sql-lex-golden.test.cjs',
@@ -293,6 +294,7 @@ const SUITE_MAP = {
     'exports': ['test/compatibility/exports/exports.test.js'],
     'matrix': ['test/compatibility/matrix.test.js'],
     // Individual UNIT
+    'sql-asset-boundaries': ['test/contracts/sql-asset-boundaries.test.cjs'],
     'expression': ['test/unit/expression/expression.test.js', 'test/unit/expression/operators.test.js'],
     'errors': ['test/unit/errors/errors.test.js'],
     'cache-unit': ['test/unit/cache/cache.test.js'],

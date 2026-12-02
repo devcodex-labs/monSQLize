@@ -19,6 +19,17 @@ for (const [relativePath, maximumBytes] of Object.entries(policy.artifacts)) {
     if (bytes > maximumBytes) failures.push(`${relativePath}: ${bytes} > ${maximumBytes}`);
 }
 
+for (const [name, group] of Object.entries(policy.groups ?? {})) {
+    const files = group.files.map(file => path.join(root, file));
+    if (files.some(file => !fs.existsSync(file))) {
+        failures.push(`${name}: missing grouped asset`);
+        continue;
+    }
+    const bytes = files.reduce((total, file) => total + fs.statSync(file).size, 0);
+    console.log(`[package-budget] ${name} total: ${bytes}/${group.maximumBytes} bytes`);
+    if (bytes > group.maximumBytes) failures.push(`${name}: ${bytes} > ${group.maximumBytes}`);
+}
+
 if (failures.length > 0) {
     console.error('[package-budget] failed:');
     failures.forEach((failure) => console.error(`  - ${failure}`));

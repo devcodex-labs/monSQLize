@@ -1,12 +1,13 @@
 'use strict';
 
 const { dirname, relative, resolve } = require('node:path');
-const { readFileSync } = require('node:fs');
+const { readFileSync, mkdirSync, writeFileSync } = require('node:fs');
 const { build } = require('esbuild');
+const { sqlPartitionBoundary, assertSqlPartition } = require('./build-sql-partitions.cjs');
 
 /**
- * Keep the SQL source/lease graph together: splitting individual core modules
- * would duplicate their private symbols, ownership receipts and weak maps.
+ * Keep shared SQL source/lease authority in a single per-format core asset.
+ * Adapter graphs import that same asset rather than duplicating private maps.
  * Configuration only exposes validation/snapshots and carries no runtime owner.
  */
 function runtimeAssetBoundary(root, format) {
@@ -87,6 +88,11 @@ function mysqlNativeGateBoundary(root, outfile, destination = resolve(root, 'dis
     } };
 }
 
+function runtimeEntryBoundaries(root, format, outfile) {
+    return [sqlPartitionBoundary(root, format, outfile), errorAssetBoundary(root, format, outfile),
+        administrativeSettlementBoundary(root, outfile), mysqlNativeGateBoundary(root, outfile)];
+}
+
 async function buildMySQLNativeGate(root, outfile = 'dist/shared/mysql-native-gate.cjs', sourcemap = false) {
     return build({
         absWorkingDir: root, entryPoints: ['src/adapters/mysql/native-gate-installation.cts'],
@@ -103,22 +109,32 @@ async function buildRuntimeAssets(root, format, sourcemap) {
         platform: 'node', format: 'cjs', target: 'node18', sourcemap, logLevel: 'info',
     });
     const extension = format === 'cjs' ? 'cjs' : 'mjs';
+    const graphs = [];
     for (const [entry, destination] of [
         ['src/core/errors/index.ts', 'core/errors'],
+        ['src/entry/runtime-sql-core.ts', 'adapters/sql-core'],
+        ['src/entry/runtime-sqlite-asset.ts', 'adapters/sqlite-runtime'],
+        ['src/entry/runtime-postgresql-asset.ts', 'adapters/postgresql-runtime'],
         ['src/entry/runtime-sql-host-factory.ts', 'adapters/sql-runtime'],
         ['src/entry/runtime-configuration.ts', 'runtime-configuration'],
     ]) {
         const outfile = 'dist/' + format + '/' + destination + '.' + extension;
-        await build({
+        const asset = destination.replace(/^adapters\//, '');
+        const result = await build({
             absWorkingDir: root, entryPoints: [entry],
             outfile,
             bundle: true, packages: 'external', platform: 'node', format,
-            target: 'node18', sourcemap,
-            plugins: destination === 'core/errors' ? [] : [errorAssetBoundary(root, format, outfile), administrativeSettlementBoundary(root, outfile), mysqlNativeGateBoundary(root, outfile)],
+            target: 'node18', sourcemap, metafile: true,
+            plugins: destination === 'core/errors' ? [] : [sqlPartitionBoundary(root, format, outfile, asset), errorAssetBoundary(root, format, outfile), administrativeSettlementBoundary(root, outfile), mysqlNativeGateBoundary(root, outfile)],
             define: { MONSQLIZE_IMPORT_META_URL: format === 'cjs' ? 'undefined' : 'import.meta.url' },
             logLevel: 'info',
         });
+        assertSqlPartition(root, asset, result.metafile);
+        graphs.push({ asset, outfile, metafile: result.metafile });
     }
+    const graphDirectory = resolve(root, '.generated/build');
+    mkdirSync(graphDirectory, { recursive: true });
+    writeFileSync(resolve(graphDirectory, `sql-assets-${format}.json`), JSON.stringify({ format, graphs }, null, 2) + '\n');
 }
 
-module.exports = { runtimeAssetBoundary, errorAssetBoundary, buildRuntimeAssets, mysqlNativeGateBoundary, buildMySQLNativeGate };
+module.exports = { runtimeAssetBoundary, errorAssetBoundary, buildRuntimeAssets, mysqlNativeGateBoundary, buildMySQLNativeGate, runtimeEntryBoundaries };

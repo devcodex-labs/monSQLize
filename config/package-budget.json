@@ -1,12 +1,19 @@
 {
-  "comment": "Root and CLI ceilings remain unchanged. SQL ownership and source authority stay in one private runtime asset per format. The 516000-byte SQL ceilings cover cumulative metadata accounting, bounded admission snapshots, savepoint cleanup, wire validation and physical naming, plus private result/error Ready receipts and connection usability independent of confirmed settlement. The reachable graph first exceeded 500000 at CJS507306/ESM502531; confirmed-settlement and dead-connection fixes subsequently measured CJS514526/ESM509751 against the intermediate 512000 ceiling. These bounded increases cover actual integrated code, not root growth or a readiness claim. One private CJS settlement coordinator (3629 bytes) coordinates only administrative cleanup, without Root/source authority. Administration facades measured CJS1478/ESM245. Root remains 896608/893623 and CLI21718 under unchanged limits. The server DLL is a separate controlled server package; optional SQL drivers remain external and Mongo-only loading does not require the DLL.",
-  "sqlReturnRestorationRationale": "The 520000-byte SQL ceilings include private authenticated before-return restoration and cleanup-context binding. Actual CJS516588/ESM511813 exceeded the prior CJS516000 ceiling by588; no root or CLI ceiling changed. The recorded prior budget failure is retained. Task settlement is not product readiness.",
+  "comment": "Root, CLI, error and coordination ceilings are unchanged. SQL source/session authority now has one sql-core asset per format; SQLite and PostgreSQL business/administration graphs import it. Per-backend private receipts stay together. Optional drivers remain external. This is a private packaging boundary, not a new public entry or product readiness claim.",
+  "historicalSqlReturnRestorationRationale": "The former monolithic SQL limit520000 covered authenticated return hooks and cleanup contexts. Before partition it measured CJS519134/ESM514359. Its former budget failures remain in task evidence.",
+  "sqlPartitionRationale": "The factory ceiling is reduced from520000 to40000. Each new private asset and their sum are bounded. Initial partition totals CJS585344/ESM573304 versus former519134/514359, increases66210/58945 caused by repeated pure configuration/codecs and boundary glue, not a total size reduction. Source/session WeakMaps and Symbols are never duplicated; actual build metafiles enforce authority ownership. Future MySQL host code remains separate unfinished work.",
   "artifacts": {
     "dist/cjs/index.cjs": 900000,
     "dist/esm/index.mjs": 897000,
     "dist/cjs/cli/data-task.cjs": 50000,
-    "dist/cjs/adapters/sql-runtime.cjs": 520000,
-    "dist/esm/adapters/sql-runtime.mjs": 520000,
+    "dist/cjs/adapters/sql-runtime.cjs": 40000,
+    "dist/esm/adapters/sql-runtime.mjs": 40000,
+    "dist/cjs/adapters/sql-core.cjs": 55000,
+    "dist/esm/adapters/sql-core.mjs": 50000,
+    "dist/cjs/adapters/sqlite-runtime.cjs": 235000,
+    "dist/esm/adapters/sqlite-runtime.mjs": 235000,
+    "dist/cjs/adapters/postgresql-runtime.cjs": 305000,
+    "dist/esm/adapters/postgresql-runtime.mjs": 300000,
     "dist/shared/administrative-settlement.cjs": 6000,
     "dist/shared/mysql-native-gate.cjs": 1000,
     "dist/cjs/administration.cjs": 2500,
@@ -15,5 +22,15 @@
     "dist/esm/runtime-configuration.mjs": 20000,
     "dist/cjs/core/errors.cjs": 15000,
     "dist/esm/core/errors.mjs": 15000
+  },
+  "groups": {
+    "sql-cjs": {
+      "maximumBytes": 635000,
+      "files": ["dist/cjs/adapters/sql-runtime.cjs", "dist/cjs/adapters/sql-core.cjs", "dist/cjs/adapters/sqlite-runtime.cjs", "dist/cjs/adapters/postgresql-runtime.cjs"]
+    },
+    "sql-esm": {
+      "maximumBytes": 625000,
+      "files": ["dist/esm/adapters/sql-runtime.mjs", "dist/esm/adapters/sql-core.mjs", "dist/esm/adapters/sqlite-runtime.mjs", "dist/esm/adapters/postgresql-runtime.mjs"]
+    }
   }
 }
