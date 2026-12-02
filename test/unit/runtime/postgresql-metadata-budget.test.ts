@@ -58,7 +58,7 @@ test('native accounting cannot claim fewer bytes than its actual wire payload',a
 });
 test('unknown native failure poisons shared accounting and retains its primary cause',async()=>{
     const primary=new Error('Unconfirmed native probe failure'),budget=new PostgreSQLMetadataBudget();
-    const gate={query:async()=>{throw primary}} as unknown as PostgreSQLGate;
+    const gate={query:async()=>{throw primary;}} as unknown as PostgreSQLGate;
     await assert.rejects(executePostgreSQLGuard(gate,baseline,operation,{},budget),error=>error===primary);
     assert.throws(()=>budget.current(),error=>error instanceof Error&&Object.getOwnPropertyDescriptor(error,'cause')?.value===primary);
 });

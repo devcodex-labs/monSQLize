@@ -10,7 +10,8 @@ async function fixture(t,suffix=''){
     t.after(async()=>{const errors=[],attempt=async run=>{try{await run();}catch(error){errors.push(error);}};for(const raw of connections)await attempt(async()=>{await raw.rollback();await raw.end();});for(const cleanup of cleanups)await attempt(cleanup);await attempt(()=>admin.query('DROP DATABASE IF EXISTS '+quote(database)));if(errors.length)throw new AggregateError(errors,'Directory native cleanup failed');});
     const connect=async(extra={})=>{const raw=await mysql.createConnection({...input.endpoint,database,...extra});connections.push(raw);return raw;};
     const observe=async(raw,selected)=>{const db=selected??(await raw.query('SELECT DATABASE() AS db'))[0][0].db;return Number((await raw.query('SELECT '+fn+'(CONVERT(? USING utf8mb4)) AS mask',[db]))[0][0].mask);};
-    return{database,connect,observe,cleanup:run=>cleanups.push(run)};
+    const discard=raw=>{raw.destroy();const index=connections.indexOf(raw);if(index>=0)connections.splice(index,1);};
+    return{database,connect,observe,discard,cleanup:run=>cleanups.push(run)};
 }
 async function waiting(processId,object){
     for(let attempt=0;attempt<100;attempt++){const [[row]]=await admin.query("SELECT COUNT(*) AS n FROM performance_schema.metadata_locks m JOIN performance_schema.threads t ON t.THREAD_ID=m.OWNER_THREAD_ID WHERE t.PROCESSLIST_ID=? AND m.LOCK_STATUS='PENDING'"+(object===undefined?'':' AND m.OBJECT_NAME=?'),object===undefined?[processId]:[processId,object]);if(Number(row.n))return;await new Promise(resolve=>setTimeout(resolve,10));}const [locks]=await admin.query('SELECT m.OBJECT_TYPE,m.OBJECT_SCHEMA,m.OBJECT_NAME,m.LOCK_STATUS,m.LOCK_TYPE FROM performance_schema.metadata_locks m JOIN performance_schema.threads t ON t.THREAD_ID=m.OWNER_THREAD_ID WHERE t.PROCESSLIST_ID=?',[processId]);assert.fail('Expected real conflicting DDL to wait: '+JSON.stringify(locks));
@@ -66,7 +67,20 @@ test('substatement callbacks and LOCK TABLES cannot obtain directory evidence',a
 test('a conflicting schema lock returns BUSY without waiting for DROP DATABASE',async t=>{
     const f=await fixture(t),blocker=await f.connect(),writer=await f.connect(),reader=await f.connect();await blocker.query('CREATE TABLE business(id INT) ENGINE=InnoDB');await blocker.query('START TRANSACTION');await blocker.query('SELECT * FROM business');
     const [[identity]]=await writer.query('SELECT CONNECTION_ID() AS id');const pending=writer.query('DROP DATABASE '+quote(f.database)).then(()=>({dropped:true}),error=>({error}));
-    try{await waiting(identity.id);await reader.query('START TRANSACTION');assert.equal(await f.observe(reader),-2);await reader.rollback();}finally{await blocker.rollback();const result=await pending;if(result.error)throw result.error;}
+    const failures=[];
+    try{await waiting(identity.id);await reader.query('START TRANSACTION');assert.equal(await f.observe(reader),-2);}
+    catch(error){failures.push(error);}
+    for(const connection of [reader,blocker]){
+        try{await connection.rollback();}
+        catch(error){
+            failures.push(error);
+            try{f.discard(connection);}catch(discardError){failures.push(discardError);}
+        }
+    }
+    const result=await pending;
+    if('error' in result)failures.push(result.error);
+    if(failures.length>1)throw new AggregateError(failures,'MySQL directory test and cleanup failed');
+    if(failures.length)throw failures[0];
 });
 
 test('orphan routines and unrelated internal-prefix objects are not executed or adopted',async t=>{

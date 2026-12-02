@@ -185,7 +185,7 @@ test('a genuine foreign unit rejects the program before either driver dispatches
  finally{wa.restore();wb.restore();await finish(sa);await finish(sb);}
 });
 test('cancelled metadata dispatches nothing and a valid future deadline permits the actual witness',async t=>{
- const f=await fixture(t,{borrowed:true}),s=await begin(f),writes=countWrites(f.raw),cancel=new AbortController();cancel.abort();
+ const f=await fixture(t,{borrowed:true}),s=await begin(f),writes=countWrites(f.raw),cancel=new globalThis.AbortController();cancel.abort();
  try{
   await assert.rejects(f.manager.bind({...s.context,signal:cancel.signal},s.unit,'b02_fixture',f.name,()=>{}),{code:'OPERATION_CANCELLED'});
   assert.equal(writes.count,0);

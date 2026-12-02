@@ -86,7 +86,7 @@ export class PostgreSQLResourceOwner {
     assertMetadataAdmission():void{this.metadataBudget?.current();}
     /** Entry admission consumes actual resource records, never plain flags. */
     commitNativeOwnership(resources:readonly Resource[]):void {
-        this.assertOpen();const records=resources.map(resource=>{const record=this.#deferred.get(resource);if(!record)throw createError('INVALID_OPERATION','PostgreSQL native ownership has no pending resource receipt');return{resource,record}});
+        this.assertOpen();const records=resources.map(resource=>{const record=this.#deferred.get(resource);if(!record)throw createError('INVALID_OPERATION','PostgreSQL native ownership has no pending resource receipt');return{resource,record};});
         for(const {record}of records)record.assert();
         for(const {resource,record}of records){record.commit();this.#deferred.delete(resource);}
     }
@@ -318,8 +318,8 @@ export class PostgreSQLResourceOwner {
                     // cannot establish the outcome of the enclosing transaction.
                     const mappedError=mapped(primary,context,'execute');
                     const error=attachFailureContext(mappedError,{...(mappedError as import('../../../types/base').MonSQLizeError).context!,outcome:'unknown'});
-                    try{await control({...context,signal:undefined,deadlineMs:undefined},'ROLLBACK')}
-                    catch(cleanup){throw combineCleanupFailure(error,cleanup,'PostgreSQL transaction admission and rollback failed')}
+                    try{await control({...context,signal:undefined,deadlineMs:undefined},'ROLLBACK');}
+                    catch(cleanup){throw combineCleanupFailure(error,cleanup,'PostgreSQL transaction admission and rollback failed');}
                     throw attachFailureContext(error,{...(error as import('../../../types/base').MonSQLizeError).context!,outcome:'rolled-back'});
                 }
             }, commit: context => {
@@ -329,7 +329,7 @@ export class PostgreSQLResourceOwner {
             },
             rollback: context => gate.status() === 'I' ? Promise.resolve() : control(context, 'ROLLBACK'), dispose,
         };
-        const resource: Resource = Object.freeze({ info: Object.freeze({ ...baseline, get ownership(){return actualOwnership}, readonly, sourceBinding: 'catalog-required' as const }),
+        const resource: Resource = Object.freeze({ info: Object.freeze({ ...baseline, get ownership(){return actualOwnership;}, readonly, sourceBinding: 'catalog-required' as const }),
             execution: (kind: InternalRead | SealedPlan, context: SqlExecutionContext, limits?: SqlExecution['limits']) => scope.issue(kind, context, limits),
             connectionProbe: async (plan: SealedPlan) => {
                 if (source || closedResource || closing || closingRequested || authentication.busy || isolated || !this.#accepting) throw closed();

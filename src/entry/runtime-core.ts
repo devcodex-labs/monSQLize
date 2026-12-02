@@ -110,7 +110,7 @@ import {
     initializeDistributedCacheInvalidator,
     loadModelFiles,
 } from './capability-wiring';
-import { summarizeRuntimeHealth } from './runtime-health';
+import { buildRuntimeHealthView, summarizeRuntimeHealth } from './runtime-health';
 import { buildPublicDefaults, buildPublicSnapshot, hideRuntimeInternals, projectPublicAutoConvert, projectPublicRuntimeExtras, createRuntimeDbFacade, createRuntimeModelInstance, ensureRuntimeModelIndexes, resolveDatabaseName, shouldWarnTransactionDistributedLock, shouldWarnUnsignedCursorSecret, validateRuntimeNumericOptions } from './runtime-helpers';
 import {
     createRuntimeCoreAccessors,
@@ -396,47 +396,15 @@ export class MonSQLizeRuntime<TBackend extends DatabaseType = 'mongodb'> {
             }
         }
         const health = summarizeRuntimeHealth(this.mongoOptions.cache, this._cache, this._poolManager, this._distributedInvalidator);
-        const { cacheStats, poolHealth, distributedStats, cacheEnabled, distributedEnabled, cacheProbeStatus, distributedStatus, poolsStatus } = health;
-        const connected = this._connected && driverConnected;
-        return {
-            status: connected ? 'up' : 'down',
-            connected,
-            driver: { connected: driverConnected, ...(driverError ? { error: driverError } : {}) },
-            defaults: this.getDefaults(),
-            cache: {
-                enabled: cacheEnabled,
-                stats: cacheStats,
-                pools: poolHealth,
-                distributed: distributedStats,
-            },
-            checks: {
-                driver: {
-                    status: driverConnected ? 'up' : 'down',
-                    connected: driverConnected,
-                    ...(driverError ? { error: driverError } : {}),
-                },
-                cache: {
-                    status: cacheProbeStatus,
-                    enabled: cacheEnabled,
-                    hasStats: cacheStats !== undefined,
-                },
-                distributedCacheInvalidator: {
-                    status: distributedStatus,
-                    enabled: distributedEnabled,
-                    stats: distributedStats,
-                },
-                pools: {
-                    status: poolsStatus,
-                    enabled: this._poolManager !== null,
-                    health: poolHealth,
-                },
-            },
+        return buildRuntimeHealthView(health, {
+            connected: this._connected && driverConnected,
+            driverConnected, driverError, defaults: this.getDefaults(), poolsEnabled: this._poolManager !== null,
             capabilities: {
                 models: Model.list().length,
                 sync: this._syncManager?.getStats?.() ?? null,
                 locks: this.getLockStats(),
             },
-        };
+        });
     }
 
     // v1 exposes cache / _adapter / dbInstance / _connecting directly; keep same-name bridges here.

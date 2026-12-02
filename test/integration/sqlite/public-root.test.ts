@@ -123,9 +123,9 @@ for (const format of ['cjs', 'esm'] as const) {
         const { collection, instance } = await first;
         assert.equal(instance, root);
         const old = collection('items');
-        await old.insertOne({ _id: 7, label: '订单\0😀', missing: undefined, binary: Buffer.from([0, 255]) });
-        const value = await root.db().collection('items').findOne({ _id: 7, label: '订单\0😀' });
-        assert.equal(value?.label, '订单\0😀');
+        await old.insertOne({ _id: 7, label: '\u8ba2\u5355\0😀', missing: undefined, binary: Buffer.from([0, 255]) });
+        const value = await root.db().collection('items').findOne({ _id: 7, label: '\u8ba2\u5355\0😀' });
+        assert.equal(value?.label, '\u8ba2\u5355\0😀');
         assert.ok(Object.prototype.hasOwnProperty.call(value, 'missing'));
         assert.deepEqual(value?.binary, Buffer.from([0, 255]));
         await old.insertOne({ _id: 8, x: { $gt: 1 } });
@@ -140,7 +140,7 @@ for (const format of ['cjs', 'esm'] as const) {
         assert.equal((await root.scopedCollection('items', { database: 'archive' }).findOne({ _id: 7 }))?.label, 'archive');
         assert.throws(() => root.db('unregistered'), { code: 'INVALID_DATABASE_NAME' });
         const raw = old.raw(); await raw.close();
-        assert.equal((await old.findOne({ _id: 7 }))?.label, '订单\0😀');
+        assert.equal((await old.findOne({ _id: 7 }))?.label, '\u8ba2\u5355\0😀');
         await root.close();
         assert.throws(() => old.findOne({ _id: 7 }), { code: 'CONNECTION_CLOSED' });
         await root.connect();

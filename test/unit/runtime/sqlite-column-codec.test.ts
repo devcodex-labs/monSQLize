@@ -7,7 +7,7 @@ import type { SQLiteValueKind } from '../../../types/sqlite';
 
 test('SQLite column codecs follow the exact physical storage classes', () => {
     const cases: Array<[SQLiteValueKind, unknown, unknown]> = [
-        ['string', '文本😀\0', '文本😀\0'], ['number', 12, 12n], ['number', 1.25, 1.25],
+        ['string', '\u6587\u672c😀\0', '\u6587\u672c😀\0'], ['number', 12, 12n], ['number', 1.25, 1.25],
         ['bigint', 900719925474099300000n, '900719925474099300000'], ['boolean', true, 1n], ['boolean', false, 0n],
         ['date', new Date(0), 0n], ['objectId', new ObjectId('000000000000000000000001'), '000000000000000000000001'],
         ['binary', new Uint8Array([0, 255]), Buffer.from([0, 255])],

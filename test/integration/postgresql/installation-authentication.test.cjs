@@ -210,7 +210,7 @@ test('replaced installed marker is rejected by the complete producer without inv
  }finally{await admin.query("CREATE OR REPLACE FUNCTION monsqlize_guard.authorize_installed() RETURNS bool AS '$libdir/monsqlize_guard','msq_guard_authorize_installed' LANGUAGE C VOLATILE PARALLEL UNSAFE SECURITY INVOKER");}
 });
 for(const stop of ['signal','deadline','close'])test('installed authentication '+stop+' interrupts a real native guard lock wait and uses an independent cleanup budget',async t=>{
- const controller=new AbortController(),fault=seam(async(text,values,control,send)=>send());
+ const controller=new globalThis.AbortController(),fault=seam(async(text,values,control,send)=>send());
  const f=await fixture(t,{borrowed:true,hooks:fault.hooks,control:{signal:controller.signal,connectTimeoutMS:stop==='deadline'?1000:30000}});
  const table=q(f.schema)+'."__msq_source"';let locked=false,pending,closing;
  try{

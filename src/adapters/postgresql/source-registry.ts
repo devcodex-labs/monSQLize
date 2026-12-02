@@ -43,7 +43,7 @@ export class PostgreSQLSourceRegistry {
             const unprovenEndpointSessions = new Map<string, number>();
             const rawReservations: Array<{ address: Endpoint; resource: Resource; installation: LocalInstallation; physicalDatabaseId: string }> = [];
             for(const group of groups){this.live();const remaining=deadline-Date.now();if(remaining<=0)throw createError('QUERY_TIMEOUT','PostgreSQL startup deadline expired');const options={schema:group.schema,readonly:this.config.readonly??false,connectTimeoutMS:remaining,deadlineMs:deadline,signal:this.#controller.signal};
-                const notify=(notice:IsolationNotice)=>{let listenerFailure:unknown;try{this.hooks.notifyIsolation?.(notice)}catch(error){listenerFailure=error}const failure=createError('CONNECTION_FAILED','Borrowed PostgreSQL session requires explicit owner recovery',{reason:'NATIVE_SESSION_UNCLEAN'});Object.defineProperty(failure,'cause',{value:notice});if(listenerFailure)throw combineCleanupFailure(failure,listenerFailure,'PostgreSQL isolation notice and listener failure');throw failure;};
+                const notify=(notice:IsolationNotice)=>{let listenerFailure:unknown;try{this.hooks.notifyIsolation?.(notice);}catch(error){listenerFailure=error;}const failure=createError('CONNECTION_FAILED','Borrowed PostgreSQL session requires explicit owner recovery',{reason:'NATIVE_SESSION_UNCLEAN'});Object.defineProperty(failure,'cause',{value:notice});if(listenerFailure)throw combineCleanupFailure(failure,listenerFailure,'PostgreSQL isolation notice and listener failure');throw failure;};
                 const endpoint=group.source.endpoint;
                 const address=endpoint&&{host:endpoint.host??endpoint.socketPath!,port:endpoint.port,database:endpoint.database,user:endpoint.user,password:endpoint.password,tls:endpoint.host?endpoint.tls:{mode:'disable' as const}};
                 const resource=address?await this.#owner.connectEndpoint(address,options):await this.#owner.acceptNative({...options,connection:group.source.connection,ownership:group.source.ownership,deferOwnership:group.source.ownership==='owned',onIsolation:notify});
@@ -79,8 +79,8 @@ export class PostgreSQLSourceRegistry {
                 if (reserved) knownEndpointSessions.set(physicalDatabaseId, count + 1);
             }
             this.live();this.#published=true;
-        }catch(primary){try{await this.#owner.close()}catch(cleanup){throw combineCleanupFailure(primary,cleanup,'PostgreSQL registry startup and cleanup failed')}throw primary;}
+        }catch(primary){try{await this.#owner.close();}catch(cleanup){throw combineCleanupFailure(primary,cleanup,'PostgreSQL registry startup and cleanup failed');}throw primary;}
         finally{if(!this.#published)clearTimeout(this.#timer);}
     }
-    close():Promise<void>{if(this.#closing)return this.#closing;this.#stopped=true;this.#published=false;clearTimeout(this.#timer);this.#controller.abort();const closing=(async()=>{await this.#opening?.catch(()=>{});await this.#owner.close()})();this.#closing=closing;void closing.catch(()=>{if(this.#closing===closing)this.#closing=undefined});return closing;}
+    close():Promise<void>{if(this.#closing)return this.#closing;this.#stopped=true;this.#published=false;clearTimeout(this.#timer);this.#controller.abort();const closing=(async()=>{await this.#opening?.catch(()=>{});await this.#owner.close();})();this.#closing=closing;void closing.catch(()=>{if(this.#closing===closing)this.#closing=undefined;});return closing;}
 }

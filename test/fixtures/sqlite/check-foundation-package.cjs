@@ -52,7 +52,7 @@ async function checkPackage() {
     await assert.rejects(openFoundation({ memory: true, filename: 'file.db' }), /invalid SQLite foundation open/);
     const root = fs.realpathSync(os.tmpdir());
     const scratch = fs.mkdtempSync(path.join(root, 'monsqlize-w03-package-'));
-    const file = path.join(scratch, '基础 🌿.sqlite');
+    const file = path.join(scratch, '\u57fa\u7840 🌿.sqlite');
     let writer;
     let reader;
     let control;
@@ -199,8 +199,8 @@ async function checkPackage() {
                 }
             }
         }
-        const firstNamed = await openFoundation({ memory: { name: '共享?& 🌿' } });
-        const secondNamed = await openFoundation({ memory: { name: '共享?& 🌿' }, create: false });
+        const firstNamed = await openFoundation({ memory: { name: '\u5171\u4eab?& 🌿' } });
+        const secondNamed = await openFoundation({ memory: { name: '\u5171\u4eab?& 🌿' }, create: false });
         let namedIdentity;
         try {
             await firstNamed.execute('CREATE TABLE named_rows(n INTEGER)');
@@ -219,7 +219,7 @@ async function checkPackage() {
             await firstNamed.close();
             await secondNamed.close();
         }
-        const reopenedNamed = await openFoundation({ memory: { name: '共享?& 🌿' } });
+        const reopenedNamed = await openFoundation({ memory: { name: '\u5171\u4eab?& 🌿' } });
         try {
             const reopenedLease = await runtime.claimConnection(reopenedNamed);
             assert.notEqual(reopenedLease.info.identity, namedIdentity);
@@ -328,16 +328,16 @@ async function checkPackage() {
         await writer.execute('CREATE TABLE entries (id INTEGER PRIMARY KEY, payload BLOB, label TEXT)');
         const id = 9223372036854775807n;
         const blob = Buffer.from([0, 255, 32]);
-        const insert = writer.execute('INSERT INTO entries VALUES (?, ?, ?)', [id, blob, '初始']);
+        const insert = writer.execute('INSERT INTO entries VALUES (?, ?, ?)', [id, blob, '\u521d\u59cb']);
         blob[0] = 42;
         assert.equal((await insert).totalChanges, 1n);
         reader = await openFoundation({ filename: file, readonly: true });
         const observed = await reader.execute('SELECT id, payload, label FROM entries');
         assert.deepEqual(observed.columns, ['id', 'payload', 'label']);
-        assert.deepEqual(observed.rows, [[id, Buffer.from([0, 255, 32]), '初始']]);
+        assert.deepEqual(observed.rows, [[id, Buffer.from([0, 255, 32]), '\u521d\u59cb']]);
         assert.equal(runShell(file, 'SELECT id, hex(payload) FROM entries'), `${id}|00FF20`);
-        assert.equal((await writer.execute('UPDATE entries SET label=? WHERE id=?', ['更新', id])).totalChanges, 1n);
-        assert.deepEqual((await reader.execute('SELECT label FROM entries')).rows, [['更新']]);
+        assert.equal((await writer.execute('UPDATE entries SET label=? WHERE id=?', ['\u66f4\u65b0', id])).totalChanges, 1n);
+        assert.deepEqual((await reader.execute('SELECT label FROM entries')).rows, [['\u66f4\u65b0']]);
         assert.equal((await writer.execute('DELETE FROM entries WHERE id=?', [id])).totalChanges, 1n);
         assert.deepEqual((await reader.execute('SELECT id FROM entries')).rows, []);
         assert.deepEqual((await writer.execute('SELECT typeof(?), ?', [Buffer.alloc(0), Buffer.alloc(0)])).rows,

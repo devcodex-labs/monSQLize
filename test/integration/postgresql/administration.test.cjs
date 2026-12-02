@@ -123,7 +123,7 @@ test('administrative cancellation returns bounded cleanup evidence and retains l
  const cleanup=new Error('Injected response fault after actual pending-journal handle close');
  fs.open=async(...args)=>{const handle=await nativeOpen(...args);if(args[0]===path){const read=handle.read.bind(handle),close=handle.close.bind(handle);
   handle.read=async(...readArgs)=>{const result=await read(...readArgs);arrived();await barrier;return result;};handle.close=async()=>{await close();throw cleanup;};}return handle;};
- const controller=new AbortController();let error,receipt;
+ const controller=new globalThis.AbortController();let error,receipt;
  const pending=installLocalPostgreSQL({...f.options,signal:controller.signal}).then(()=>({}),failure=>({error:failure}));
  try{
   await reached;const stoppedAt=process.hrtime.bigint();controller.abort();const result=await pending;const elapsed=Number(process.hrtime.bigint()-stoppedAt)/1e6;t.diagnostic('cleanupProjectionMs='+elapsed.toFixed(3));assert.ok(elapsed>=1400&&elapsed<5000);error=result.error;assert.equal(error.code,'OPERATION_CANCELLED');assert.equal(error.context.outcome,'not-started');receipt=error.details.cleanupReceipt;

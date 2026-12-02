@@ -21,7 +21,7 @@ interface CodecManifest {
 test('SQLite native codec uses the shared version1 identity across all supported typed payloads', options, async () => {
     const connection = await companion().open({ memory: true });
     try {
-        const values = [1, '中文😀\0\ud800', undefined, null, 1n, -0, NaN, Infinity, -Infinity,
+        const values = [1, '\u4e2d\u6587😀\0\ud800', undefined, null, 1n, -0, NaN, Infinity, -Infinity,
             new Int32(1), new Double(-0), Long.MAX_VALUE, Decimal128.fromString('1.20'), new Binary(Buffer.from([1, 2]), 128),
             new Date(0), new ObjectId('000000000000000000000001'), new Timestamp({ t: 42, i: 2 }),
             new BSONRegExp('a', 'i'), /a/gimy, new RegExp('\0', 'i'), new RegExp('a', 'd'),
@@ -76,13 +76,13 @@ test('SQLite native codec separates resource exhaustion and native deadlines fro
 
 test('SQLite persistent document guards enforce identity and ordinary JSON1 updates in both SDK and paired shell', options, async () => {
     const root = realpathSync(os.tmpdir()); const scratch = mkdtempSync(path.join(root, 'monsqlize-native-codec-'));
-    const filename = path.join(scratch, '文档.sqlite');
+    const filename = path.join(scratch, '\u6587\u6863.sqlite');
     const connection = await companion().open({ filename });
     try {
         await connection.execute('CREATE TABLE docs(_id TEXT PRIMARY KEY NOT NULL, doc TEXT NOT NULL CHECK(json_valid(doc)), CHECK(monsqlize_document_valid(_id,doc)))');
         await connection.execute('PRAGMA trusted_schema=OFF');
         await connection.execute("CREATE TRIGGER immutable_id BEFORE UPDATE ON docs WHEN NEW._id IS NOT OLD._id BEGIN SELECT RAISE(ABORT,'immutable identity'); END");
-        await connection.execute('INSERT INTO docs VALUES(?,?)', ['msq1:MQ', '{"_id":1,"text":"中文😀","u":{"$msq":[1,"undefined"]}}']);
+        await connection.execute('INSERT INTO docs VALUES(?,?)', ['msq1:MQ', '{"_id":1,"text":"\u4e2d\u6587😀","u":{"$msq":[1,"undefined"]}}']);
         await connection.execute("UPDATE docs SET doc=json_set(doc,'$.counter',2)");
         for (const statement of ["UPDATE docs SET _id='msq1:Mg',doc=json_set(doc,'$._id',2)",
             "UPDATE docs SET doc=json_set(doc,'$._id',2)", "INSERT INTO docs VALUES('wrong','{\"_id\":2}')"]) {

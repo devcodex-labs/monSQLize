@@ -7,7 +7,7 @@ test('UTF-16 validation does not require post-Node18 String APIs',()=>{
     const descriptor=Object.getOwnPropertyDescriptor(String.prototype,'isWellFormed');
     try{
         delete String.prototype.isWellFormed;
-        const text="SELECT '订单𐀀\ufffd',?";
+        const text="SELECT '\u8ba2\u5355𐀀\ufffd',?";
         assert.equal(prepareSqlLex(text,sqlite).lex.text,text);
         for(const text of ["SELECT '\ud800'","SELECT '\udc00'","SELECT 'a\ud800b'"]){
             assert.throws(()=>prepareSqlLex(text,sqlite),{code:'SQL_LEX_INVALID',reason:'ILL_FORMED_UNICODE_TEXT'});

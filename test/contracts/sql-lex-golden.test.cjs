@@ -17,12 +17,12 @@ function intact(result) {
 }
 
 test('exact original SQL and UTF-16 source positions survive Unicode and comments', () => {
-  const text = '/* 报表 */ SELECT \'😀;?\', "分号;列", ?; -- 尾部';
+  const text = '/* \u62a5\u8868 */ SELECT \'😀;?\', "\u5206\u53f7;\u5217", ?; -- \u5c3e\u90e8';
   const result = prepareSqlLex(text, sqlite); intact(result.lex);
   const marker = result.statement.bindings.occurrences[0];
   assert.equal(marker.range.start, text.lastIndexOf('?')); assert.equal(marker.raw, '?');
   assert.equal(result.lex.text, text); assert.equal(result.statement.terminator.start, text.indexOf('; --'));
-  assert.equal(text.slice(result.lex.boundaries.tailRange.start), ' -- 尾部');
+  assert.equal(text.slice(result.lex.boundaries.tailRange.start), ' -- \u5c3e\u90e8');
 });
 
 test('one-string entrance rejects multiple, empty, and extra empty statements', () => {

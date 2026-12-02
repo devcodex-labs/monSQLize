@@ -444,35 +444,40 @@ for (const format of ['cjs', 'esm']) {
         const seed = f.root(), seedAccess = await seed.connect();
         await seedAccess.collection('items').insertOne({ _id: 'visible', value: 'before' });
         await seed.close();
-        await oracle.query("ALTER ROLE " + role + " SET default_transaction_isolation TO 'repeatable read'");
-        await oracle.query('ALTER ROLE ' + role + ' SET default_transaction_read_only TO on');
-        let root;
+        let root, tx;
+        let primary, failed = false;
+        const failures = [];
         try {
+            await oracle.query("ALTER ROLE " + role + " SET default_transaction_isolation TO 'repeatable read'");
+            await oracle.query('ALTER ROLE ' + role + ' SET default_transaction_read_only TO on');
             const native = await f.native();
             assert.deepEqual((await native.query("SELECT current_setting('transaction_isolation') AS isolation,current_setting('transaction_read_only') AS readonly")).rows,
                 [{ isolation: 'repeatable read', readonly: 'on' }]);
-            root = f.root(); const access = await root.connect(), tx = await root.startSession({ timeout: 2147483648 });
-            try {
-                await tx.start();
-                assert.equal((await access.collection('items').findOne({ _id: 'visible' }, { session: tx.session })).value, 'before');
-                await oracle.query('UPDATE ' + f.schema + '.items SET document_payload=convert_to($1,\'UTF8\')',
-                    [JSON.stringify({ _id: 'visible', value: 'after' })]);
-                assert.equal((await access.collection('items').findOne({ _id: 'visible' }, { session: tx.session })).value, 'after',
-                    'READ COMMITTED must see a native commit after the first transaction read');
-                await access.collection('items').insertOne({ _id: 'explicit-write' }, { session: tx.session });
-                assert.equal((await access.collection('items').findOne({ _id: 'explicit-write' }, { session: tx.session }))._id, 'explicit-write');
-                await tx.abort();
-                assert.equal(Number((await oracle.query('SELECT count(*) AS n FROM ' + f.schema + '.items')).rows[0].n), 1);
-            } finally { await tx.end(); }
+            root = f.root();
+            const access = await root.connect();
+            tx = await root.startSession({ timeout: 2147483648 });
+            await tx.start();
+            assert.equal((await access.collection('items').findOne({ _id: 'visible' }, { session: tx.session })).value, 'before');
+            await oracle.query('UPDATE ' + f.schema + '.items SET document_payload=convert_to($1,\'UTF8\')',
+                [JSON.stringify({ _id: 'visible', value: 'after' })]);
+            assert.equal((await access.collection('items').findOne({ _id: 'visible' }, { session: tx.session })).value, 'after',
+                'READ COMMITTED must see a native commit after the first transaction read');
+            await access.collection('items').insertOne({ _id: 'explicit-write' }, { session: tx.session });
+            assert.equal((await access.collection('items').findOne({ _id: 'explicit-write' }, { session: tx.session }))._id, 'explicit-write');
+            await tx.abort();
+            assert.equal(Number((await oracle.query('SELECT count(*) AS n FROM ' + f.schema + '.items')).rows[0].n), 1);
+        } catch (error) {
+            primary = error;
+            failed = true;
         } finally {
-            const failures = [];
-            for (const action of [() => root?.close(),
+            for (const action of [() => tx?.end(), () => root?.close(),
                 () => oracle.query('ALTER ROLE ' + role + ' RESET default_transaction_isolation'),
                 () => oracle.query('ALTER ROLE ' + role + ' RESET default_transaction_read_only')]) {
                 try { await action(); } catch (error) { failures.push(error); }
             }
-            if (failures.length) throw new AggregateError(failures, 'Role default restoration failed');
         }
+        if (failures.length) throw new AggregateError(failed ? [primary, ...failures] : failures, 'Role default restoration failed');
+        if (failed) throw primary;
     });
 
     for (const [sourceReadonly, transactionReadonly] of [[false, true], [true, true], [true, false]]) test(format + ' readonly precedence: source=' + sourceReadonly + ', transaction=' + transactionReadonly, async t => {
@@ -591,7 +596,7 @@ for (const format of ['cjs', 'esm']) {
         try{
             await prior.insertOne({_id:'previous',value:7},{session:tx.session});
             await oracle.query('BEGIN');await oracle.query('LOCK TABLE '+f.schema+'.items IN ACCESS EXCLUSIVE MODE');locked=true;
-            const controller=new AbortController();
+            const controller=new globalThis.AbortController();
             pending=items.findOne({_id:'kept'},{session:tx.session,signal:controller.signal,maxTimeMS:stop==='sdk-deadline'?1000:5000}).then(value=>({value}),error=>({error}));
             let waiting=false;
             for(let attempt=0;attempt<100;attempt++){

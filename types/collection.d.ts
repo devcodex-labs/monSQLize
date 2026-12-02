@@ -1109,9 +1109,7 @@ export interface InsertManyOptions {
     comment?: string;
 }
 
-// ---------------------------------------------------------------------------
 // Chain helpers (v1 parity)
-// ---------------------------------------------------------------------------
 
 /**
  * Collation options for locale-aware string comparison.

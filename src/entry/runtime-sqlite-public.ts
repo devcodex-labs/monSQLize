@@ -139,11 +139,11 @@ export class SQLitePublicRootHost implements SqlRootHost<'sqlite'> {
     }
     db(database=this.#options.databaseName!):SQLiteDatabaseSlice {
         this.live();const scope=this.scope(database),runtime=this.sql(scope),live=()=>this.live();
-        const host=this;
+        const sqlInput=(value:unknown,script=false)=>this.sqlInput(value,script);
         function sql(text:string,bindings?:SQLBindings,options?:SQLOptions):Promise<SQLiteSqlResult>;
         function sql(items:readonly SQLScriptStatement[],options?:SQLOptions&{readonly atomic?:boolean}):Promise<import('../adapters/sqlite/sql-api').SQLScriptResult>;
         function sql(first:string|readonly SQLScriptStatement[],second?:SQLBindings|(SQLOptions&{readonly atomic?:boolean}),third?:SQLOptions){
-            try{live();return typeof first==='string'?runtime.sql(first,second as SQLBindings|undefined,host.sqlInput(third)):runtime.sql(first,host.sqlInput(second,true));}
+            try{live();return typeof first==='string'?runtime.sql(first,second as SQLBindings|undefined,sqlInput(third)):runtime.sql(first,sqlInput(second,true));}
             catch(error){return Promise.reject(runtime.validation(error));}
         }
         return Object.freeze({name:database,sql,prepare:(text:string,input?:SQLOptions)=>{

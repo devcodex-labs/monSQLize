@@ -1,5 +1,6 @@
 import type { CacheLike, DistributedCacheInvalidator } from '../capabilities/cache';
 import type { ConnectionPoolManager } from '../capabilities/pool';
+import type { HealthView } from '../../types/collection';
 
 type ComponentStatus = 'up' | 'down' | 'unknown';
 
@@ -29,4 +30,30 @@ export function summarizeRuntimeHealth(
             : poolStates.every((status) => status === 'up') ? 'up' : 'unknown';
     return { cacheStats, poolHealth, distributedStats, cacheEnabled, distributedEnabled,
         cacheProbeStatus, distributedStatus, poolsStatus };
+}
+
+interface RuntimeHealthState extends Pick<HealthView, 'connected' | 'defaults' | 'capabilities'> {
+    driverConnected: boolean;
+    driverError?: string;
+    poolsEnabled: boolean;
+}
+
+export function buildRuntimeHealthView(health: ReturnType<typeof summarizeRuntimeHealth>, state: RuntimeHealthState): HealthView {
+    const { cacheStats, poolHealth, distributedStats, cacheEnabled, distributedEnabled, cacheProbeStatus, distributedStatus, poolsStatus } = health;
+    const { connected, driverConnected, driverError, defaults, poolsEnabled, capabilities } = state;
+    const driver = { connected: driverConnected, ...(driverError ? { error: driverError } : {}) };
+    return {
+        status: connected ? 'up' : 'down',
+        connected,
+        driver,
+        defaults,
+        cache: { enabled: cacheEnabled, stats: cacheStats, pools: poolHealth, distributed: distributedStats },
+        checks: {
+            driver: { status: driverConnected ? 'up' : 'down', ...driver },
+            cache: { status: cacheProbeStatus, enabled: cacheEnabled, hasStats: cacheStats !== undefined },
+            distributedCacheInvalidator: { status: distributedStatus, enabled: distributedEnabled, stats: distributedStats },
+            pools: { status: poolsStatus, enabled: poolsEnabled, health: poolHealth },
+        },
+        capabilities,
+    };
 }

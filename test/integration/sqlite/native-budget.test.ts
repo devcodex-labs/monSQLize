@@ -21,8 +21,8 @@ test('SQLite native bounds result rows and cumulative physical cell bytes before
             await assert.rejects(connection.execute(query, [], limits), { codecCode: 'RESOURCE_LIMIT' });
         }
         // Six UTF-8 bytes, three BLOB bytes, two eight-byte numbers and one NULL byte.
-        const mixed = "SELECT '中文',x'00ff01',1,1.5,NULL";
-        assert.deepEqual((await connection.execute(mixed, [], { maxBytes: 26 })).rows, [['中文', Buffer.from([0, 255, 1]), 1n, 1.5, null]]);
+        const mixed = "SELECT '\u4e2d\u6587',x'00ff01',1,1.5,NULL";
+        assert.deepEqual((await connection.execute(mixed, [], { maxBytes: 26 })).rows, [['\u4e2d\u6587', Buffer.from([0, 255, 1]), 1n, 1.5, null]]);
         await assert.rejects(connection.execute(mixed, [], { maxBytes: 25 }), { codecCode: 'RESOURCE_LIMIT' });
         assert.deepEqual((await connection.execute("SELECT '',x''", [], { maxBytes: 1 })).rows, [['', Buffer.alloc(0)]]);
         assert.deepEqual((await connection.execute('SELECT 7')).rows, [[7n]]);
@@ -61,7 +61,7 @@ test('SQLite native snapshots queued limits and rejects invalid budgets without 
 test('SQLite native preserves valid Unicode and rejects lossy physical text in both directions', options, async () => {
     const connection = await companion().open({ memory: true });
     try {
-        const text = '中文😀\0';
+        const text = '\u4e2d\u6587😀\0';
         assert.deepEqual((await connection.execute('SELECT ?', [text])).rows, [[text]]);
         for (const value of ['\ud800', '\udfff', 'before\ud800after']) {
             await assert.rejects(connection.execute('SELECT ?', [value]), { code: 'VALUE_ENCODE_FAILED' });
@@ -82,7 +82,7 @@ test('SQLite native validates original UTF16 text before conversion and measures
             await connection.execute('CREATE TABLE text_values(value TEXT)');
             const valid = encoding === 'UTF-16le' ? '2d4e87653dd800de0000' : '4e2d6587d83dde000000';
             const invalid = encoding === 'UTF-16le' ? '00d80000' : 'd8000000';
-            assert.deepEqual((await connection.execute(`SELECT CAST(x'${valid}' AS TEXT)`, [], { maxBytes: 11 })).rows, [['中文😀\0']]);
+            assert.deepEqual((await connection.execute(`SELECT CAST(x'${valid}' AS TEXT)`, [], { maxBytes: 11 })).rows, [['\u4e2d\u6587😀\0']]);
             await assert.rejects(connection.execute(`SELECT CAST(x'${valid}' AS TEXT)`, [], { maxBytes: 10 }), { codecCode: 'RESOURCE_LIMIT' });
             await connection.execute(`INSERT INTO text_values VALUES(CAST(x'${invalid}' AS TEXT))`);
             // The independent BLOB read preserves the exact malformed native bytes.

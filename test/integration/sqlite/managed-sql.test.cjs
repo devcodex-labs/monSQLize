@@ -48,7 +48,7 @@ check('single actual rows, zero rows, named physical values and metadata',async 
   await reject(f.sql.sql('SELECT :v AS v,@v AS other,? AS third',[1]),'SQL_BINDING_INVALID');
 });
 check('fullprefix repeated named, Tcl semicolon, holes and finite raw doubles',async f=>{
-  assert.deepEqual((await f.sql.sql('SELECT :a(x;y) AS a,:a(x;y) AS b',{':a(x;y)':'中\0𠮷'})).rows,[{a:'中\0𠮷',b:'中\0𠮷'}]);
+  assert.deepEqual((await f.sql.sql('SELECT :a(x;y) AS a,:a(x;y) AS b',{':a(x;y)':'\u4e2d\0𠮷'})).rows,[{a:'\u4e2d\0𠮷',b:'\u4e2d\0𠮷'}]);
   assert.deepEqual((await f.sql.sql('SELECT ?2 AS a,? AS b',[null,7,8])).rows,[{a:7,b:8}]);
   for(const value of [Number.MIN_VALUE,-0,1.25])await f.sql.sql('SELECT ? AS value',[value]);
   await reject(f.sql.sql('SELECT ?2',[0,7]),'SQL_BINDING_INVALID');

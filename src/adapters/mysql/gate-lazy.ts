@@ -674,7 +674,7 @@ export function startOwned(config:ConnectionOptions,input?:MySQLControlContext){
     });
    }
    if(r.control===control)restore(r);
-  })();closing=work;void work.catch(()=>{if(closing===work)closing=undefined});return work;
+  })();closing=work;void work.catch(()=>{if(closing===work)closing=undefined;});return work;
  };
  const stopObserving=relayMySQLCancellation(input?.signal,cancellation);
  const working=control.run(context,async()=>{
