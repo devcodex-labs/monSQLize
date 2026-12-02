@@ -19,7 +19,7 @@ const autoConvert: Fields = {
 const defaultsFields: Fields = {
     maxTimeMS: 'number', findLimit: 'number', findMaxLimit: 'number', findMaxSkip: 'number',
     findPageMaxLimit: 'number', slowQueryMs: 'number',
-    namespace: object({ scope: 'string', instanceId: 'string' }),
+    namespace: { union: ['string', object({ scope: 'string', instanceId: 'string' })] },
     requireCursorSecret: 'boolean', cursorTypes: record('string'),
     autoConvertObjectId: { union: ['boolean', { object: autoConvert, extraBooleans: true }] },
     log: object({ slowQueryTag: object({ event: 'string', code: 'string' }) }),
