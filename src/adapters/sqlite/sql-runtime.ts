@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createError } from '../../core/errors';
 import { attachFailureContext, combineCleanupFailure } from '../../core/errors/cleanup';
-import { observeSqlCancellation } from '../../core/runtime/cancellation';
+import { observeSqlCancellation, scheduleSqlDeadline } from '../../core/runtime/cancellation';
 import type { DatabaseErrorContext, MonSQLizeError } from '../../../types/base';
 import type { SqlExecutionContext, SqlDriverResult, SqlSourcePort, SqlUnitOfWork } from '../../core/runtime/sql-port';
 import { SqlSessionOwner } from '../../core/runtime/sql-session';
@@ -30,6 +30,7 @@ function format(result: SqlDriverResult, settings: Options): SQLiteSqlResult {
     return formatSQLiteSqlResult(actual, settings);
 }
 interface ScopeControl { readonly context: SqlExecutionContext; readonly controller: AbortController; stop(): void }
+type ConsumeResult = (result: SQLiteSqlResult, plan: SQLiteSqlPlan, context: SqlExecutionContext) => Promise<void>;
 
 /** Internal adapter module. Entry's DbAccessor/Transaction/cache bridges are
  * separate integration obligations; no native or Mongo object is impersonated.
@@ -78,7 +79,7 @@ export class SQLiteManagedSql {
             }
     }
     private async perform(unit: SqlUnitOfWork, context: SqlExecutionContext, item: CapturedStatement, settings: Options, previous?: SQLiteSqlPlan,
-        consume?: (result: SQLiteSqlResult, plan: SQLiteSqlPlan) => Promise<void>): Promise<{ result: SQLiteSqlResult; plan: SQLiteSqlPlan }> {
+        consume?: ConsumeResult): Promise<{ result: SQLiteSqlResult; plan: SQLiteSqlPlan }> {
         let dispatched = false;
         try {
             const plan = await this.policy.compile(unit, context, item.text, settings);
@@ -88,7 +89,7 @@ export class SQLiteManagedSql {
             const physical = await unit.execute(context, { text: item.text, bindings, limits: this.limits });
             this.onExecuted?.(context, plan);
             const result = format(physical, settings);
-            await consume?.(result, plan); return { result, plan };
+            await consume?.(result, plan, context); return { result, plan };
         } catch (error) {
             const original = (error as MonSQLizeError)?.context;
             throw stamp(error, context, dispatched ? original?.phase ?? 'execute' : 'validate', dispatched ? original?.outcome ?? 'unknown' : 'not-started');
@@ -144,12 +145,18 @@ export class SQLiteManagedSql {
         finally { control?.stop(); }
     }
     executeCaptured(item: CapturedStatement, settings: Options, previous?: SQLiteSqlPlan,
-        consume?: (result: SQLiteSqlResult, plan: SQLiteSqlPlan) => Promise<void>, external?: AbortController, shared?:ScopeControl): Promise<{ result: SQLiteSqlResult; plan: SQLiteSqlPlan }> {
+        consume?: ConsumeResult, external?: AbortController, shared?:ScopeControl): Promise<{ result: SQLiteSqlResult; plan: SQLiteSqlPlan }> {
         let control: ScopeControl;
         try { control = shared??this.scope(settings); } catch (error) { return Promise.reject(this.validation(error)); }
-        const stop = observeSqlCancellation(external?.signal, () => control.controller.abort(external?.signal.reason));
-        if (external?.signal.aborted) control.controller.abort(external.signal.reason);
-        return this.track(this.protected(settings,control,(unit,context) => this.perform(unit,context,item,settings,previous,consume)).finally(() => { stop(); if(!shared)control.stop(); }));
+        const statementSignal = external?.signal;
+        const cancelStatement = () => control.controller.abort(statementSignal?.reason);
+        // This signal is owned by the statement; no caller can intercept its event.
+        statementSignal?.addEventListener('abort', cancelStatement, { once: true });
+        if (statementSignal?.aborted) cancelStatement();
+        return this.track(this.protected(settings,control,(unit,context) => this.perform(unit,context,item,settings,previous,consume)).finally(() => {
+            statementSignal?.removeEventListener('abort', cancelStatement);
+            if (!shared) control.stop();
+        }));
     }
     forget(statement: SQLiteManagedStatement): void { this.#statements.delete(statement); }
     async close(): Promise<void> {
@@ -187,35 +194,96 @@ class SQLiteManagedStatement implements ManagedStatement {
         }catch(error){return Promise.reject(this.#runtime.validation(error));}
     }
     iterate(bindings?:SQLBindings,input?:SQLOptions):AsyncIterable<Record<string,SQLValue>|readonly SQLValue[]>{
-        const settings=this.#begin(input),controller=this.#controller!;let captured:ReturnType<typeof captureBindings>;
+        let settings: Options;
+        try { settings = this.#begin(input); }
+        catch (error) { throw this.#runtime.validation(error); }
+        const controller=this.#controller!;let captured:ReturnType<typeof captureBindings>;
         try{captured=captureBindings(bindings);}catch(error){this.#settled();throw this.#runtime.validation(error);}
         let started=false,ended=false,index=0,finish!:(complete:boolean)=>void,ready!:(result:SQLiteSqlResult)=>void,fail!:(error:unknown)=>void;
+        let interrupted = false;
+        let checkInterruption: (() => void) | undefined;
+        let rejectConsumption!: (error: Error) => void;
         let releaseWrite=settings.session&&!this.#plan.compilation.readonly?this.#runtime.sessions.reserveWriteIterator(settings.session):()=>{};
         const readyPromise=new Promise<SQLiteSqlResult>((resolve,reject)=>{ready=resolve;fail=reject;});void readyPromise.catch(()=>{});
-        const finishPromise=new Promise<boolean>(resolve=>{finish=resolve;});
-        let operation:Promise<unknown>|undefined;
+        const finishPromise = new Promise<boolean>((resolve, reject) => { finish = resolve; rejectConsumption = reject; });
+        const interrupt = (code: 'OPERATION_CANCELLED' | 'QUERY_TIMEOUT', message: string) => {
+            if (ended || interrupted) return;
+            interrupted = true;
+            rejectConsumption(createError(code, message));
+        };
+        let operation: Promise<unknown> | undefined;
+        let closing: Promise<void> | undefined;
         const start=()=>{
             if(started)return;started=true;
-            operation=this.#runtime.executeCaptured({text:this.#text,bindings:captured},settings,this.#plan,async(result,plan)=>{
+            operation=this.#runtime.executeCaptured({text:this.#text,bindings:captured},settings,this.#plan,async(result,plan,context)=>{
                 this.#plan=plan;if(plan.compilation.readonly){releaseWrite();releaseWrite=()=>{};}
-                ready(result);if(!await finishPromise)throw new IteratorExit('SQL iteration ended before exhaustion');
-            },controller).catch(error=>{fail(error);if(!(error instanceof IteratorExit)&&!(ended&&controller.signal.aborted&&(error as MonSQLizeError)?.code==='OPERATION_CANCELLED'&&(error as MonSQLizeError)?.context?.outcome!=='unknown'))throw error;}).finally(()=>{releaseWrite();this.#settled();});
+                // The SQL operation still owns its transaction while rows await consumption.
+                const cancel = () => interrupt('OPERATION_CANCELLED', 'SQL iteration cancelled');
+                const expire = () => interrupt('QUERY_TIMEOUT', 'SQL iteration deadline expired');
+                const stopCancellation = observeSqlCancellation(context.signal, cancel);
+                const stopDeadline = scheduleSqlDeadline(context.deadlineMs, expire);
+                checkInterruption = () => {
+                    if (settings.signal?.aborted || context.signal?.aborted) cancel();
+                    if (context.deadlineMs !== undefined && context.deadlineMs <= Date.now()) expire();
+                };
+                try {
+                    checkInterruption();
+                    ready(result);
+                    if (!await finishPromise) throw new IteratorExit('SQL iteration ended before exhaustion');
+                } finally { checkInterruption = undefined; stopCancellation(); stopDeadline(); }
+            }, controller).catch(error => { fail(error); throw error; }).finally(() => { releaseWrite(); this.#settled(); });
             this.#active=operation;void operation.catch(()=>{});
         };
-        const close=async()=>{if(ended)return;ended=true;if(!started){releaseWrite();this.#settled();return;}controller.abort();finish(false);await operation;};
+        const close = async () => {
+            if (closing) return closing;
+            if (ended) { await operation; return; }
+            checkInterruption?.();
+            ended = true;
+            if (!started) { releaseWrite(); this.#settled(); return; }
+
+            const intentional = !interrupted && !settings.signal?.aborted;
+            finish(false);
+            controller.abort();
+            closing = operation!.then(() => {}, (error: unknown) => {
+                const failure = error as MonSQLizeError;
+                if (error instanceof IteratorExit || intentional && failure?.code === 'OPERATION_CANCELLED'
+                    && failure.context?.outcome !== 'unknown') return;
+                throw error;
+            });
+            await closing;
+        };
+        const done = async () => {
+            await (closing ?? operation);
+            return { done: true as const, value: undefined };
+        };
         this.#return=close;
         const iterator:AsyncIterator<Record<string,SQLValue>|readonly SQLValue[]> & AsyncIterable<Record<string,SQLValue>|readonly SQLValue[]>={
             [Symbol.asyncIterator](){return this;},
-            next:async()=>{if(ended)return{done:true,value:undefined};start();const result=await readyPromise;
-                if(index<result.rows.length)return{done:false,value:result.rows[index++]};ended=true;finish(true);await operation;return{done:true,value:undefined};},
+            next: async () => {
+                if (ended) return done();
+                if (!started && settings.signal?.aborted) {
+                    await close();
+                    throw this.#runtime.validation(createError('OPERATION_CANCELLED', 'SQL iteration was already cancelled'));
+                }
+                start();
+                const result = await readyPromise;
+                checkInterruption?.();
+                if (interrupted) await operation;
+                if (ended) return done();
+                if (index < result.rows.length) return { done: false, value: result.rows[index++] };
+                ended = true;
+                finish(true);
+                return done();
+            },
             return:async()=>{await close();return{done:true,value:undefined};},
             throw:async(error:unknown)=>{await close();throw error;}
         };return iterator;
     }
     finalize():Promise<void>{
         if(this.#finalizing)return this.#finalizing;
-        this.#closed=true;this.#controller?.abort();
+        this.#closed=true;
         const close=this.#return,active=this.#active;
+        if (!close) this.#controller?.abort();
         this.#finalizing=(async()=>{try{if(close)await close();else await active;}catch(error){
             if(error instanceof AggregateError||(error as MonSQLizeError)?.context?.outcome==='unknown')throw error;
         }finally{this.#runtime.forget(this);}})();return this.#finalizing;

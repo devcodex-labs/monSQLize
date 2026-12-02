@@ -109,6 +109,46 @@ for (const format of ['cjs', 'esm'] as const) {
         assert.deepEqual(committedDocs.map(([doc]) => JSON.parse(doc as string)), [{ _id: 20, a: 1 }, { _id: 21, b: null }]);
     });
 
+    test('published ' + format + ' SQLite prepared cancellation releases the active session', options, async t => {
+        const native: { open(options: object): Promise<NativeConnection> } = require('@monsqlize/sqlite-native');
+        const memory = { name: randomUUID() };
+        const oracle = await native.open({ memory });
+        t.after(() => oracle.close());
+        await oracle.execute('CREATE TABLE items(id INTEGER PRIMARY KEY,v TEXT NOT NULL)');
+        await oracle.execute("INSERT INTO items VALUES(1,'a'),(2,'b')");
+        const Constructor: typeof MonSQLize = format === 'cjs' ? cjs
+            : (await import(pathToFileURL(resolve(__dirname, '../../../dist/esm/index.mjs')).href)).default;
+        const root = new Constructor({ type: 'sqlite', databaseName: 'app', config: {
+            source: { memory }, capture: { mode: 'off' },
+            mappings: { '["app","items"]': { mode: 'table', table: 'items', key: { kind: 'scalar', columns: ['id'], codecs: ['number'] },
+                fields: { v: { column: 'v', type: 'string' } } } },
+        } });
+        t.after(() => root.close());
+        await root.connect();
+        const tx = await root.startSession(), db = root.db();
+        try {
+            await tx.start();
+            const session = tx.session;
+            await db.sql('UPDATE items SET v=? WHERE id=1', ['prior'], { session });
+            const statement = await db.prepare('UPDATE items SET v=? RETURNING id', { session });
+            try {
+                const controller = new AbortController();
+                const iterator = statement.iterate(['discard'], { signal: controller.signal })[Symbol.asyncIterator]();
+                assert.equal((await iterator.next()).done, false);
+                controller.abort();
+                const read = await db.sql('SELECT v FROM items ORDER BY id', [], { session, maxTimeMS: 1000 });
+                assert.deepEqual(read.rows, [{ v: 'prior' }, { v: 'b' }]);
+                await assert.rejects(iterator.next(), (error: unknown) => {
+                    const { code, context } = error as MonSQLizeError;
+                    return code === 'OPERATION_CANCELLED' && context?.phase === 'execute'
+                        && context.outcome === 'rolled-back' && context.transactionId === session.id;
+                });
+                await tx.commit();
+            } finally { await statement.finalize(); }
+        } finally { await tx.end(); }
+        assert.deepEqual((await oracle.execute('SELECT v FROM items ORDER BY id')).rows, [['prior'], ['b']]);
+    });
+
     test('published ' + format + ' SQLite root uses the unified methods and isolates aliases', options, async t => {
         const Constructor: typeof MonSQLize = format === 'cjs' ? cjs
             : (await import(pathToFileURL(resolve(__dirname, '../../../dist/esm/index.mjs')).href)).default;

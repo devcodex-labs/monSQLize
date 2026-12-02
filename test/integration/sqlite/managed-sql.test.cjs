@@ -148,6 +148,153 @@ check('prepared write iteration rolls back early return, commits only exhaustion
   const values=[];for await(const row of statement.iterate())values.push(row.id);assert.deepEqual(values,[1,2]);
   assert.deepEqual((await f.raw.execute('SELECT v FROM t ORDER BY id')).rows,[['x'],['x']]);await statement.finalize();
 });
+check('aborting suspended write iteration rolls back and admits the queued operation', async f => {
+  await f.raw.execute("INSERT INTO t VALUES(1,'a',NULL),(2,'b',NULL)");
+  const statement = await f.sql.prepare("UPDATE t SET v='discard' RETURNING id");
+  const controller = new globalThis.AbortController();
+  try {
+    const iterator = statement.iterate([], { signal: controller.signal })[Symbol.asyncIterator]();
+    assert.equal((await iterator.next()).done, false);
+    const queued = f.sql.sql("UPDATE t SET v='kept' WHERE id=2 RETURNING v", [], { maxTimeMS: 1000 });
+    controller.abort();
+    assert.deepEqual((await queued).rows, [{ v: 'kept' }]);
+    await assert.rejects(iterator.next(), error => {
+      assert.equal(error.code, 'OPERATION_CANCELLED');
+      assert.equal(error.context.phase, 'execute');
+      assert.equal(error.context.outcome, 'rolled-back');
+      return true;
+    });
+    assert.deepEqual((await f.raw.execute('SELECT v FROM t ORDER BY id')).rows, [['a'], ['kept']]);
+  } finally { await statement.finalize(); }
+});
+check('deadline settles a suspended write iterator without rolling back prior session work', async f => {
+  await f.raw.execute("INSERT INTO t VALUES(1,'a',NULL),(2,'b',NULL)");
+  const session = f.sessions.create(f.scope.source, f.context());
+  await f.sessions.start(session);
+  await f.sql.sql("UPDATE t SET v='prior' WHERE id=1", [], { session });
+  const statement = await f.sql.prepare("UPDATE t SET v='discard' RETURNING id", { session });
+  try {
+    const iterator = statement.iterate([], { maxTimeMS: 250 })[Symbol.asyncIterator]();
+    assert.equal((await iterator.next()).done, false);
+    const queued = await f.sql.sql('SELECT v FROM t ORDER BY id', [], { session, maxTimeMS: 1000 });
+    assert.deepEqual(queued.rows, [{ v: 'prior' }, { v: 'b' }]);
+    await assert.rejects(iterator.next(), error => {
+      assert.equal(error.code, 'QUERY_TIMEOUT');
+      assert.equal(error.context.phase, 'execute');
+      assert.equal(error.context.outcome, 'rolled-back');
+      assert.equal(error.context.transactionId, session.id);
+      return true;
+    });
+    await f.sessions.commit(session);
+    assert.deepEqual((await f.raw.execute('SELECT v FROM t ORDER BY id')).rows, [['prior'], ['b']]);
+  } finally { await statement.finalize(); }
+});
+check('buffered results observe abort and absolute deadline before callbacks run', async f => {
+  await f.raw.execute("INSERT INTO t VALUES(1,'a',NULL),(2,'b',NULL)");
+  const statement = await f.sql.prepare("UPDATE t SET v='discard' RETURNING id");
+  const controller = new globalThis.AbortController();
+  const cases = [
+    { settings: { signal: controller.signal }, stop: () => controller.abort(), code: 'OPERATION_CANCELLED' },
+    { settings: { maxTimeMS: 250 }, stop: () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300), code: 'QUERY_TIMEOUT' },
+  ];
+  try {
+    for (const { settings, stop, code } of cases) {
+      const iterator = statement.iterate([], settings)[Symbol.asyncIterator]();
+      assert.equal((await iterator.next()).done, false);
+      stop();
+      await assert.rejects(iterator.next(), error => {
+        assert.equal(error.code, code);
+        assert.equal(error.context.outcome, 'rolled-back');
+        return true;
+      });
+      assert.deepEqual((await f.raw.execute('SELECT v FROM t ORDER BY id')).rows, [['a'], ['b']]);
+    }
+    assert.deepEqual((await statement.execute()).rows, [{ id: 1 }, { id: 2 }]);
+    assert.deepEqual((await f.raw.execute('SELECT v FROM t ORDER BY id')).rows, [['discard'], ['discard']]);
+  } finally { await statement.finalize(); }
+});
+check('return reports cancellation or timeout that preceded the close request', async f => {
+  await f.raw.execute("INSERT INTO t VALUES(1,'a',NULL),(2,'b',NULL)");
+  const statement = await f.sql.prepare("UPDATE t SET v='discard' RETURNING id");
+  const controller = new globalThis.AbortController();
+  const cases = [
+    { settings: { signal: controller.signal }, stop: () => controller.abort(), code: 'OPERATION_CANCELLED' },
+    { settings: { maxTimeMS: 250 }, stop: () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300), code: 'QUERY_TIMEOUT' },
+  ];
+  try {
+    for (const { settings, stop, code } of cases) {
+      const iterator = statement.iterate([], settings)[Symbol.asyncIterator]();
+      assert.equal((await iterator.next()).done, false);
+      stop();
+      const interruption = error => {
+        assert.equal(error.code, code);
+        assert.equal(error.context.outcome, 'rolled-back');
+        return true;
+      };
+      await assert.rejects(iterator.return(), interruption);
+      await assert.rejects(iterator.next(), interruption);
+      assert.deepEqual((await f.raw.execute('SELECT v FROM t ORDER BY id')).rows, [['a'], ['b']]);
+    }
+  } finally { await statement.finalize(); }
+});
+check('repeated return and finalize wait for the same active write iterator rollback', async f => {
+  await f.raw.execute("INSERT INTO t VALUES(1,'a',NULL),(2,'b',NULL)");
+  const session = f.sessions.create(f.scope.source, f.context());
+  await f.sessions.start(session);
+  const statement = await f.sql.prepare("UPDATE t SET v='discard' RETURNING id", { session });
+  const iterator = statement.iterate()[Symbol.asyncIterator]();
+  assert.equal((await iterator.next()).done, false);
+  const returning = iterator.return();
+  try {
+    assert.equal((await iterator.return()).done, true);
+    await statement.finalize();
+    await f.sessions.commit(session);
+    assert.deepEqual((await f.raw.execute('SELECT v FROM t ORDER BY id')).rows, [['a'], ['b']]);
+  } finally { await returning; }
+});
+check('finalize waits for natural write exhaustion without cancelling its release', async f => {
+  await f.raw.execute("INSERT INTO t VALUES(1,'a',NULL)");
+  const session = f.sessions.create(f.scope.source, f.context());
+  await f.sessions.start(session);
+  const statement = await f.sql.prepare("UPDATE t SET v='kept' RETURNING id", { session });
+  const iterator = statement.iterate()[Symbol.asyncIterator]();
+  assert.equal((await iterator.next()).done, false);
+  const draining = iterator.next();
+  await Promise.resolve();
+  try {
+    await statement.finalize();
+    await f.sessions.commit(session);
+    assert.deepEqual((await f.raw.execute('SELECT v FROM t')).rows, [['kept']]);
+  } finally { assert.equal((await draining).done, true); }
+});
+check('abort before the first next rejects validation and leaves no reservation', async f => {
+  await f.raw.execute("INSERT INTO t VALUES(1,'a',NULL)");
+  const transaction = f.sessions.create(f.scope.source, f.context());
+  await f.sessions.start(transaction);
+  for (const session of [transaction, undefined]) {
+    const statement = await f.sql.prepare("UPDATE t SET v='discard' RETURNING id", { session });
+    const controller = new globalThis.AbortController();
+    try {
+      const iterator = statement.iterate([], { signal: controller.signal })[Symbol.asyncIterator]();
+      controller.abort();
+      await assert.rejects(iterator.next(), error => {
+        assert.equal(error.code, 'OPERATION_CANCELLED');
+        assert.equal(error.context?.phase, 'validate');
+        assert.equal(error.context?.outcome, 'not-started');
+        return true;
+      });
+      assert.equal((await iterator.next()).done, true);
+      assert.throws(() => statement.iterate([], { signal: controller.signal }), error => {
+        assert.equal(error.code, 'OPERATION_CANCELLED');
+        assert.equal(error.context?.phase, 'validate');
+        assert.equal(error.context?.outcome, 'not-started');
+        return true;
+      });
+      if (session) await f.sessions.commit(session);
+    } finally { await statement.finalize(); }
+  }
+  assert.deepEqual((await f.raw.execute('SELECT v FROM t')).rows, [['a']]);
+});
 check('session commit refuses active write iterator and stale session statement',async f=>{
   await f.raw.execute("INSERT INTO t VALUES(1,'a',NULL)");const session=f.sessions.create(f.scope.source,f.context());await f.sessions.start(session);
   const statement=await f.sql.prepare("UPDATE t SET v='x' RETURNING id",{session});const iterator=statement.iterate()[Symbol.asyncIterator]();await iterator.next();
