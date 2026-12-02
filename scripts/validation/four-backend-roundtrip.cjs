@@ -23,6 +23,10 @@ const fixtures = {
 const cases = Object.entries(fixtures).flatMap(([backend, fixture]) => publicCases.map(id => ({
     id, backend, batches: ['B02'], layers: ['integration'], profile: 'document', deployment: fixture.deployment,
 })));
+cases.push({
+    id: 'public.sqlite-mapping-sql-session', backend: 'sqlite', batches: ['B02'], layers: ['integration'],
+    profile: 'table', deployment: fixtures.sqlite.deployment,
+});
 
 function checkGenerated(backend, inputFingerprints) {
     const contractPath = resolve(root, '.generated/test-dist/test/contracts');

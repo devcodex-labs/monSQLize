@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import type MonSQLize from '../../../types/monsqlize';
+import type { MonSQLizeError } from '../../../types/base';
 import type { NativeConnection } from '../../../src/adapters/sqlite/native';
 
 const installed = (() => { try { require.resolve('@monsqlize/sqlite-native'); return true; } catch { return false; } })();
@@ -35,6 +36,78 @@ for (const format of ['cjs', 'esm'] as const) {
             assert.deepEqual(JSON.parse(encoded), result.document);
         });
     }
+
+    test(format + ' default SQLite entry: public.sqlite-mapping-sql-session', options, async t => {
+        const native: { open(options: object): Promise<NativeConnection> } = require('@monsqlize/sqlite-native');
+        const memory = { name: randomUUID() }, archive = { name: randomUUID() };
+        const oracle = await native.open({ memory });
+        t.after(() => oracle.close());
+        const archiveOracle = await native.open({ memory: archive });
+        t.after(() => archiveOracle.close());
+        await archiveOracle.execute('CREATE TABLE audit(id INTEGER PRIMARY KEY)');
+        await oracle.execute('CREATE TABLE orders_table(id INTEGER PRIMARY KEY,n INTEGER NOT NULL,enabled INTEGER,at_ms INTEGER,oid TEXT,big TEXT,x TEXT)');
+        const oid = '000000000000000000000001', big = '9007199254740993';
+        await oracle.execute('INSERT INTO orders_table VALUES(?,?,?,?,?,?,?)', [10, 2, 1, 0, oid, big, null]);
+        const Constructor: typeof MonSQLize = format === 'cjs' ? cjs
+            : (await import(pathToFileURL(resolve(__dirname, '../../../dist/esm/index.mjs')).href)).default;
+        const root = new Constructor({ type: 'sqlite', databaseName: 'app', config: {
+            source: { memory }, capture: { mode: 'off' }, databases: { archive: { memory: archive } },
+            mappings: { '["app","orders"]': { mode: 'table', table: 'orders_table', key: { kind: 'scalar', columns: ['id'], codecs: ['number'] },
+                fields: { n: { column: 'n', type: 'number' }, enabled: { column: 'enabled', type: 'boolean' }, at: { column: 'at_ms', type: 'date' },
+                    oid: { column: 'oid', type: 'objectId' }, big: { column: 'big', type: 'bigint' }, x: { column: 'x', type: 'string' } } } },
+        } });
+        t.after(() => root.close());
+        await root.connect();
+        const db = root.db(), orders = db.collection('orders'), documents = db.collection('orders_documents');
+        const seed = await orders.findOne({ _id: 10 });
+        assert.ok(seed);
+        assert.equal(seed._id, 10);
+        assert.equal(seed.n, 2);
+        assert.equal(seed.enabled, true);
+        assert.deepEqual(seed.at, new Date(0));
+        assert.equal(seed.oid.toHexString(), oid);
+        assert.equal(seed.big, 9007199254740993n);
+        assert.equal(seed.x, null);
+
+        for (const commit of [false, true]) {
+            const id = commit ? 20 : 30;
+            const tx = await root.startSession();
+            try {
+                await tx.start();
+                const settings = { session: tx.session };
+                await assert.rejects(root.db('archive').sql('INSERT INTO audit(id) VALUES(?)', [id], settings), { code: 'TRANSACTION_SCOPE_MISMATCH' });
+                assert.deepEqual((await archiveOracle.execute('SELECT id FROM audit')).rows, []);
+                assert.deepEqual(await orders.insertOne({ _id: id, n: 3, big: 9007199254740993n }, settings), { acknowledged: true, insertedId: id });
+                assert.deepEqual(await orders.findOne({ _id: id }, settings), { _id: id, n: 3, big: 9007199254740993n });
+                assert.deepEqual((await db.sql('SELECT id,n,big,x FROM orders_table WHERE id=?', [id], settings)).rows,
+                    [{ id, n: 3, big, x: null }]);
+                await assert.rejects(db.sql('INSERT INTO orders_table(id,n,x) VALUES(?,?,?)', [id + 2, 5], settings), (error: unknown) => {
+                    const { code, context } = error as MonSQLizeError;
+                    return code === 'SQL_BINDING_INVALID' && context?.phase === 'validate'
+                        && context.outcome === 'not-started' && context.transactionId === tx.session.id;
+                });
+                const inserted = await db.sql('INSERT INTO orders_table(id,n,x) VALUES(?,?,?)', [id + 1, 4, null], settings);
+                assert.equal(inserted.changes, 1n);
+                const sqlRow = await orders.findOne({ _id: id + 1 }, settings);
+                assert.deepEqual(sqlRow, { _id: id + 1, n: 4, enabled: null, at: null, oid: null, big: null, x: null });
+                await documents.insertOne({ _id: id, a: 1 }, settings);
+                await documents.insertOne({ _id: id + 1, b: null }, settings);
+                assert.deepEqual(await documents.findOne({ _id: id }, settings), { _id: id, a: 1 });
+                assert.deepEqual(await documents.findOne({ _id: id + 1 }, settings), { _id: id + 1, b: null });
+                const rawJson = (await db.sql('SELECT doc FROM orders_documents ORDER BY doc', [], { ...settings, rowMode: 'array' })).rows.map(row => {
+                    assert.ok(Array.isArray(row) && typeof row[0] === 'string');
+                    return JSON.parse(row[0]);
+                });
+                assert.deepEqual(rawJson, [{ _id: id, a: 1 }, { _id: id + 1, b: null }]);
+                if (commit) await tx.commit(); else await tx.abort();
+            } finally { await tx.end(); }
+            assert.deepEqual((await oracle.execute('SELECT id,n,big,x FROM orders_table WHERE id BETWEEN ? AND ? ORDER BY id', [id, id + 2])).rows,
+                commit ? [[20n, 3n, big, null], [21n, 4n, null, null]] : []);
+            if (!commit) assert.deepEqual((await oracle.execute("SELECT name FROM sqlite_schema WHERE name='orders_documents'")).rows, []);
+        }
+        const committedDocs = (await oracle.execute('SELECT doc FROM orders_documents ORDER BY doc')).rows;
+        assert.deepEqual(committedDocs.map(([doc]) => JSON.parse(doc as string)), [{ _id: 20, a: 1 }, { _id: 21, b: null }]);
+    });
 
     test('published ' + format + ' SQLite root uses the unified methods and isolates aliases', options, async t => {
         const Constructor: typeof MonSQLize = format === 'cjs' ? cjs

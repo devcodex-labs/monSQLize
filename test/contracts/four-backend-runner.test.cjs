@@ -30,9 +30,9 @@ test('all batches select every frozen A04 ID once per section', () => {
         ids.add(id);
     }
     for (const [section, count] of Object.entries(result.index.counts)) assert.equal(bySection.get(section).size, count);
-    assert.equal(bySection.get('probe').size, 16);
-    assert.equal(result.summary.selected, 4212);
-    assert.equal(result.summary.resolved, 4212);
+    assert.equal(bySection.get('probe').size, 17);
+    assert.equal(result.summary.selected, 4213);
+    assert.equal(result.summary.resolved, 4213);
     assert.equal(result.summary.passed, 0);
 });
 
@@ -75,6 +75,18 @@ test('profile and deployment select the actual document fixture', () => {
     assert.equal(result.summary.selected, 1);
     assert.equal(result.results[0].backend, 'sqlite');
     assert.equal(result.results[0].status, 'selected');
+});
+
+test('the SQLite mapping and SQL session probe resolves only for the table fixture', () => {
+    const args = ['--batch=B02', '--case=public.sqlite-mapping-sql-session', '--profile=table', '--layer=integration', '--selection'];
+    const result = run(args, 0);
+    assert.equal(result.summary.selected, 1);
+    assert.equal(result.results[0].backend, 'sqlite');
+    assert.equal(result.results[0].deployment, 'named-memory');
+    const other = run([...args, '--backends=mysql'], 2);
+    assert.deepEqual(other.unmatchedCases, ['public.sqlite-mapping-sql-session']);
+    const document = run(args.map(arg => arg === '--profile=table' ? '--profile=document' : arg), 2);
+    assert.deepEqual(document.unmatchedCases, ['public.sqlite-mapping-sql-session']);
 });
 
 test('missing dedicated server fixtures do not produce successful acceptance', () => {
