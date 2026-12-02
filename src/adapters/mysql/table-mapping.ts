@@ -11,6 +11,7 @@ interface MySQLTableColumnBase {
     readonly physicalType: string;
     readonly nullable: boolean;
     readonly unsigned: boolean;
+    readonly defaultLiteral?: string | null;
 }
 
 export type MySQLTableColumn = MySQLTableColumnBase & (
@@ -50,23 +51,38 @@ function tableBody(tokens: readonly SqlToken[]): { clauses: SqlToken[][]; tail: 
     return invalid('TABLE_DEFINITION');
 }
 
+function literalDefault(tokens: readonly SqlToken[]): string | null {
+    const [head, number] = tokens;
+    if (tokens.length === 1 && head.kind === 'word' && head.raw.toUpperCase() === 'NULL') return null;
+    if (tokens.length === 1 && ['string', 'number', 'hex-string'].includes(head.kind)) return head.raw;
+    if (tokens.length === 2 && (head.raw === '-' || head.raw === '+') && number.kind === 'number') return head.raw + number.raw;
+    return invalid('COLUMN_DEFAULT_NOT_LITERAL');
+}
+
 function column(tokens: readonly SqlToken[], binaryCollation: boolean): MySQLTableColumn {
     const name = identifier(tokens[0]), physicalType = tokens[1]?.raw.toUpperCase();
-    const suffix = tokens.slice(2).map(token => token.raw.toUpperCase()).join(' ');
+    const defaultIndex = tokens.findIndex(token => token.kind === 'word' && token.raw.toUpperCase() === 'DEFAULT');
+    const defaultLiteral = defaultIndex < 0 ? undefined : literalDefault(tokens.slice(defaultIndex + 1));
+    const attributes = tokens.slice(2, defaultIndex < 0 ? tokens.length : defaultIndex).map(token => token.raw.toUpperCase());
+    const end = attributes.length;
+    const nullable = attributes[end - 2] !== 'NOT' || attributes[end - 1] !== 'NULL';
+    if (!nullable) attributes.length -= 2;
+    if (nullable && defaultLiteral === undefined || !nullable && defaultLiteral === null) return invalid('COLUMN_NATIVE_DEPENDENCIES');
+    const suffix = attributes.join(' '), base = { name, physicalType, nullable, defaultLiteral };
     const bits = integerWidths.get(physicalType);
-    const integer = bits && /^(?:\( 1 \) )?(UNSIGNED )?(NOT NULL|DEFAULT NULL)$/.exec(suffix);
-    if (integer) return { name, physicalType, type: bits === 64 ? 'bigint' : 'number', width: bits, nullable: integer[2] === 'DEFAULT NULL', unsigned: !!integer[1] };
+    const integer = bits && /^(?:\( 1 \)(?: |$))?(UNSIGNED)?$/.exec(suffix);
+    if (integer) return { ...base, type: bits === 64 ? 'bigint' : 'number', width: bits, unsigned: !!integer[1] };
     if (physicalType === 'DECIMAL') {
-        const decimal = /^\( ([1-9][0-9]?) , (0|[1-9][0-9]?) \) (NOT NULL|DEFAULT NULL)$/.exec(suffix);
+        const decimal = /^\( ([1-9][0-9]?) , (0|[1-9][0-9]?) \)$/.exec(suffix);
         if (!decimal) return invalid('COLUMN_NATIVE_DEPENDENCIES');
         const precision = Number(decimal[1]), scale = Number(decimal[2]);
         if (precision > 65 || scale > Math.min(precision, 30)) return invalid('COLUMN_NATIVE_DEPENDENCIES');
-        return { name, physicalType, type: 'decimal-string', precision, scale, nullable: decimal[3] === 'DEFAULT NULL', unsigned: false };
+        return { ...base, type: 'decimal-string', precision, scale, unsigned: false };
     }
-    const variable = /^\( ([1-9][0-9]{0,4}) \) (?:(CHARACTER SET UTF8MB4 COLLATE UTF8MB4_0900_BIN|COLLATE UTF8MB4_0900_BIN) )?(NOT NULL|DEFAULT NULL)$/.exec(suffix);
+    const variable = /^\( ([1-9][0-9]{0,4}) \)(?: (CHARACTER SET UTF8MB4 COLLATE UTF8MB4_0900_BIN|COLLATE UTF8MB4_0900_BIN))?$/.exec(suffix);
     if (!variable || physicalType !== 'VARBINARY' && (physicalType !== 'VARCHAR' || !binaryCollation && !variable[2])
         || physicalType === 'VARBINARY' && variable[2]) return invalid('COLUMN_NATIVE_DEPENDENCIES');
-    return { name, physicalType, type: physicalType === 'VARCHAR' ? 'string' : 'binary', width: Number(variable[1]), nullable: variable[3] === 'DEFAULT NULL', unsigned: false };
+    return { ...base, type: physicalType === 'VARCHAR' ? 'string' : 'binary', width: Number(variable[1]), unsigned: false };
 }
 
 function index(tokens: readonly SqlToken[]): { columns: string[]; primary: boolean } {
@@ -111,6 +127,12 @@ export function inspectMySQLTable(mapping: ServerTableMapping, definition: Curre
         if (field.type === type) return field;
         if (field.type === 'decimal-string' || !integerWidths.has(field.physicalType)
             || (type !== 'bigint' && type !== 'number' && type !== 'boolean')) return invalid('COLUMN_CODEC_MISMATCH');
+        if (typeof field.defaultLiteral === 'string' && (type === 'boolean' || type === 'number')) {
+            const spelling = field.defaultLiteral.replace(/^'(-?[0-9]{1,20})'$/, '$1');
+            if (!/^-?[0-9]{1,20}$/.test(spelling) || (type === 'boolean' ? !['0', '1'].includes(spelling) : !Number.isSafeInteger(Number(spelling)))) {
+                return invalid('COLUMN_DEFAULT_CODEC_MISMATCH');
+            }
+        }
         return { ...field, type };
     };
     const keyNames = mapping.key.columns;
@@ -132,7 +154,7 @@ export function inspectMySQLTable(mapping: ServerTableMapping, definition: Curre
             fields.set(name, field);
         }
     }
-    const required = [...physical.values()].filter(field => !field.nullable);
+    const required = [...physical.values()].filter(field => !field.nullable && field.defaultLiteral === undefined);
     if (mapping.writable !== false) {
         const provided = new Set([...keys, ...fields.values()].map(field => field.name));
         if (required.some(field => !provided.has(field.name))) return invalid('UNMAPPED_REQUIRED_COLUMN');

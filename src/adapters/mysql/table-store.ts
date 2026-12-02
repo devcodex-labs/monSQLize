@@ -183,7 +183,13 @@ export class MySQLTableStore {
         if (!(error instanceof Error)) return error;
         const code = Object.getOwnPropertyDescriptor(error, 'code')?.value;
         if (!['MAPPING_INVALID', 'MAPPING_STALE', 'SQL_POLICY_UNRESOLVED', 'VALUE_ENCODE_FAILED', 'INVALID_OPERATION', 'RESOURCE_LIMIT'].includes(code)) return error;
-        if (Object.getOwnPropertyDescriptor(error, 'context')?.value?.operationId === context.operationId) return error;
+        const prior = Object.getOwnPropertyDescriptor(error, 'context')?.value;
+        if (prior?.operationId === context.operationId) {
+            if (prior.backend === 'mysql' && prior.phase === 'validate' && prior.outcome === 'not-started') {
+                return stampMySQLPreDispatch(context, error);
+            }
+            return error;
+        }
         return stampMySQLPreDispatch(context, attachFailureContext(error, { backend: 'mysql', phase: 'validate', outcome: 'not-started', operationId: context.operationId, transactionId: context.transactionId }));
     }
 

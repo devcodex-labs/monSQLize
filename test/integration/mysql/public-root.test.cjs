@@ -328,6 +328,120 @@ for (const format of formats) {
         assert.equal((await (await refreshed.connect()).collection('items').findOne({ _id: first })).price, '12.34');
     });
 
+    test(format + ' MySQL mapped table lets native literal defaults fill omitted columns in the same unit', async t => {
+        const f = await fixture(t, format, { empty: true }), table = quote(f.database) + '.literal_defaults';
+        await oracle.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, qty BIGINT NOT NULL DEFAULT -9007199254740993,
+            safe_count BIGINT NOT NULL DEFAULT 9007199254740991, payload VARBINARY(4) DEFAULT X'00ff',
+            price DECIMAL(20,4) NOT NULL DEFAULT 12.3400, label VARCHAR(40) NOT NULL DEFAULT 'O''Brien\u{1f4e6}',
+            note VARCHAR(20) DEFAULT 'pending', active TINYINT(1) NOT NULL DEFAULT 1, hidden INT NOT NULL DEFAULT 79)
+            ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin`);
+        const mapping = { mode: 'table', table: 'literal_defaults', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] },
+            fields: { qty: { column: 'qty', type: 'bigint' }, safeCount: { column: 'safe_count', type: 'number' }, payload: { column: 'payload', type: 'binary' },
+                price: { column: 'price', type: 'decimal-string' }, label: { column: 'label', type: 'string' },
+                note: { column: 'note', type: 'string' }, active: { column: 'active', type: 'boolean' } } };
+        const settings = { mappings: { '["app","items"]': mapping } };
+        const root = f.root(settings), items = (await root.connect()).collection('items');
+        const defaults = { qty: -9007199254740993n, safeCount: 9007199254740991, payload: Buffer.from([0, 255]),
+            price: '12.34', label: "O'Brien\u{1f4e6}", note: 'pending', active: true };
+        for (const commit of [false, true]) {
+            const id = commit ? 1 : 8;
+            const tx = await root.startSession();
+            try {
+                await tx.start();
+                assert.deepEqual(await items.insertOne({ _id: id }, { session: tx.session }), { acknowledged: true, insertedId: id });
+                assert.deepEqual(await items.findOne({ _id: id }, { session: tx.session }), { _id: id, ...defaults });
+                assert.deepEqual((await oracle.query(`SELECT id FROM ${table} WHERE id=?`, [id]))[0], []);
+                if (commit) await tx.commit(); else await tx.abort();
+            } finally { await tx.end(); }
+        }
+        await items.insertOne({ _id: 2, note: null, active: false, price: '8.99' });
+        assert.deepEqual(await items.findOne({ _id: 2 }), { _id: 2, ...defaults, note: null, active: false, price: '8.99' });
+        await assert.rejects(items.insertOne({ _id: 3, label: null }), error => error.code === 'VALUE_ENCODE_FAILED'
+            && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        await oracle.query(`INSERT INTO ${table}(id) VALUES(?)`, [5]);
+        assert.deepEqual(await items.findOne({ _id: 5 }), { _id: 5, ...defaults });
+        assert.deepEqual((await oracle.query(`SELECT id,CAST(qty AS CHAR) AS qty,CAST(safe_count AS CHAR) AS safe_count,
+            HEX(payload) AS payload,CAST(price AS CHAR) AS price,label,note,active,hidden
+            FROM ${table} ORDER BY id`))[0], [
+            { id: 1, qty: '-9007199254740993', safe_count: '9007199254740991', payload: '00FF', price: '12.3400', label: "O'Brien\u{1f4e6}", note: 'pending', active: 1, hidden: 79 },
+            { id: 2, qty: '-9007199254740993', safe_count: '9007199254740991', payload: '00FF', price: '8.9900', label: "O'Brien\u{1f4e6}", note: null, active: 0, hidden: 79 },
+            { id: 5, qty: '-9007199254740993', safe_count: '9007199254740991', payload: '00FF', price: '12.3400', label: "O'Brien\u{1f4e6}", note: 'pending', active: 1, hidden: 79 },
+        ]);
+        const narrow = f.root({ mappings: { '["app","items"]': { ...mapping,
+            fields: { ...mapping.fields, qty: { column: 'qty', type: 'number' } } } } });
+        await assert.rejects(narrow.connect(), error => error.code === 'MAPPING_INVALID' && error.details.reason === 'COLUMN_DEFAULT_CODEC_MISMATCH');
+        const oldReader = (await f.root(settings).connect()).collection('items');
+        const stale = error => error.code === 'MAPPING_STALE' && error.context.phase === 'validate' && error.context.outcome === 'not-started';
+        await oracle.query(`ALTER TABLE ${table} ALTER COLUMN note SET DEFAULT 'changed'`);
+        await assert.rejects(oldReader.findOne({ _id: 1 }), stale);
+        await assert.rejects(items.insertOne({ _id: 4 }), stale);
+        assert.deepEqual((await oracle.query(`SELECT id FROM ${table} WHERE id=4`))[0], []);
+        const changed = (await f.root(settings).connect()).collection('items');
+        await changed.insertOne({ _id: 6 });
+        assert.equal((await changed.findOne({ _id: 6 })).note, 'changed');
+        assert.equal((await oracle.query(`SELECT note FROM ${table} WHERE id=6`))[0][0].note, 'changed');
+        await oracle.query(`ALTER TABLE ${table} ALTER COLUMN note SET DEFAULT (CONCAT('pend','ing'))`);
+        await assert.rejects(changed.insertOne({ _id: 4 }), stale);
+        const unproved = f.root(settings);
+        await assert.rejects(unproved.connect(), error => error.code === 'MAPPING_INVALID' && error.details.reason === 'COLUMN_DEFAULT_NOT_LITERAL');
+        assert.deepEqual((await oracle.query(`SELECT id FROM ${table} ORDER BY id`))[0], [{ id: 1 }, { id: 2 }, { id: 5 }, { id: 6 }]);
+    });
+
+    test(format + ' MySQL literal default admission rejects incompatible and dynamically produced columns', async t => {
+        const f = await fixture(t, format, { empty: true });
+        for (const [name, definition, fields, reason] of [
+            ['wrong_boolean', 'n TINYINT NOT NULL DEFAULT 2', { n: { column: 'n', type: 'boolean' } }, 'COLUMN_DEFAULT_CODEC_MISMATCH'],
+            ['unsafe_number', 'n BIGINT NOT NULL DEFAULT 9007199254740992', { n: { column: 'n', type: 'number' } }, 'COLUMN_DEFAULT_CODEC_MISMATCH'],
+            ['generated_column', 'n INT GENERATED ALWAYS AS (id+1) STORED', {}, 'COLUMN_NATIVE_DEPENDENCIES'],
+            ['on_update_column', 'n TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP', {}, 'COLUMN_DEFAULT_NOT_LITERAL'],
+        ]) {
+            const table = quote(f.database) + '.' + name;
+            await oracle.query(`CREATE TABLE ${table} (id INT PRIMARY KEY,${definition}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+            const mapping = { mode: 'table', table: name, key: { columns: ['id'], kind: 'scalar', codecs: ['number'] }, fields };
+            const root = f.root({ mappings: { '["app","items"]': mapping } });
+            await assert.rejects(root.connect(), error => {
+                assert.equal(error.code, 'MAPPING_INVALID', name);
+                assert.equal(error.details.reason, reason, name);
+                assert.equal(error.context.phase, 'validate', name);
+                assert.equal(error.context.outcome, 'not-started', name);
+                return true;
+            });
+            assert.deepEqual((await oracle.query(`SELECT id FROM ${table}`))[0], []);
+        }
+    });
+
+    test(format + ' MySQL mapped literal default keeps an unknown outcome after an observed native INSERT disconnects', async t => {
+        const f = await fixture(t, format, { empty: true }), table = quote(f.database) + '.default_transport';
+        await oracle.query(`CREATE TABLE ${table} (id INT PRIMARY KEY,n INT NOT NULL DEFAULT 9) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+        const mapping = { mode: 'table', table: 'default_transport', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] },
+            fields: { n: { column: 'n', type: 'number' } } };
+        const root = f.root({ mappings: { '["app","items"]': mapping } });
+        const items = (await root.connect()).collection('items');
+        const blocker = await mysql.createConnection(input.endpoint);
+        let pending;
+        try {
+            await blocker.beginTransaction();
+            await blocker.query(`INSERT INTO ${table}(id) VALUES(17)`);
+            pending = items.insertOne({ _id: 17 }).then(value => ({ value }), error => ({ error }));
+            await f.waitForRowLock();
+            const [[blocked]] = await oracle.query(`SELECT t.PROCESSLIST_ID AS id
+                FROM performance_schema.data_lock_waits w
+                JOIN performance_schema.threads t ON t.THREAD_ID=w.REQUESTING_THREAD_ID
+                JOIN performance_schema.data_locks l ON l.ENGINE=w.ENGINE AND l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                WHERE t.PROCESSLIST_USER=? AND l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='default_transport' LIMIT 1`,
+                [f.endpoint.user, f.database]);
+            assert.ok(Number.isSafeInteger(blocked?.id) && blocked.id > 0);
+            await oracle.query('KILL CONNECTION ?', [blocked.id]);
+        } finally {
+            try { await blocker.rollback(); } finally { await blocker.end(); }
+        }
+        const { error } = await pending;
+        assert.equal(error?.context?.backend, 'mysql');
+        assert.equal(error.context.phase, 'execute');
+        assert.equal(error.context.outcome, 'unknown');
+        assert.deepEqual((await oracle.query(`SELECT id FROM ${table}`))[0], []);
+    });
+
     test(format + ' MySQL table admission charges unmapped metadata rows and observes uniqueness settings', async t => {
         const f = await fixture(t, format, { empty: true }), table = quote(f.database) + '.budget_items';
         const columns = Array.from({ length: 40 }, (_, index) => `extra${index} int`).join(',');
