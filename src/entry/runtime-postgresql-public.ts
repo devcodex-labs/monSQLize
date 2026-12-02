@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { PostgreSQLOptions } from '../../types/monsqlize';
 import type { InsertOneSimplifiedOptions } from '../../types/collection';
+import type { MonSQLizeError } from '../../types/base';
 import type { SqlRootHost, SqlDatabaseSlice, SqlCollectionSlice } from './runtime-sql-owner';
 import type { RuntimeSqlHostContext } from './runtime-sql-host-factory';
 import { createError } from '../core/errors';
@@ -9,14 +10,14 @@ import { decodeLogicalValue, encodeLogicalValue } from '../core/runtime/value-co
 import { SqlSessionOwner } from '../core/runtime/sql-session';
 import { SqlPublicTransactions, SqlPublicTransactionFacade } from '../core/runtime/sql-public-transactions';
 import type { SqlPublicTransaction, SqlTransactionOptions } from '../core/runtime/sql-public-transaction';
-import type { SqlExecutionContext } from '../core/runtime/sql-port';
+import { unusableSqlConnection, type SqlExecutionContext } from '../core/runtime/sql-port';
 import { observeSqlCancellation } from '../core/runtime/cancellation';
 import type { LogicalAlias } from '../core/runtime/logical-alias';
 import { normalizeWritePathPolicy, assertWritePathAllowed, assertDbLevelWritePathAllowed } from '../capabilities/write-path-policy';
 import { normalizePostgreSQLConfig } from '../adapters/postgresql/config';
 import { PostgreSQLSourceRegistry, type PostgreSQLDatabaseScope, type RegistryHooks } from '../adapters/postgresql/source-registry';
 import { PostgreSQLInstallationRegistry } from '../adapters/postgresql/installation-registry';
-import { PostgreSQLDocumentStore } from '../adapters/postgresql/document-store';
+import { inspectPostgreSQLPolicyAliases, PostgreSQLDocumentStore } from '../adapters/postgresql/document-store';
 import { grantDocumentMapping } from '../adapters/postgresql/document-mapping';
 import { postgreSQLTransactionOptions } from '../adapters/postgresql/public-transaction-options';
 import { bindPostgreSQLTransaction } from '../adapters/postgresql/transaction-profile';
@@ -40,6 +41,7 @@ export class PostgreSQLPublicRootHost implements SqlRootHost<'postgresql'> {
     readonly #registry:PostgreSQLSourceRegistry;readonly #sessions=new SqlSessionOwner();readonly #transactions:SqlPublicTransactions<SqlTransactionOptions,SqlPublicTransactionFacade>;
     readonly #policy;readonly #options:PostgreSQLOptions;readonly #defaults:NonNullable<PostgreSQLOptions['transaction']>;readonly #hooks:PublicHooks;
     readonly #collections=new Map<string,PostgreSQLDocumentStore>();readonly #aliases=new Map<string,LogicalAlias>();readonly #work=new Set<Promise<unknown>>();readonly #controls=new Set<AbortController>();
+    readonly #rawPolicyAliases = new Map<PostgreSQLDatabaseScope, ReadonlySet<string>>();
     #stopped=false;#closing?:Promise<void>;#transactionsUsed=false;
     constructor(options:PostgreSQLOptions,private readonly runtimeId:string,private readonly generation:number,approvals=new PostgreSQLInstallationRegistry(),hooks:PublicHooks={}){
         approvals.assertSupportedPools([hooks.pool??null]);
@@ -56,6 +58,52 @@ export class PostgreSQLPublicRootHost implements SqlRootHost<'postgresql'> {
     private context(scope:PostgreSQLDatabaseScope,readOnly:boolean,timed=true):SqlExecutionContext{return Object.freeze({source:scope.source.source,leaseId:scope.source.leaseId,runtimeId:this.runtimeId,scopeGeneration:this.generation,policyFingerprint:JSON.stringify(this.#policy),projectionFingerprint:'full-document',operationId:randomUUID(),readOnly:scope.readonly||readOnly,...(timed?{deadlineMs:Date.now()+(this.#options.maxTimeMS??2000)}:{})});}
     private namespace(database:string,collection:string){return{iid:JSON.stringify([this.runtimeId,this.generation,this.#hooks.pool??null,database,collection]),type:'postgresql' as const,db:database,collection,...(this.#hooks.pool===undefined||this.#hooks.pool===null?{}:{pool:this.#hooks.pool})};}
     private assertPolicy(database:string,collection:string,category:'write'|'raw',operation:string):void{assertWritePathAllowed({policy:this.#policy,namespace:this.namespace(database,collection),source:'collection',category,operation,logger:this.#hooks.logger});}
+    private qualifiedRawPolicy(key: string, alias: PostgreSQLDatabaseScope): boolean {
+        const pool = this.#hooks.pool;
+        return key.startsWith(`${alias.database}.`) || pool != null && key.startsWith(`${pool}:${alias.database}.`);
+    }
+    private async inspectRawPolicyAliases(): Promise<void> {
+        const scopes = this.#registry.scopes();
+        const keys = Object.keys(this.#policy.namespaces);
+        for (const scope of scopes) {
+            if (scope.readonly || !scope.physicalDatabaseId) continue;
+            const candidates = new Set(keys.filter(key => scopes.some(alias => alias.physicalDatabaseId
+                && alias.physicalDatabaseId !== scope.physicalDatabaseId && this.qualifiedRawPolicy(key, alias))));
+            if (!candidates.size) continue;
+            const context = Object.freeze({ ...this.context(scope, true, false),
+                deadlineMs: this.#registry.admissionDeadline, signal: this.#registry.admissionSignal });
+            try {
+                this.#rawPolicyAliases.set(scope, await inspectPostgreSQLPolicyAliases(scope.resource, scope.source, scope.authority, context, scope, candidates));
+            } catch (failure) {
+                const error = failure as MonSQLizeError;
+                const settled = error?.context?.outcome;
+                const rejected = ['CONNECTION_FAILED', 'MAPPING_STALE', 'MAPPING_INVALID', 'EXTENSION_UNAVAILABLE', 'SQL_POLICY_UNRESOLVED', 'WRITE_CONFLICT', 'DATABASE_ERROR'];
+                if (error instanceof AggregateError || Object.getOwnPropertyDescriptor(error ?? {}, unusableSqlConnection)?.value
+                    || !rejected.includes(error?.code) || !settled || settled === 'unknown'
+                    || context.signal.aborted || Date.now() >= context.deadlineMs) throw failure;
+                this.#rawPolicyAliases.set(scope, candidates);
+            }
+            this.live();
+        }
+    }
+    private raw(scope: PostgreSQLDatabaseScope, operation: string, collection?: string): unknown {
+        if (collection !== undefined) this.assertPolicy(scope.database, collection, 'raw', operation);
+        // Both accessors return a native Client authorized for the physical database.
+        const aliases = this.#registry.scopes();
+        const inDatabase = aliases.filter(alias => alias.resource.info.database === scope.resource.info.database
+            && (!scope.physicalDatabaseId || !alias.physicalDatabaseId || scope.physicalDatabaseId === alias.physicalDatabaseId));
+        const appliesTo = (key: string, alias: PostgreSQLDatabaseScope) => {
+            if (this.qualifiedRawPolicy(key, alias) || this.#rawPolicyAliases.get(alias)?.has(key)) return true;
+            // A registered collection may have the same spelling as another database's qualified key.
+            const mappingKey = JSON.stringify([alias.database, key]);
+            return this.#aliases.has(mappingKey) || this.#options.config.mappings?.[mappingKey] !== undefined;
+        };
+        assertDbLevelWritePathAllowed({
+            policy: this.#policy, dbName: scope.database, category: 'raw', operation, logger: this.#hooks.logger,
+            matchesNamespace: key => inDatabase.some(alias => appliesTo(key, alias)) || !aliases.some(alias => this.qualifiedRawPolicy(key, alias)),
+        });
+        return scope.source.raw(scope.database);
+    }
     private same(scope:PostgreSQLDatabaseScope,other:PostgreSQLDatabaseScope):boolean{return scope.source===other.source||scope.source.source.proof==='verified'&&other.source.source.proof==='verified'&&scope.source.source.physicalSourceId===other.source.source.physicalSourceId&&scope.source.source.generation===other.source.source.generation&&scope.source.source.namespace===other.source.source.namespace;}
     private authorize(scope:PostgreSQLDatabaseScope,aliases:readonly LogicalAlias[],table:string,write:boolean):void{
         if(!write)return;const all=new Map<string,LogicalAlias>();const include=(alias:LogicalAlias)=>all.set(JSON.stringify([alias.context,alias.database,alias.collection]),alias);for(const alias of aliases){const other=this.#registry.scopes().find(value=>value.database===alias.database);if(other&&other.mappingContext===alias.context&&this.same(scope,other))include(alias);}
@@ -69,7 +117,7 @@ export class PostgreSQLPublicRootHost implements SqlRootHost<'postgresql'> {
         const alias=Object.freeze({context:scope.mappingContext,database:scope.database,collection:name});this.#aliases.set(key,alias);const table=mapping.table??name;
         store=new PostgreSQLDocumentStore(scope.resource,scope.source,scope.authority,{mappingContext:scope.mappingContext,logicalDatabase:scope.database,collection:name,table},scope.limits,(aliases,target,write)=>this.authorize(scope,aliases,target,write),grantDocumentMapping(scope.source,alias,table,scope.resource.info.database));this.#collections.set(key,store);return store;
     }
-    async connect():Promise<void>{await this.#registry.connect();this.live();for(const key of Object.keys(this.#options.config.mappings??{})){const [database,collection]=JSON.parse(key) as [string,string];const scope=this.#registry.scope(database);await this.store(scope,collection).inspectMapping(Object.freeze({...this.context(scope,true,false),deadlineMs:this.#registry.admissionDeadline,signal:this.#registry.admissionSignal}));this.live();}this.#registry.commitAdmission();}
+    async connect():Promise<void>{await this.#registry.connect();this.live();for(const key of Object.keys(this.#options.config.mappings??{})){const [database,collection]=JSON.parse(key) as [string,string];const scope=this.#registry.scope(database);await this.store(scope,collection).inspectMapping(Object.freeze({...this.context(scope,true,false),deadlineMs:this.#registry.admissionDeadline,signal:this.#registry.admissionSignal}));this.live();}await this.inspectRawPolicyAliases();this.#registry.commitAdmission();}
     private validation(error:unknown):Error{if(error instanceof Error){if(Object.getOwnPropertyDescriptor(error,'context')?.value)return error;return attachFailureContext(error,{backend:'postgresql',phase:'validate',outcome:'not-started',operationId:randomUUID()})}return createError('INVALID_ARGUMENT','Invalid PostgreSQL public request');}
     private validated<T>(action:()=>T):T{try{return action()}catch(error){throw this.validation(error)}}
     private crudInput(input:unknown):CrudSettings{
@@ -89,9 +137,9 @@ export class PostgreSQLPublicRootHost implements SqlRootHost<'postgresql'> {
     }
     db(database?:string):PostgreSQLPublicDatabase{
         this.live();const logicalDatabase=database??this.#registry.defaultDatabase;logicalName(logicalDatabase,'database',this.#registry.scopes().some(scope=>scope.database===logicalDatabase));const resolve=()=>this.#registry.scope(logicalDatabase);const live=()=>this.live();const pending=(kind:string,args:unknown[])=>{try{live();resolve();if(typeof args[0]!=='string'&&(kind==='prepare'||!Array.isArray(args[0])))throw createError('INVALID_ARGUMENT','SQL request requires text or a script');throw createError('SQL_POLICY_UNRESOLVED','PostgreSQL SQL policy and compilation producer is pending',{reason:'POSTGRESQL_SQL_PRODUCER_PENDING'})}catch(error){return Promise.reject(this.validation(error))}};
-        return Object.freeze({name:logicalDatabase,sql:(...args:unknown[])=>pending('sql',args),prepare:(...args:unknown[])=>pending('prepare',args),raw:()=>{live();const scope=resolve();assertDbLevelWritePathAllowed({policy:this.#policy,dbName:logicalDatabase,category:'raw',operation:'db.raw',logger:this.#hooks.logger});return scope.source.raw(logicalDatabase)},collection:(name:string):SqlCollectionSlice=>{
+        return Object.freeze({name:logicalDatabase,sql:(...args:unknown[])=>pending('sql',args),prepare:(...args:unknown[])=>pending('prepare',args),raw:()=>{live();return this.raw(resolve(),'db.raw')},collection:(name:string):SqlCollectionSlice=>{
             live();logicalName(name,'collection');
-            return Object.freeze({getNamespace:()=>{live();return this.namespace(logicalDatabase,name)},raw:()=>{live();const scope=resolve();this.assertPolicy(logicalDatabase,name,'raw','collection.raw');return scope.source.raw(logicalDatabase)},insertOne:(document:Record<string,unknown>,input?:InsertOneSimplifiedOptions)=>{
+            return Object.freeze({getNamespace:()=>{live();return this.namespace(logicalDatabase,name)},raw:()=>{live();return this.raw(resolve(),'collection.raw',name)},insertOne:(document:Record<string,unknown>,input?:InsertOneSimplifiedOptions)=>{
                 try{live();const scope=resolve();assertPlain(document,'Document');const snapshot=decodeLogicalValue(encodeLogicalValue(document)) as Record<string,unknown>;const settings=this.crudInput(input);this.assertPolicy(logicalDatabase,name,'write','insertOne');if(scope.readonly)throw createError('INVALID_OPERATION','PostgreSQL source is readonly',{reason:'READ_ONLY_SOURCE'});const primitive=this.store(scope,name);return this.perform(scope,settings,false,async context=>{const result=await primitive.insertOne(context,snapshot);this.#transactions.executed(context,true);return result})}catch(error){return Promise.reject(this.validation(error))}
             },findOne:(query:Readonly<Record<string,unknown>>={},input?:unknown)=>{
                 try{live();const scope=resolve();assertPlain(query,'Equality query');const snapshot=decodeLogicalValue(encodeLogicalValue(query)) as Record<string,unknown>;for(const [key,value]of Object.entries(snapshot))if(key.startsWith('$')||value&&typeof value==='object'&&Object.getPrototypeOf(value)===Object.prototype&&Object.keys(value).some(key=>key.startsWith('$')))throw createError('SQL_POLICY_UNRESOLVED','PostgreSQL public query operator producer is pending');const settings=this.crudInput(input);const primitive=this.store(scope,name);return this.perform(scope,settings,true,context=>primitive.findEqual(context,snapshot))}catch(error){return Promise.reject(this.validation(error))}

@@ -8,22 +8,24 @@ type Limits={readonly maxRows?:number;readonly maxBytes?:number};
  * public meaning; explicit execution increases can raise this cumulative fuse. */
 export class PostgreSQLMetadataBudget{
     #rows:number;#bytes:number;#failure:unknown;#failed=false;#closed=false;
-    constructor(limits:Limits={}){
+    constructor(limits:Limits={},private readonly parent?:PostgreSQLMetadataBudget){
         for(const value of [limits.maxRows,limits.maxBytes])if(value!==undefined&&(!Number.isSafeInteger(value)||value<1))throw createError('INVALID_ARGUMENT','Invalid internal PostgreSQL metadata allowance');
         this.#rows=Math.max(rpcRows,limits.maxRows??rpcRows);this.#bytes=Math.max(rpcBytes,limits.maxBytes??rpcBytes);
     }
     current():void{
         if(this.#closed)throw createError('INVALID_OPERATION','PostgreSQL metadata operation has already ended');
         if(this.#failed)throw createError('INVALID_OPERATION','PostgreSQL metadata accounting cannot continue after a failed probe',undefined,this.#failure instanceof Error?this.#failure:undefined);
+        this.parent?.current();
     }
     limits():{readonly maxRows:number;readonly maxBytes:number}{
-        this.current();if(this.#rows<1||this.#bytes<1)throw this.exhausted();
+        this.current();if(this.parent)return this.parent.limits();if(this.#rows<1||this.#bytes<1)throw this.exhausted();
         return Object.freeze({maxRows:Math.min(rpcRows,this.#rows),maxBytes:Math.min(rpcBytes,this.#bytes)});
     }
-    remaining():{readonly maxRows:number;readonly maxBytes:number}{this.current();return Object.freeze({maxRows:this.#rows,maxBytes:this.#bytes});}
+    remaining():{readonly maxRows:number;readonly maxBytes:number}{this.current();return this.parent?.remaining()??Object.freeze({maxRows:this.#rows,maxBytes:this.#bytes});}
     charge(rows:number,bytes:number):void{
         this.current();
         if(!Number.isSafeInteger(rows)||rows<0||!Number.isSafeInteger(bytes)||bytes<0)throw createError('INVALID_OPERATION','PostgreSQL metadata usage is not a finite exact count');
+        if(this.parent){this.parent.charge(rows,bytes);return;}
         if(rows>this.#rows||bytes>this.#bytes)throw this.exhausted();this.#rows-=rows;this.#bytes-=bytes;
     }
     fail(error:unknown):void{if(!this.#failed){this.#failed=true;this.#failure=error;}}
@@ -47,7 +49,18 @@ export function beginPostgreSQLMetadataOperation(resource:object,operationId:str
     return()=>{budget.close();if(active!.get(operationId)===budget)active!.delete(operationId);if(active!.size===0&&operations.get(resource)===active)operations.delete(resource);};
 }
 export function currentPostgreSQLMetadataBudget(resource:object,operationId:string):PostgreSQLMetadataBudget|undefined{
-    return shared.get(resource)??operations.get(resource)?.get(operationId);
+    return operations.get(resource)?.get(operationId)??shared.get(resource);
+}
+export function beginPostgreSQLOptionalAdmissionProbe(resource:object,operationId:string):()=>void{
+    const parent=shared.get(resource);
+    if(!parent)throw createError('INVALID_OPERATION','PostgreSQL optional probe requires startup admission');
+    parent.current();
+    let active=operations.get(resource);
+    if(!active){active=new Map();operations.set(resource,active);}
+    if(active.has(operationId))throw createError('INVALID_OPERATION','PostgreSQL optional probe already has a budget');
+    const budget=new PostgreSQLMetadataBudget({},parent);
+    active.set(operationId,budget);
+    return()=>{budget.close();active.delete(operationId);if(!active.size)operations.delete(resource);};
 }
 /** Fixed builtin admission probes use the same cumulative accounting, without
  * requiring a server extension to establish that a namespace is empty. */

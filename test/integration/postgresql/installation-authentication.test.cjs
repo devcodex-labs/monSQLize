@@ -5,6 +5,7 @@ const {randomUUID}=require('node:crypto');
 const {join}=require('node:path');
 const pg=require('pg');
 const {PostgreSQLResourceOwner}=require('../../../.generated/test-dist/src/adapters/postgresql/resources.js');
+const {PostgreSQLMetadataBudget}=require('../../../.generated/test-dist/src/adapters/postgresql/metadata-budget.js');
 const {installLocalCatalog,authenticateInstalledSource,sourceBinding,reopenLocalInstallationRecord,makeContext,validateLockedCatalog}=require('../../../.generated/test-dist/src/adapters/postgresql/catalog.js');
 const {withPostgreSQLUnit}=require('../../../.generated/test-dist/src/adapters/postgresql/operation.js');
 const {PostgreSQLInstallationRegistry}=require('../../../.generated/test-dist/src/adapters/postgresql/installation-registry.js');
@@ -17,7 +18,7 @@ const url=new URL(process.env.MONSQLIZE_TEST_PG_URL),admin=new pg.Client({connec
 admin.on('error',()=>{});
 before(async()=>{await admin.connect();assert.equal((await admin.query("SELECT current_setting('monsqlize.b02_nonce') AS n")).rows[0].n,process.env.MONSQLIZE_TEST_PG_NONCE);});
 after(async()=>admin.end());
-async function fixture(t,{borrowed=false,installed=true,hooks={},requestedOwned=false,control={}}={}){
+async function fixture(t,{borrowed=false,installed=true,hooks={},requestedOwned=false,control={},metadataBudget}={}){
  const token=randomUUID().replaceAll('-',''),schema='installed_'+token.slice(0,18),role='installed_user_'+token.slice(0,18);
  const owners=[];let createdRole=false,createdSchema=false,native,ended=0;
  t.after(async()=>{
@@ -34,10 +35,10 @@ async function fixture(t,{borrowed=false,installed=true,hooks={},requestedOwned=
  const manifestPath=join(process.env.MONSQLIZE_TEST_PG_ARTIFACTS,'installation-'+token+'.json');
  const receipt=await installLocalCatalog(installResource,process.env.MONSQLIZE_TEST_PG_DATA,manifestPath,role,process.env.MONSQLIZE_TEST_PG_EXECUTABLE);
  await installer.close();
- const consumer=new PostgreSQLResourceOwner(hooks);owners.push(consumer);const notices=[];
+ const consumer=new PostgreSQLResourceOwner(hooks,undefined,metadataBudget);owners.push(consumer);const notices=[];
  if(borrowed){native=new pg.Client({...endpoint(role),ssl:false});native.on('error',()=>{});native.on('end',()=>ended++);await native.connect();}
  const resource=borrowed?await consumer.acceptNative({connection:native,ownership:requestedOwned?'owned':'borrowed',deferOwnership:requestedOwned,schema,connectTimeoutMS:30000,...control,onIsolation:notice=>notices.push(notice)}):await consumer.connectEndpoint(endpoint(role),{schema,connectTimeoutMS:30000,...control});
- return{consumer,resource,receipt,manifestPath,schema,role,native,notices,ended:()=>ended};
+ return{consumer,resource,receipt,manifestPath,schema,role,endpoint,native,notices,ended:()=>ended};
 }
 function seam(intercept){
  let gate;const queries=[],controls=[];
@@ -50,6 +51,37 @@ function contains(error,expected,seen=new Set()){
 test('installed source authenticates through the actual native and Windows peer producer',async t=>{
  const f=await fixture(t);const source=await authenticateInstalledSource(f.resource,f.receipt);
  assert.deepEqual(source.source,sourceBinding(f.receipt));assert.equal(source.source.proof,'verified');await source.close();
+});
+for(const mode of ['disconnect','authentication conflict'])test('a raw candidate '+mode+' preserves authenticated business admission',async t=>{
+ const budget=new PostgreSQLMetadataBudget();
+ let gateCount=0,rawPid;
+ const f=await fixture(t,{metadataBudget:budget,hooks:{gateFactory(driver,client){
+  const gate=reserveClient(driver,client);
+  if(++gateCount===1)return gate;
+  return Object.freeze({...gate,async query(text,values,control){
+   if(text==='SELECT pg_catalog.current_schema()'){
+    rawPid=gate.client.processID;
+    const stopped=await admin.query('SELECT pg_catalog.pg_terminate_backend($1,3000) AS stopped',[rawPid]);
+    assert.equal(stopped.rows[0].stopped,true);
+   }
+   if(mode==='authentication conflict'&&text.includes('monsqlize_guard.reply')){
+    rawPid=gate.client.processID;
+    throw Object.assign(new Error('Injected conflict during optional raw authentication'),{code:'40001',beforeDispatch:true});
+   }
+   return gate.query(text,values,control);
+  }});
+ }}});
+ const source=await authenticateInstalledSource(f.resource,f.receipt);
+ const before=budget.remaining().maxRows;
+ assert.equal(await f.consumer.reserveEndpointRaw(f.resource,f.endpoint(f.role),{schema:f.schema,connectTimeoutMS:30000},f.receipt),false);
+ assert.ok(rawPid);assert.notEqual(String(rawPid),f.resource.info.backendPid);
+ assert.throws(()=>source.raw(),error=>error.code==='INVALID_OPERATION'&&error.details.reason==='RAW_SCOPE_UNAVAILABLE');
+ const live=await admin.query('SELECT pid FROM pg_catalog.pg_stat_activity WHERE usename=$1',[f.role]);
+ assert.deepEqual(live.rows,[{pid:Number(f.resource.info.backendPid)}]);
+ f.consumer.assertMetadataAdmission();assert.ok(budget.remaining().maxRows<before);
+ f.consumer.finishMetadataAdmission();
+ const context=makeContext(source,randomUUID());
+ await withPostgreSQLUnit(source,context,unit=>validateLockedCatalog(f.resource,unit,context,f.receipt,false));
 });
 test('ordinary-only complete authentication returns the original requested-owned Client without handoff',async t=>{
  const f=await fixture(t,{borrowed:true,installed:false,requestedOwned:true});

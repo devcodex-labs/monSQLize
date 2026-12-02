@@ -13,7 +13,7 @@ import { checkMeta, documentTypes, physicalBytes, runTemplate } from './catalog'
 import { validateCatalogAuthority, type CatalogAuthority } from './catalog-authority';
 import { onPostgreSQLOperationRollback, withPostgreSQLUnit } from './operation';
 import { consumeDocumentMapping, type DocumentMappingGrant } from './document-mapping';
-import {currentPostgreSQLMetadataBudget,type PostgreSQLMetadataBudget} from './metadata-budget';
+import {beginPostgreSQLOptionalAdmissionProbe,currentPostgreSQLMetadataBudget,type PostgreSQLMetadataBudget} from './metadata-budget';
 
 export interface DocumentScope { readonly mappingContext: string; readonly logicalDatabase: string; readonly collection: string; readonly table?: string }
 export interface DocumentLimits { readonly maxRows: number; readonly maxBytes: number }
@@ -28,6 +28,41 @@ function decodeAliases(value: unknown,implicitDatabase:string,budget:PostgreSQLM
     return aliases.map(alias => { const value = { context: alias[0], database: alias[1], collection: alias[2] }; validateLogicalAlias(value,implicitDatabase); return value; });
 }
 function encodeAliases(aliases: readonly LogicalAlias[]): Buffer { return Buffer.from(JSON.stringify(aliases.map(alias => [alias.context, alias.database, alias.collection]))); }
+async function scanRegisteredAliases(resource:Resource,unit:SqlUnitOfWork,context:SqlExecutionContext,visit:(table:string,aliases:readonly LogicalAlias[])=>void):Promise<void>{
+    const schema=resource.info.schema;
+    const budget=currentPostgreSQLMetadataBudget(resource,context.operationId);
+    if(!budget)throw createError('INVALID_OPERATION','PostgreSQL alias scan has no active metadata budget');
+    let after:string|null=null;
+    const seen=new Set<string>();
+    while(true){
+        const row:readonly unknown[]|undefined=(await runTemplate(resource,unit,context,'registry-alias-page',{schema,values:[after]})).rows[0];
+        if(!row)return;
+        const table:unknown=row[0];
+        if(typeof table!=='string'||!table||table.includes('\0')||Buffer.from(table).toString()!==table||after===table)throw createError('MAPPING_STALE','Invalid PostgreSQL alias owner');
+        budget.charge(0,Buffer.byteLength(table)*6+128);
+        after=table;
+        const aliases=decodeAliases(row[1],resource.info.database,budget);
+        claimLogicalAliases(aliases,seen,resource.info.database);
+        visit(table,aliases);
+    }
+}
+export async function inspectPostgreSQLPolicyAliases(resource:Resource,source:SqlSourcePort,authority:CatalogAuthority,context:SqlExecutionContext,
+    scope:{readonly database:string;readonly mappingContext:string},candidates:ReadonlySet<string>):Promise<ReadonlySet<string>>{
+    const finish=beginPostgreSQLOptionalAdmissionProbe(resource,context.operationId);
+    try{
+        return await withPostgreSQLUnit(source,context,async unit=>{
+            const matched=new Set<string>();
+            if(await validateCatalogAuthority(resource,unit,context,authority,false)){
+                await scanRegisteredAliases(resource,unit,context,(_table,aliases)=>{
+                    for(const alias of aliases){
+                        if(alias.database===scope.database&&alias.context===scope.mappingContext&&candidates.has(alias.collection))matched.add(alias.collection);
+                    }
+                });
+            }
+            return matched;
+        });
+    }finally{finish();}
+}
 const keyBytes = (value: unknown): Buffer => Buffer.from(logicalIdentity(value));
 function decodePayload(value: unknown): Record<string, unknown> {
     const bytes = physicalBytes(value); const text = bytes.toString('utf8'); if (!Buffer.from(text).equals(bytes)) throw createError('VALUE_DECODE_FAILED', 'PostgreSQL document payload is not exact UTF8');
@@ -61,16 +96,11 @@ export class PostgreSQLDocumentStore {
         }
         const pinned = this.#pinned ?? this.#unitPins.get(unit);
         const budget=currentPostgreSQLMetadataBudget(this.resource,context.operationId);if(!budget)throw createError('INVALID_OPERATION','PostgreSQL alias scan has no active metadata budget');
-        let after: string | null = null; const owners = new Map<string, string>(); const seen = new Set<string>(); const targetAliases: LogicalAlias[] = [];
-        while (true) {
-            const row: readonly unknown[] | undefined = (await this.execute(unit, context, 'registry-alias-page', [after])).rows[0]; if (!row) break;
-            if (typeof row[0] !== 'string' || !row[0] || row[0].includes('\0') || Buffer.from(row[0]).toString() !== row[0] || after === row[0]) throw createError('MAPPING_STALE', 'Invalid PostgreSQL alias owner');
-            budget.charge(0,Buffer.byteLength(row[0])*6+128);
-            after = row[0];
-            const aliases = decodeAliases(row[1],this.resource.info.database,budget); claimLogicalAliases(aliases, seen,this.resource.info.database);
-            if (row[0] === this.#table) targetAliases.push(...aliases);
-            for (const alias of aliases) owners.set(logicalAliasKey(alias), row[0]);
-        }
+        const owners = new Map<string, string>(); const targetAliases: LogicalAlias[] = [];
+        await scanRegisteredAliases(this.resource,unit,context,(table,aliases)=>{
+            if(table===this.#table)targetAliases.push(...aliases);
+            for(const alias of aliases)owners.set(logicalAliasKey(alias),table);
+        });
         const assigned = owners.get(logicalAliasKey(this.#alias));
         if (assigned !== undefined && assigned !== this.#table) throw createError('MAPPING_INVALID', 'PostgreSQL logical alias is already assigned to another physical object');
         this.authorize?.([this.#alias,...targetAliases],this.#table,write);

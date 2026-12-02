@@ -53,6 +53,10 @@ export function sourceBinding(installation: LocalInstallation): SourceBinding {
     const value = data(installation);
     return Object.freeze({ physicalSourceId: `postgresql:${value.systemId}:${value.databaseOid}:${value.schemaOid}:${value.anchor}`, generation: value.sourceGeneration, namespace: value.schema, proof: 'verified', codecVersion: 'logical-v1-bytea' });
 }
+export function installationDatabaseIdentity(installation: LocalInstallation): string {
+    const { systemId, databaseOid, anchor } = data(installation);
+    return `postgresql:${systemId}:${databaseOid}:${anchor}`;
+}
 export function installationDetails(installation: LocalInstallation): Readonly<Omit<InstallationData, 'dataDirectory' | 'localApproval'>> { const { dataDirectory: _, localApproval: __, ...rest } = data(installation); return Object.freeze(rest); }
 /** Complete approved facts for deterministic Root bootstrap conflict checks;
  * these facts alone cannot construct a private installation receipt. */

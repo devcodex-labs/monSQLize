@@ -339,6 +339,7 @@ export function shouldBlockDbLevelWritePath(
 export function assertDbLevelWritePathAllowed(config: {
     policy?: NormalizedWritePathPolicy;
     dbName: string;
+    matchesNamespace?: (key: string) => boolean;
     operation: string;
     category: Extract<WritePathOperationCategory, 'raw' | 'management'>;
     logger?: Pick<Logger, 'warn'>;
@@ -349,7 +350,7 @@ export function assertDbLevelWritePathAllowed(config: {
     const matches: Array<{ key: string; rule: NormalizedWritePathRule }> = [
         { key: 'default', rule: policy.default },
         ...Object.entries(policy.namespaces)
-            .filter(([key]) => namespaceRuleMatchesDb(key, config.dbName))
+            .filter(([key]) => config.matchesNamespace?.(key) ?? namespaceRuleMatchesDb(key, config.dbName))
             .map(([key, rule]) => ({ key, rule })),
     ];
     const blocked = selectBlockedRule(matches, config.category);

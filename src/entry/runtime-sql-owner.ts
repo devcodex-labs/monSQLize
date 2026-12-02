@@ -132,6 +132,12 @@ export class RuntimeSqlOwner<TRuntime extends object> {
         const live = () => {
             if (this.#published !== owner) throw createError('CONNECTION_CLOSED', 'SQL scope belongs to a closed root generation');
         };
+        const liveRaw = () => {
+            if (this.#published !== owner && owner.backend === 'postgresql') {
+                throw createError('INVALID_OPERATION', 'RAW_SCOPE_UNAVAILABLE', { reason: 'RAW_SCOPE_UNAVAILABLE' });
+            }
+            live();
+        };
         const sql = hasSqlPort(database) ? database : undefined;
         const liveSql = () => {
             if (this.#published !== owner) throw attachFailureContext(createError('CONNECTION_CLOSED', 'SQL scope belongs to a closed root generation'), {
@@ -148,11 +154,11 @@ export class RuntimeSqlOwner<TRuntime extends object> {
                 return Object.freeze({
                     ...collection.scopedMethods?.(liveSql),
                     getNamespace: () => { live(); return collection.getNamespace(); },
-                    raw: () => { live(); return collection.raw(); },
+                    raw: () => { liveRaw(); return collection.raw(); },
                     insertOne: (document: Record<string, unknown>, options?: InsertOneSimplifiedOptions) => { live(); return collection.insertOne(document, options); },
                     findOne: (query?: Readonly<Record<string, unknown>>, options?: unknown) => { live(); return collection.findOne(query, options); },
                 });
-            }, raw: () => { live(); return database.raw(); },
+            }, raw: () => { liveRaw(); return database.raw(); },
         });
     }
     startSession(options?:SqlTransactionOptions):Promise<SqlPublicTransaction> {

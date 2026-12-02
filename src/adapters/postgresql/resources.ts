@@ -8,10 +8,11 @@ import { reserveClient } from './driver-gate';
 import { loadPinnedDriver } from './pg-loader';
 import { codeOf, failure, property } from './errors';
 import type { NativeClient, PgDriver, PostgreSQLGate } from './driver-protocol';
+import type { SourceBinding } from '../../core/runtime/ports';
 import { ExecutionScope, type InternalRead } from './receipts';
-import { compilePgTemplate, openPlan, type SealedPlan } from './compiler';
+import { compilePgTemplate, openPlan, quoteIdentifier, type SealedPlan } from './compiler';
 import { readSessionSnapshot, sameSessionSnapshot, singleResult, type SessionSnapshot } from './snapshot';
-import { consumeSourceAttachment, type SourceAttachmentReceipt } from './catalog';
+import { authenticateInstalledSource, consumeSourceAttachment, type LocalInstallation, type SourceAttachmentReceipt } from './catalog';
 import { bindSourceRuntime, type RuntimeScope } from './scope';
 import { postgreSQLBegin, postgreSQLTransactionExpectation } from './transaction-profile';
 import { bindPostgreSQLOperationControl,isPostgreSQLCleanupContext } from './operation';
@@ -25,7 +26,7 @@ export { contextForSource, type RuntimeScope } from './scope';
 // Genuine compile observations are intentionally unavailable until the PG producer exists.
 export type PendingPostgreSQLCompilation = SqlCompilation;
 export interface IsolationNotice { readonly reason: 'NATIVE_SESSION_UNCLEAN'; ownerClose(): Promise<void> }
-export interface Options { readonly schema?: string; readonly readonly?: boolean; readonly connectTimeoutMS: number; readonly signal?: AbortSignal; readonly deadlineMs?: number }
+export interface Options { readonly schema?: string; readonly readonly?: boolean; readonly connectTimeoutMS: number; readonly signal?: AbortSignal; readonly deadlineMs?: number; readonly admissionBudget?: PostgreSQLMetadataBudget }
 export interface Endpoint { readonly host: string; readonly port?: number; readonly database: string; readonly user: string; readonly password?: string; readonly tls?: { readonly mode: 'disable' | 'verify-full'; readonly ca?: string; readonly cert?: string; readonly key?: string } }
 export interface NativeOptions extends Options { readonly connection: unknown; readonly ownership?: 'owned' | 'borrowed'; readonly tlsRequired?: boolean; readonly onIsolation: (notice: IsolationNotice) => void; readonly deferOwnership?: boolean }
 export interface Resource {
@@ -38,6 +39,11 @@ export interface Resource {
     close(): Promise<void>;
 }
 interface OwnedRecord { readonly id: string; readonly driver: PgDriver; readonly client: NativeClient; gate?: PostgreSQLGate; published: boolean; state: string; closing?: Promise<void>; lastError?: unknown }
+interface EndpointRecord {
+    readonly owned: OwnedRecord;
+    binding?: SourceBinding;
+    raw?: () => NativeClient;
+}
 interface Opening { readonly done: Promise<void>; finish(): void }
 const retryableFailures=new WeakSet<Error>();
 export function isRetryablePostgreSQLFailure(error:unknown):boolean{return error instanceof Error&&retryableFailures.has(error);}
@@ -55,10 +61,14 @@ function config(endpoint: Endpoint, timeout: number): Readonly<Record<string, un
         ssl: tls.mode === 'disable' ? false : { rejectUnauthorized: true, ca: tls.ca, cert: tls.cert, key: tls.key }, connectionTimeoutMillis: timeout, pipeline: false };
 }
 function closed(): Error { return createError('CONNECTION_CLOSED', 'PostgreSQL resource owner is closing'); }
+function rawUnavailable(): Error {
+    return createError('INVALID_OPERATION', 'PostgreSQL raw scope is not reserved or has ended', { reason: 'RAW_SCOPE_UNAVAILABLE' });
+}
 
 /** Explicit runtime owner. Endpoint responsibility is registered before the first await. */
 export class PostgreSQLResourceOwner {
     readonly #deferred = new WeakMap<Resource,{assert():void;commit():void}>();
+    readonly #endpoints = new WeakMap<Resource, EndpointRecord>();
     readonly #owned = new Map<string, OwnedRecord>(); readonly #borrowed = new Map<string, IsolationNotice>();
     readonly #resources = new Set<Resource>(); readonly #opening = new Set<Opening>();
     #accepting = true; #closing: Promise<void> | undefined;
@@ -134,17 +144,66 @@ export class PostgreSQLResourceOwner {
             await (this.hooks.connect ?? (value => value.connect()))(client); owned.state = 'connected'; this.assertOpen();
             const gate = (this.hooks.gateFactory ?? reserveClient)(driver, client); owned.gate = gate;
             if ((endpoint.tls?.mode ?? 'verify-full') === 'verify-full' && (client.connection.stream.encrypted !== true || client.connection.stream.authorized !== true)) throw failure('TLS_NOT_AUTHENTICATED');
-            const baseline = await readSessionSnapshot(gate, options.schema ?? 'public', { signal: options.signal, deadlineMs },this.metadataBudget);
+            const baseline = await readSessionSnapshot(gate, options.schema ?? 'public', { signal: options.signal, deadlineMs },options.admissionBudget??this.metadataBudget);
             await this.hooks.afterProbe?.(); this.assertOpen();
             if (Date.now() >= deadlineMs) throw failure('CONNECT_DEADLINE_EXPIRED');
             if (baseline.database !== endpoint.database || baseline.sessionUser !== endpoint.user || baseline.effectiveUser !== endpoint.user) throw failure('ENDPOINT_IDENTITY_MISMATCH');
-            owned.state = 'accepted'; return this.resource(gate, baseline, {...options,deadlineMs}, 'owned', owned);
+            owned.state = 'accepted';
+            const resource = this.resource(gate, baseline, {...options,deadlineMs}, 'owned', owned);
+            this.#endpoints.set(resource, { owned });
+            return resource;
         } catch (cause) {
             const primary = ['CONNECTION_CLOSED','POSTGRESQL_DRIVER_UNAVAILABLE','RESOURCE_LIMIT'].includes(codeOf(cause) ?? '') ? cause : createError('CONNECTION_FAILED', 'PostgreSQL endpoint connection or probe failed', { reason: 'NATIVE_SESSION_UNCLEAN', evidence: 'ENDPOINT_CONNECT_OR_PROBE_FAILED', ...(owned ? { localOwnerId: owned.id } : {}) });
             if (primary !== cause) Object.defineProperty(primary, 'cause', { value: cause });
             if (owned) { try { await this.cleanup(owned); } catch (cleanup) { throw combineCleanupFailure(primary, cleanup, 'PostgreSQL initialization and cleanup failed'); } }
             throw primary;
         } finally { clearTimeout(timer); opening.finish(); }
+    }
+    async reserveEndpointRaw(business: Resource, endpoint: Endpoint, options: Options, installation: LocalInstallation): Promise<boolean> {
+        this.assertOpen();
+        const businessRecord = this.#endpoints.get(business);
+        if (!businessRecord?.owned.gate || businessRecord.binding?.proof !== 'verified'
+            || businessRecord.raw || business.info.readonly || options.readonly) throw rawUnavailable();
+        const control = { signal: options.signal, deadlineMs: options.deadlineMs ?? Date.now() + options.connectTimeoutMS };
+        // Successful probes charge the startup budget. A failed optional probe only invalidates its own span.
+        const admissionBudget = new PostgreSQLMetadataBudget({}, this.metadataBudget);
+        let reserved: Resource | undefined;
+        try {
+            reserved = await this.connectEndpoint(endpoint, {...options,...control,admissionBudget});
+            const authenticated = await authenticateInstalledSource(reserved, installation);
+            this.assertOpen();
+            const owned = this.#endpoints.get(reserved)!.owned;
+            const gate = owned.gate!;
+            const { client } = owned;
+            const { backendPid, ...identity } = reserved.info;
+            const { backendPid: businessPid, ...businessIdentity } = business.info;
+            if (backendPid === businessPid || JSON.stringify(identity) !== JSON.stringify(businessIdentity)
+                || JSON.stringify(authenticated.source) !== JSON.stringify(businessRecord.binding)) throw rawUnavailable();
+            await queryPostgreSQLMetadata(gate, "SELECT pg_catalog.set_config('search_path', $1, false)", [quoteIdentifier(reserved.info.schema)], control, admissionBudget);
+            const selected = await queryPostgreSQLMetadata(gate, 'SELECT pg_catalog.current_schema()', [], control, admissionBudget);
+            this.assertOpen();
+            if (selected.rows.length !== 1 || selected.rows[0]?.[0] !== reserved.info.schema
+                || businessRecord.owned.gate.status() !== 'I' || gate.status() !== 'I') throw rawUnavailable();
+            gate.assertHeld();
+            const stream = client.connection.stream;
+            gate.release();
+            owned.gate = undefined;
+            this.#endpoints.delete(reserved);
+            businessRecord.raw = () => {
+                if (businessRecord.owned.gate?.status() == null || client.connection.stream !== stream || stream.destroyed
+                    || client._ending || client._ended || !client._queryable) throw rawUnavailable();
+                return client;
+            };
+            return true;
+        } catch (primary) {
+            try { await reserved?.close(); }
+            catch (cleanup) { throw combineCleanupFailure(primary, cleanup, 'PostgreSQL raw reservation and cleanup failed'); }
+            const rejected = ['CONNECTION_FAILED','MAPPING_INVALID','MAPPING_STALE','EXTENSION_UNAVAILABLE','SQL_POLICY_UNRESOLVED','DATABASE_ERROR','INVALID_OPERATION','WRITE_CONFLICT'];
+            if (!(primary instanceof AggregateError) && rejected.includes(codeOf(primary) ?? '')
+                && this.#accepting && !control.signal?.aborted && Date.now() < control.deadlineMs
+                && businessRecord.owned.gate?.status() === 'I') return false;
+            throw primary;
+        } finally { admissionBudget.close(); }
     }
     async acceptNative(options: NativeOptions): Promise<Resource> {
         const opening = this.opening(); let gate: PostgreSQLGate | undefined;
@@ -172,7 +231,7 @@ export class PostgreSQLResourceOwner {
         const readonly = options.readonly ?? false; const scope = new ExecutionScope(() => this.#accepting, readonly);
         const authentication = new PostgreSQLAuthenticationSpan(gate,baseline,{signal:options.signal,deadlineMs:options.deadlineMs ?? Date.now()+options.connectTimeoutMS},
             () => this.#accepting && !source && !closedResource && !closing && !closingRequested && !isolated,
-            () => { isolated=true;authenticationUnproven=true;scope.revoke(); },() => source,this.metadataBudget);
+            () => { isolated=true;authenticationUnproven=true;scope.revoke(); },() => source,options.admissionBudget??this.metadataBudget);
         const dispose = (disposition: 'clean' | 'quarantine' = 'clean'): Promise<void> => {
             scope.stopIssuing(); if (closedResource) return Promise.resolve(); if (closing) return closing;
             const operation = (async () => {
@@ -293,7 +352,14 @@ export class PostgreSQLResourceOwner {
                 if (source || closedResource || closing || closingRequested || authentication.busy && !authentication.publishing || isolated || !this.#accepting) throw closed();
                 const binding = consumeSourceAttachment(receipt, resource); const { runtimeId, scopeGeneration } = this.runtime;
                 if (binding.namespace !== baseline.schema) throw createError('INVALID_OPERATION', 'PostgreSQL catalog binding belongs to another namespace');
-                source = new SqlSource(binding, runtimeId, physical, () => { throw createError('INVALID_OPERATION', 'PostgreSQL raw scope is not reserved', { reason: 'RAW_SCOPE_UNAVAILABLE' }); });
+                const endpoint = this.#endpoints.get(resource);
+                if (endpoint) endpoint.binding = binding;
+                source = new SqlSource(binding, runtimeId, physical, () => {
+                    if (readonly) throw createError('INVALID_OPERATION', 'PostgreSQL raw role has no verified read-only permissions', { reason: 'READ_ONLY_SOURCE' });
+                    const raw = this.#endpoints.get(resource)?.raw;
+                    if (!raw || !this.#accepting) throw rawUnavailable();
+                    return raw();
+                });
                 scope.bind(source, runtimeId, scopeGeneration); bindSourceRuntime(source, this.runtime); bindPostgreSQLOperationControl(source,resource); return source;
             },
             close: (): Promise<void> => {
