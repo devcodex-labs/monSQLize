@@ -60,9 +60,10 @@ for (const format of ['cjs', 'esm']) {
             const result = await runPublicBusiness({ Constructor: f.api, config: f.options(), caseId });
             assert.equal(result.namespace.db, 'shop');
             if (result.visibility === 'present') {
-                const rows = (await oracle.query('SELECT canonical_key FROM ' + f.schema + '.w10_public_items')).rows;
+                const rows = (await oracle.query('SELECT canonical_key,document_payload FROM ' + f.schema + '.w10_public_items')).rows;
                 assert.equal(rows.length, 1);
                 assert.deepEqual(rows[0].canonical_key, Buffer.from('msq1:' + Buffer.from(JSON.stringify(result.documentId)).toString('base64url')));
+                assert.deepEqual(JSON.parse(rows[0].document_payload.toString('utf8')), result.document);
             } else await f.absent('w10_public_items');
         });
     }

@@ -5,6 +5,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { test, before, after } = require('node:test');
 const mysql = require('mysql2/promise');
+const { runPublicBusiness } = require('../../contracts/public-business.cjs');
 
 const config = process.env.MONSQLIZE_TEST_MYSQL_CONFIG;
 assert.ok(config, 'MONSQLIZE_TEST_MYSQL_CONFIG must identify an isolated MySQL fixture');
@@ -49,7 +50,7 @@ async function fixture(t, format, options = {}) {
     const database = 'pub_' + suffix;
     const user = 'root_test_' + suffix;
     const account = "'" + user + "'@'127.0.0.1'";
-    const collection = 'items';
+    const collection = options.collection ?? 'items';
     const table = options.table ?? collection;
     const alias = options.alias ?? 'app';
     const mappings = options.mappings ?? {};
@@ -91,13 +92,12 @@ async function fixture(t, format, options = {}) {
         : (await import('../../../dist/esm/index.mjs')).default;
     const Constructor = await load(format);
     const endpoint = { ...input.endpoint, database, user, tls: { mode: 'disable' } };
+    const sdkOptions = (extra = {}) => ({ type: 'mysql', database: alias, maxTimeMS: 10000,
+        config: { source: { endpoint }, mappings, connectTimeoutMS: 15000, ...extra } });
     return {
-        database, generation, table, endpoint,
+        database, generation, table, endpoint, Constructor, sdkOptions,
         root(extra = {}, top = {}, Entry = Constructor) {
-            const runtime = new Entry({
-                type: 'mysql', database: alias, maxTimeMS: 10000,
-                config: { source: { endpoint }, mappings, connectTimeoutMS: 15000, ...extra }, ...top,
-            });
+            const runtime = new Entry({ ...sdkOptions(extra), ...top });
             runtimes.push(runtime);
             return runtime;
         },
@@ -142,6 +142,16 @@ async function fixture(t, format, options = {}) {
 }
 
 for (const format of formats) {
+    test(format + ' default MySQL entry: public.document-roundtrip', async t => {
+        const collection = 'w10_public_items';
+        const f = await fixture(t, format, { collection });
+        const result = await runPublicBusiness({ Constructor: f.Constructor, config: f.sdkOptions(),
+            caseId: 'public.document-roundtrip', names: { collection } });
+        assert.equal(result.namespace.db, 'app');
+        assert.deepEqual((await f.rows()).map(row => JSON.parse(row.document_payload)), [result.document]);
+        assert.equal(await f.counter(), '2');
+    });
+
     test(format + ' default MySQL root dispatches registered documents and closes old accessors', async t => {
         const f = await fixture(t, format);
         const root = f.root();

@@ -62,6 +62,9 @@ if (existsSync(path.join(root, 'dist'))) {
 remapGeneratedSources();
 
 cpSync(path.join(root, 'package.json'), path.join(outDir, 'package.json'));
+const contractDir = path.join(outDir, 'test', 'contracts');
+mkdirSync(contractDir, { recursive: true });
+cpSync(path.join(root, 'test', 'contracts', 'public-business.cjs'), path.join(contractDir, 'public-business.cjs'));
 
 const compatibilityDir = path.join(root, 'test', 'compatibility');
 if (existsSync(compatibilityDir)) {
