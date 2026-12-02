@@ -1,6 +1,8 @@
 import {createError} from '../../core/errors';
 import {attachFailureContext} from '../../core/errors/cleanup';
 import type {SqlExecutionContext,SqlSourcePort,SqlUnitOfWork} from '../../core/runtime/sql-port';
+import {settledSqlTransaction,unusableSqlConnection} from '../../core/runtime/sql-port';
+import type {MonSQLizeError} from '../../../types/base';
 import type {MySQLCatalogPreparation} from './source-registry';
 import type {MySQLResourceOwner} from './owner';
 import {attachMySQLSource} from './physical';
@@ -10,14 +12,15 @@ import {withMySQLUnit} from './operation';
 import {stampMySQLPreDispatch} from './operation-evidence';
 import type {MySQLCatalogManifest,MySQLManifestLimits} from './catalog-manifest';
 import {withMySQLMetadataBudget} from './metadata-budget';
-import {observeMySQLReservedNames} from './directory-observation';
+import {mysqlDirectoryObservationCost,observeMySQLReservedNames} from './directory-observation';
 
 /** Internal catalog capability, never a public configuration value. A stored
  * server UUID or registration generation does not upgrade its source proof. */
 export interface MySQLCatalogAuthority {readonly profile:'connection-local-observation'}
 export interface MySQLCatalogAbsenceObservation {readonly kind:'unresolved-absence'}
+export interface MySQLFixedDirectoryEmptyObservation {readonly kind:'empty-fixed-directory'}
 export interface MySQLRegisteredCatalogObservation {readonly kind:'registered';readonly manifest:MySQLCatalogManifest}
-type Observation=MySQLCatalogAbsenceObservation|MySQLRegisteredCatalogObservation;
+type Observation=MySQLCatalogAbsenceObservation|MySQLFixedDirectoryEmptyObservation|MySQLRegisteredCatalogObservation;
 interface State {readonly owner:MySQLResourceOwner;readonly source:SqlSourcePort;readonly catalog:MySQLManifestCatalog;readonly witnesses:MySQLObjectWitnesses;readonly limits:MySQLManifestLimits}
 const authorities=new WeakMap<MySQLCatalogAuthority,State>();
 
@@ -27,20 +30,48 @@ function current(authority:MySQLCatalogAuthority,source:SqlSourcePort,context:Sq
     return value;
 }
 
+const unprovenEmptyDirectory=new Set([
+    'MYSQL_DIRECTORY_REGISTRATION_UNAVAILABLE', 'MYSQL_DIRECTORY_CACHE_UNAVAILABLE',
+    'MYSQL_DIRECTORY_COMPONENT_UNAVAILABLE', 'MYSQL_DIRECTORY_OBSERVATION_UNKNOWN',
+]);
+function mayReadWithoutDirectoryProof(error:unknown,context:SqlExecutionContext):boolean {
+    const failure=error as MonSQLizeError<{reason?:string}>|undefined;
+    return error instanceof Error && !(error instanceof AggregateError) && failure?.code==='SQL_POLICY_UNRESOLVED'
+        && failure.context?.backend==='mysql' && failure.context.operationId===context.operationId && failure.context.outcome==='not-started'
+        && Object.getOwnPropertyDescriptor(error,settledSqlTransaction)?.value==='active'
+        && !Object.getOwnPropertyDescriptor(error,unusableSqlConnection)?.value
+        && unprovenEmptyDirectory.has(failure.details?.reason??'');
+}
+function invalidDirectory(context:SqlExecutionContext,mask:number,registered:boolean):Error {
+    const code=registered&&(mask&12)===0?'MAPPING_STALE':'MAPPING_INVALID';
+    const reason=registered?'MYSQL_DIRECTORY_PROFILE_CHANGED':'MYSQL_DIRECTORY_REGISTRATION_UNVALIDATED';
+    const error=createError(code,'MySQL fixed directory does not match its visible registration',{reason,mask});
+    return stampMySQLPreDispatch(context,attachFailureContext(error,{backend:'mysql',phase:'validate',outcome:'not-started',operationId:context.operationId,
+        ...(context.transactionId===undefined?{}:{transactionId:context.transactionId})}));
+}
 async function observe(value:State,context:SqlExecutionContext,unit:SqlUnitOfWork):Promise<Observation>{
     return withMySQLMetadataBudget(value.owner,context,value.limits,async budget=>{
         const manifest=await value.catalog.read(context,unit);
-        // The empty ordinary connection remains usable without a module.
-        // Its permission-filtered absence still grants no initialization.
-        if(!manifest)return Object.freeze({kind:'unresolved-absence'});
-        const mask=await observeMySQLReservedNames(value.owner,value.source,context,unit,value.source.source.namespace,budget);
-        if(mask!==3){const error=attachFailureContext(createError(mask&12?'MAPPING_INVALID':'MAPPING_STALE','MySQL fixed directory is mixed or incomplete',{reason:'MYSQL_DIRECTORY_PROFILE_CHANGED',mask}),{backend:'mysql',phase:'validate',outcome:'not-started',operationId:context.operationId,...(context.transactionId===undefined?{}:{transactionId:context.transactionId})});throw stampMySQLPreDispatch(context,error);}
+        const {bytes,rows}=mysqlDirectoryObservationCost;
+        if(!manifest&&!budget.canAfford(bytes,rows))return Object.freeze({kind:'unresolved-absence'});
+        let mask:number;
+        try{mask=await observeMySQLReservedNames(value.owner,value.source,context,unit,value.source.source.namespace,budget);}
+        catch(error){
+            if(!manifest&&mayReadWithoutDirectoryProof(error,context))return Object.freeze({kind:'unresolved-absence'});
+            throw error;
+        }
+        if(!manifest){
+            if(mask!==0)throw invalidDirectory(context,mask,false);
+            // The absence proof belongs to these four names in this unit.
+            return Object.freeze({kind:'empty-fixed-directory'});
+        }
+        if(mask!==3)throw invalidDirectory(context,mask,true);
         await value.catalog.verifyStorage(context,unit);
         return Object.freeze({kind:'registered',manifest});
     });
 }
-/** Positive observations have current dictionary name protection and actual
- * storage validation. Neither result grants initialization or strong identity. */
+/** Registered observations require current name protection and storage validation.
+ * An empty directory observation grants no initialization or strong identity. */
 export async function readMySQLCatalogAuthority(authority:MySQLCatalogAuthority,source:SqlSourcePort,context:SqlExecutionContext,unit:SqlUnitOfWork):Promise<Observation>{
     return observe(current(authority,source,context),context,unit);
 }
@@ -53,8 +84,8 @@ export async function accessMySQLCatalogAuthority(authority:MySQLCatalogAuthorit
     return Object.freeze({observation,catalog:state.catalog,witnesses:state.witnesses});
 }
 
-/** Ordinary-source catalog observer, not the default public host. Its current
- * four-name proof is separate from installation/prefix/routine conflict checks.
+/** Ordinary-source catalog observer. Its current four-name proof is separate
+ * from installation, prefix and routine conflict checks.
  * The registry retains responsibility for
  * all-or-none admission and every early/late failure. No endpoint equivalence,
  * installation receipt or persistent database identity is inferred here. */

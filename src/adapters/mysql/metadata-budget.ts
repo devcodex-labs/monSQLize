@@ -22,6 +22,7 @@ export class MySQLMetadataBudget {
         if(code&&'value'in code&&code.value==='RESOURCE_LIMIT'&&details&&'value'in details&&details.value&&Object.getOwnPropertyDescriptor(details.value,'resource')?.value==='metadata')this.#failed=true;
     }
     assert():void {if(this.#failed)this.refuse();}
+    canAfford(bytes:number,rows:number):boolean {this.assert();return bytes<=this.#bytes&&rows<=this.#rows;}
     bytes(count:number):void {this.assert();if(!Number.isSafeInteger(count)||count<0||count>this.#bytes)this.refuse();this.#bytes-=count;}
     rows(count:number):void {this.assert();if(!Number.isSafeInteger(count)||count<0||count>this.#rows)this.refuse();this.#rows-=count;}
     /** Prepaid fixed response plus a conservative binary/UTF-16/tree multiplier.

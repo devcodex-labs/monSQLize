@@ -253,7 +253,13 @@ for (const format of formats) {
         assert.equal(await f.counter(), '1');
         const empty = await fixture(t, format, { empty: true });
         const access = await empty.root().connect();
-        await assert.rejects(access.collection('items').insertOne({ _id: 1 }), { code: 'SQL_POLICY_UNRESOLVED' });
+        const bootstrapPending = error =>
+            error.code === 'SQL_POLICY_UNRESOLVED' && error.details.reason === 'MYSQL_DIRECTORY_BOOTSTRAP_PENDING'
+            && error.context.outcome === 'not-started';
+        await assert.rejects(access.collection('items').findOne({ _id: 1 }), bootstrapPending);
+        await assert.rejects(access.collection('items').insertOne({ _id: 1 }), bootstrapPending);
+        const mapped = empty.root({ mappings: { '["app","items"]': { mode: 'document', table: 'items' } } });
+        await assert.rejects(mapped.connect(), bootstrapPending);
         assert.deepEqual(await empty.tableNames(), []);
     });
 

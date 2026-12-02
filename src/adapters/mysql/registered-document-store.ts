@@ -57,7 +57,9 @@ export class MySQLRegisteredDocumentStore {
     private async resolve(unit:SqlUnitOfWork,context:SqlExecutionContext,write:boolean,budget:MySQLMetadataBudget):Promise<Resolved>{
         if(this.#invalid)throw createError('MAPPING_STALE','MySQL document handle was invalidated');
         const access=await accessMySQLCatalogAuthority(this.authority,this.source,context,unit);
-        if(access.observation.kind!=='registered')throw createError('SQL_POLICY_UNRESOLVED','MySQL ordinary catalog initialization has not been qualified');
+        if(access.observation.kind!=='registered')throw createError('SQL_POLICY_UNRESOLVED','MySQL ordinary catalog initialization has not been qualified',{
+            reason:access.observation.kind==='empty-fixed-directory'?'MYSQL_DIRECTORY_BOOTSTRAP_PENDING':'MYSQL_DIRECTORY_ABSENCE_UNVERIFIED',
+        });
         const manifest=access.observation.manifest,actual=await canonicalMySQLPhysicalName(this.owner,this.source,context,unit,this.#table,budget),seen=new Set<string>();let object:MySQLCatalogObject|undefined;
         for(const entry of manifest.objects){const name=await canonicalMySQLPhysicalName(this.owner,this.source,context,unit,entry.physicalName,budget);if(seen.has(name))throw createError('MAPPING_INVALID','MySQL catalog names overlap after actual server folding');seen.add(name);if(name!==actual&&entry.aliases.some(alias=>logicalAliasKey(alias)===logicalAliasKey(this.#alias)))throw createError('MAPPING_INVALID','MySQL logical alias already belongs to another physical object');if(name===actual)object=entry;}
         const prior=this.#pinned??this.#unitPins.get(unit);

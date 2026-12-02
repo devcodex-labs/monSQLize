@@ -8,13 +8,15 @@ import type {MySQLMetadataBudget} from './metadata-budget';
 import {stampMySQLPreDispatch} from './operation-evidence';
 import {lockMySQLNativeObserver} from './native-observer-registration';
 
+export const mysqlDirectoryObservationCost=Object.freeze({bytes:4096,rows:3});
+
 /** Four fixed TABLE/VIEW names only, not a certificate for all __msq_ objects,
  * DDL authorization, source sharing or business data access. */
 export async function observeMySQLReservedNames(owner:MySQLResourceOwner,source:SqlSourcePort,context:SqlExecutionContext,unit:SqlUnitOfWork,database:string,budget:MySQLMetadataBudget):Promise<number>{
     assertMySQLSource(owner,source);
     const fail=(reason:string,cause?:Error,code='SQL_POLICY_UNRESOLVED')=>stampMySQLPreDispatch(context,attachFailureContext(createError(code,'MySQL fixed directory proof is unavailable',{reason},cause),{backend:'mysql',phase:'validate',outcome:'not-started',operationId:context.operationId,...(context.transactionId===undefined?{}:{transactionId:context.transactionId})}));
     if(source.source.namespace!==database)throw fail('MYSQL_DIRECTORY_SOURCE_MISMATCH');
-    budget.bytes(4096);budget.rows(3);let mask:number|undefined;
+    budget.bytes(mysqlDirectoryObservationCost.bytes);budget.rows(mysqlDirectoryObservationCost.rows);let mask:number|undefined;
     await executeSqlUnit(source,unit,context,metadataExecution(owner,context,async lease=>{
         try{
             await lockMySQLNativeObserver(lease,context,'directory');
@@ -23,9 +25,11 @@ export async function observeMySQLReservedNames(owner:MySQLResourceOwner,source:
             if(!Array.isArray(result)||!Array.isArray(result[0])||result[0].length!==1)throw fail('MYSQL_DIRECTORY_METADATA_MALFORMED');
             const value=result[0][0]?.proof;
             if(typeof value!=='number'&&typeof value!=='string'||typeof value==='string'&&!/^(?:[0-9]|1[0-5]|-1|-2|-3)$/.test(value))throw fail('MYSQL_DIRECTORY_METADATA_MALFORMED');
-            const exact=Number(value);if(exact===-2)throw fail('MYSQL_DIRECTORY_MDL_BUSY',undefined,'WRITE_CONFLICT');
+            const exact=Number(value);
+            if(!Number.isInteger(exact)||exact< -3||exact>15)throw fail('MYSQL_DIRECTORY_METADATA_MALFORMED');
+            if(exact===-2)throw fail('MYSQL_DIRECTORY_MDL_BUSY',undefined,'WRITE_CONFLICT');
             if(exact===-3)throw fail('MYSQL_DIRECTORY_SCHEMA_MISSING',undefined,'MAPPING_STALE');
-            if(!Number.isInteger(exact)||exact<0||exact>15)throw fail('MYSQL_DIRECTORY_OBSERVATION_UNKNOWN');mask=exact;
+            if(exact===-1)throw fail('MYSQL_DIRECTORY_OBSERVATION_UNKNOWN');mask=exact;
         }catch(error){
             if(error instanceof Error&&Object.getOwnPropertyDescriptor(error,'code')?.value==='VALUE_DECODE_FAILED')throw fail('MYSQL_DIRECTORY_METADATA_MALFORMED',error);
             if(error instanceof Error&&Object.getOwnPropertyDescriptor(error,'context')?.value?.operationId===context.operationId)throw error;
