@@ -1,0 +1,143 @@
+'use strict';
+
+const { spawnSync } = require('node:child_process');
+const { existsSync, readFileSync, readdirSync } = require('node:fs');
+const { resolve } = require('node:path');
+const { performance } = require('node:perf_hooks');
+const { pathToFileURL } = require('node:url');
+const { digest } = require('./generate-four-backend-index.cjs');
+
+const root = resolve(__dirname, '../..');
+const id = 'public.document-roundtrip';
+// Include the file result so a failure before tests register is observable.
+const casePattern = '(entry: public[.]document-roundtrip|public-root[.]test[.](cjs|js))$';
+const fixtures = {
+    mongodb: { label: 'MongoDB', deployment: 'managed-local', file: '.generated/test-dist/test/integration/mongodb/public-root.test.js' },
+    sqlite: { label: 'SQLite', deployment: 'named-memory', file: '.generated/test-dist/test/integration/sqlite/public-root.test.js' },
+    postgresql: { label: 'PostgreSQL', deployment: 'dedicated-server', file: 'test/integration/postgresql/public-root.test.cjs',
+        support: 'test/integration/postgresql/fixture-guard.cjs',
+        environment: ['MONSQLIZE_TEST_PG_URL', 'MONSQLIZE_TEST_PG_NONCE'] },
+    mysql: { label: 'MySQL', deployment: 'dedicated-server', file: 'test/integration/mysql/public-root.test.cjs',
+        support: 'test/integration/mysql/registered-directory.sql',
+        environment: ['MONSQLIZE_TEST_MYSQL_CONFIG'] },
+};
+
+const cases = Object.entries(fixtures).map(([backend, fixture]) => ({
+    id, backend, batches: ['B02'], layers: ['integration'], profile: 'document', deployment: fixture.deployment,
+}));
+
+function checkGenerated(backend, inputFingerprints) {
+    const contractPath = resolve(root, '.generated/test-dist/test/contracts');
+    const copy = resolve(contractPath, 'public-business.cjs');
+    const manifest = resolve(contractPath, 'public-business-build.json');
+    if (!existsSync(copy) || !existsSync(manifest) || digest(readFileSync(copy)) !== inputFingerprints.helper) return false;
+    const build = JSON.parse(readFileSync(manifest, 'utf8'))[backend];
+    return build?.source === inputFingerprints.testSource && build.compiled === inputFingerprints.test;
+}
+
+function packageFingerprint(directory) {
+    function files(base, prefix = '') {
+        return readdirSync(base, { withFileTypes: true }).flatMap(entry => {
+            const relative = prefix + entry.name;
+            if (entry.isDirectory()) return files(resolve(base, entry.name), relative + '/');
+            if (!entry.isFile()) throw new Error('Unexpected non-file package artifact');
+            // Test assembly relocates source maps. Their bytes do not execute.
+            if (entry.name.endsWith('.map')) return [];
+            return [relative];
+        });
+    }
+    const entries = files(directory).sort().map(path => [path, digest(readFileSync(resolve(directory, path)))]);
+    return digest(JSON.stringify(entries));
+}
+
+function runRoundtrip(backend) {
+    const fixture = fixtures[backend];
+    const missing = (fixture.environment ?? []).filter(name => !process.env[name]);
+    if (missing.length) return { status: 'blocked', reason: 'Fixture environment missing', missing };
+    const file = resolve(root, fixture.file);
+    const helper = resolve(root, 'test/contracts/public-business.cjs');
+    const generated = fixture.file.startsWith('.generated/');
+    const distRoot = generated ? '.generated/test-dist/dist' : 'dist';
+    const inputs = {
+        test: file,
+        helper,
+        cjs: resolve(root, distRoot, 'cjs/index.cjs'),
+        esm: resolve(root, distRoot, 'esm/index.mjs'),
+        lock: resolve(root, 'package-lock.json'),
+        runner: __filename,
+        reporter: resolve(__dirname, 'four-backend-test-reporter.cjs'),
+    };
+    if (fixture.support) inputs.fixture = resolve(root, fixture.support);
+    if (generated) inputs.testSource = resolve(root, 'test/integration', backend, 'public-root.test.ts');
+    if (backend !== 'mongodb') {
+        for (const [format, extension] of [['cjs', 'cjs'], ['esm', 'mjs']]) {
+            for (const asset of ['sql-runtime', 'sql-core', backend + '-runtime']) {
+                inputs[format + '/' + asset] = resolve(root, distRoot, format, 'adapters', asset + '.' + extension);
+            }
+        }
+    }
+    if (backend === 'mysql') inputs.mysqlGate = resolve(root, distRoot, 'shared/mysql-native-gate.cjs');
+    const absent = Object.values(inputs).filter(path => !existsSync(path));
+    if (absent.length) return { status: 'blocked', reason: 'Build or test input missing', missing: absent };
+    const inputFingerprints = Object.fromEntries(Object.entries(inputs).map(([name, path]) => [name, digest(readFileSync(path))]));
+    try {
+        inputFingerprints.package = packageFingerprint(resolve(root, distRoot));
+        if (generated && inputFingerprints.package !== packageFingerprint(resolve(root, 'dist'))) {
+            return { status: 'blocked', reason: 'Generated package copy differs from current build' };
+        }
+    } catch {
+        return { status: 'blocked', reason: 'Current package artifacts cannot be verified' };
+    }
+    if (generated) {
+        try {
+            if (!checkGenerated(backend, inputFingerprints)) {
+                return { status: 'blocked', reason: 'Generated public business inputs need rebuilding' };
+            }
+        } catch {
+            return { status: 'blocked', reason: 'Invalid generated public business build record' };
+        }
+    }
+
+    const startedAt = new Date();
+    const startedTime = performance.now();
+    const env = { ...process.env };
+    // The launched runner is a new root, even when invoked by a test worker.
+    delete env.NODE_TEST_CONTEXT;
+    const result = spawnSync(process.execPath, [
+        '--test', '--test-name-pattern=' + casePattern, '--test-reporter', pathToFileURL(inputs.reporter).href, file,
+    ], { cwd: root, env, encoding: 'utf8', windowsHide: true, timeout: 120_000, maxBuffer: 1024 * 1024 });
+    const endedAt = new Date();
+    const stderr = result.stderr ?? '';
+    const started = {
+        exitCode: result.status, signal: result.signal, inputFingerprints,
+        timing: { startedAt: startedAt.toISOString(), endedAt: endedAt.toISOString(), elapsedMs: Math.round(performance.now() - startedTime) },
+        diagnosticOutput: { bytes: Buffer.byteLength(stderr), sha256: digest(stderr) },
+        fixture: { file: fixture.file, environmentNames: fixture.environment ?? [] },
+    };
+    if (result.error) return { ...started, status: 'failed', reason: 'Test process did not complete', errorCode: result.error.code };
+
+    let reported;
+    try {
+        reported = result.stdout.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+        if (!reported.every(event => typeof event?.name === 'string' && ['test:pass', 'test:fail'].includes(event.type))) {
+            throw new Error('Invalid test event');
+        }
+    } catch {
+        return { ...started, status: 'failed', reason: 'Invalid test reporter output' };
+    }
+    const expected = ['cjs', 'esm'].map(format => format + ' default ' + fixture.label + ' entry: ' + id);
+    const execution = { ...started, events: reported.filter(event => expected.includes(event.name)),
+        otherFailures: reported.filter(event => event.type === 'test:fail' && !expected.includes(event.name))
+            .map(event => event.failure ?? {}),
+    };
+    if (result.status !== 0) return { ...execution, status: 'failed', reason: 'Test process exited unsuccessfully' };
+    for (const name of expected) {
+        const matches = reported.filter(event => event.name === name);
+        if (matches.length !== 1 || matches[0].type !== 'test:pass' || matches[0].skip || matches[0].todo) {
+            return { ...execution, status: 'failed', reason: 'Required test did not pass', caseName: name };
+        }
+    }
+    return { ...execution, status: 'passed', tests: expected };
+}
+
+module.exports = { cases, runRoundtrip };

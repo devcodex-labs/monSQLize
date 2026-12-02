@@ -2,6 +2,7 @@
 'use strict';
 
 const { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } = require('node:fs');
+const { createHash } = require('node:crypto');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
@@ -65,6 +66,16 @@ cpSync(path.join(root, 'package.json'), path.join(outDir, 'package.json'));
 const contractDir = path.join(outDir, 'test', 'contracts');
 mkdirSync(contractDir, { recursive: true });
 cpSync(path.join(root, 'test', 'contracts', 'public-business.cjs'), path.join(contractDir, 'public-business.cjs'));
+const hash = file => createHash('sha256').update(readFileSync(file)).digest('hex');
+const roundtripBuild = {};
+for (const backend of ['mongodb', 'sqlite']) {
+    const base = path.join('test', 'integration', backend, 'public-root.test');
+    roundtripBuild[backend] = {
+        source: hash(path.join(root, base + '.ts')),
+        compiled: hash(path.join(outDir, base + '.js')),
+    };
+}
+writeFileSync(path.join(contractDir, 'public-business-build.json'), JSON.stringify(roundtripBuild) + '\n');
 
 const compatibilityDir = path.join(root, 'test', 'compatibility');
 if (existsSync(compatibilityDir)) {
