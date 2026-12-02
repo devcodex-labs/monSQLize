@@ -173,7 +173,22 @@ export class PostgreSQLPublicRootHost implements SqlRootHost<'postgresql'> {
             return Object.freeze({getNamespace:()=>{live();return this.namespace(logicalDatabase,name)},raw:()=>{live();return this.raw(resolve(),'collection.raw',name)},insertOne:(document:Record<string,unknown>,input?:InsertOneSimplifiedOptions)=>{
                 try{live();const scope=resolve();assertPlain(document,'Document');const snapshot=decodeLogicalValue(encodeLogicalValue(document)) as Record<string,unknown>;const settings=this.crudInput(input);this.assertPolicy(logicalDatabase,name,'write','insertOne');if(scope.readonly)throw createError('INVALID_OPERATION','PostgreSQL source is readonly',{reason:'READ_ONLY_SOURCE'});const primitive=this.store(scope,name);return this.perform(scope,settings,false,async context=>{const result=await primitive.insertOne(context,snapshot);this.#transactions.executed(context,true);return result})}catch(error){return Promise.reject(this.validation(error))}
             },findOne:(query:Readonly<Record<string,unknown>>={},input?:unknown)=>{
-                try{live();const scope=resolve();assertPlain(query,'Equality query');const snapshot=decodeLogicalValue(encodeLogicalValue(query)) as Record<string,unknown>;for(const [key,value]of Object.entries(snapshot))if(key.startsWith('$')||value&&typeof value==='object'&&Object.getPrototypeOf(value)===Object.prototype&&Object.keys(value).some(key=>key.startsWith('$')))throw createError('SQL_POLICY_UNRESOLVED','PostgreSQL public query operator producer is pending');const settings=this.crudInput(input);const primitive=this.store(scope,name);return this.perform(scope,settings,true,context=>primitive.findEqual(context,snapshot))}catch(error){return Promise.reject(this.validation(error))}
+                try {
+                    live();
+                    const scope = resolve(), mapping = scope.mapping(name);
+                    assertPlain(query, 'Equality query');
+                    const snapshot = decodeLogicalValue(encodeLogicalValue(query)) as Record<string, unknown>;
+                    if (mapping.mode === 'document') {
+                        for (const [key, value] of Object.entries(snapshot)) {
+                            if (key.startsWith('$') || (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype
+                                && Object.keys(value).some(field => field.startsWith('$')))) {
+                                throw createError('SQL_POLICY_UNRESOLVED', 'PostgreSQL public query operator producer is pending');
+                            }
+                        }
+                    }
+                    const settings = this.crudInput(input), primitive = this.store(scope, name);
+                    return this.perform(scope, settings, true, context => primitive.findEqual(context, snapshot));
+                } catch (error) { return Promise.reject(this.validation(error)); }
             }});
         }});
     }

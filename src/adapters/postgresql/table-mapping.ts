@@ -79,7 +79,7 @@ export function inspectPostgreSQLTable(mapping: ServerTableMapping, row: readonl
     const keys = mapping.key.columns.map((name, i) => mapped(name, mapping.key.codecs[i]));
     const ordered = keys.map(key => key.number).join(' '), classes = keys.map(key => keyOpclass.get(key.oid)).join(' ');
     const collations = keys.map(key => key.collation).join(' ');
-    if (keys.some(key => key.nullable || key.generated || !keyOpclass.has(key.oid)) || !indexes.some(i => i[5] === 't'
+    if (keys.some(key => key.nullable || key.generated || !keyOpclass.has(key.oid) || key.oid === '20' && key.type === 'number') || !indexes.some(i => i[5] === 't'
         && i[12] === String(keys.length) && i[13].split(' ').slice(0, keys.length).join(' ') === ordered
         && i[14] === classes && i[15] === collations)) return reject('TABLE_KEY_NOT_PROVED');
     const fields = new Map<string, PostgreSQLTableColumn>();

@@ -35,12 +35,19 @@ export async function assertMySQLCurrentMetadataEffects(owner:MySQLResourceOwner
  * Incoming-FK guards for future update/delete are separate obligations. */
 export async function assertMySQLCurrentDocumentEffects(owner:MySQLResourceOwner,source:SqlSourcePort,context:SqlExecutionContext,unit:SqlUnitOfWork,
     database:string,table:string,budget:MySQLMetadataBudget):Promise<void>{
-    return assertCurrentEffects(owner,source,context,unit,database,table,budget,true);
+    return assertCurrentEffects(owner,source,context,unit,database,table,budget,'row_key');
+}
+/** The mapped-table caller must already hold the native BASE witness and
+ * supply one proven projection column on the same active unit. */
+export async function assertMySQLCurrentMappedEffects(owner:MySQLResourceOwner,source:SqlSourcePort,context:SqlExecutionContext,unit:SqlUnitOfWork,
+    database:string,table:string,physicalColumn:string,budget:MySQLMetadataBudget,established:boolean):Promise<void>{
+    return assertCurrentEffects(owner,source,context,unit,database,table,budget,physicalColumn,established);
 }
 async function assertCurrentEffects(owner:MySQLResourceOwner,source:SqlSourcePort,context:SqlExecutionContext,unit:SqlUnitOfWork,
-    database:string,table:string,budget:MySQLMetadataBudget,document:boolean):Promise<void>{
+    database:string,table:string,budget:MySQLMetadataBudget,physicalColumn:string|false,established?:boolean):Promise<void>{
     assertMySQLSource(owner,source);
     if(source.source.namespace!==database)throw failure(context,'MYSQL_EFFECTS_SOURCE_MISMATCH');
+    const document=physicalColumn!==false;
     if(document?/^__msq_/i.test(table):table!=='__msq_scope_catalog'&&table!=='__msq_row_counters')throw failure(context,'MYSQL_EFFECTS_TARGET_UNSUPPORTED');
     budget.bytes(4096);budget.rows(3);
     await executeSqlUnit(source,unit,context,metadataExecution(owner,context,async lease=>{
@@ -52,11 +59,19 @@ async function assertCurrentEffects(owner:MySQLResourceOwner,source:SqlSourcePor
             // Its native all-UDF materialization is a separate budget axis;
             // LIMIT bounds this response, not that internal server work.
             await lockMySQLNativeObserver(lease,context,document?'document':'effects');
-            const column=document?'row_key':table==='__msq_scope_catalog'?'format':'object_generation';
+            const column=physicalColumn||(table==='__msq_scope_catalog'?'format':'object_generation');
             const query='SELECT '+(document?'__msq_mysql_document_v1':functionName)+'(CONVERT(? USING utf8mb4),CONVERT(? USING utf8mb4)) AS proof,actual.'+quoteIdentifier(column)+' AS unused FROM (SELECT 1) AS seed LEFT JOIN '+quoteIdentifier(database)+'.'+quoteIdentifier(table)+' AS actual ON FALSE';
             // Always a fresh COM_QUERY after the registration fence. Do not
             // replace with a prepared/execute cache or a schema-qualified call.
-            const observed=rows(await lease.query(query,[database,table],binding(2)));
+            const result = await lease.query(query, [database,table], binding(2)).catch(error => {
+                const nativeCode = (error as { errno?: number })?.errno;
+                if (established === undefined || (nativeCode !== 1142 && nativeCode !== 1143)) throw error;
+                const denied = createError(established ? 'MAPPING_STALE' : 'MAPPING_INVALID', 'MySQL mapped table permission changed before effects observation',
+                    { reason: 'MYSQL_MAPPED_PERMISSION_CHANGED' }, error instanceof Error ? error : undefined);
+                throw stampMySQLPreDispatch(context, attachFailureContext(denied, { backend: 'mysql', phase: 'validate', outcome: 'not-started',
+                    operationId: context.operationId, transactionId: context.transactionId, nativeCode }));
+            });
+            const observed=rows(result);
             if(observed.length!==1)throw failure(context,'MYSQL_EFFECTS_OBSERVATION_MISSING');
             if(String(observed[0]!.proof)==='0')throw failure(context,'MYSQL_METADATA_TRIGGER_PRESENT',undefined,true);
             if(String(observed[0]!.proof)!=='1')throw failure(context,'MYSQL_EFFECTS_OBSERVATION_UNKNOWN');

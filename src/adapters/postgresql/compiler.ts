@@ -97,7 +97,8 @@ interface TableQuery {
 const parameterType = new Map([['16', 'bool'], ['17', 'bytea'], ['20', 'int8'], ['21', 'int2'], ['23', 'int4'], ['25', 'text'], ['1043', 'text'], ['1700', 'numeric']]);
 export function compilePostgreSQLTableQuery(args: TableQuery, order?: readonly string[]): SealedPlan {
     const table = `${q(args.schema)}.${q(args.table)}`;
-    const columns = args.returning.map(({ column, oid }) => oid === '17' ? `pg_catalog.encode(${q(column)},'hex')` : q(column)).join(',');
+    const physical = (column: string) => `mapped.${q(column)}`;
+    const columns = args.returning.map(({ column, oid }) => oid === '17' ? `pg_catalog.encode(${physical(column)},'hex')` : physical(column)).join(',');
     const bindings: unknown[] = [];
     const types = new Map(args.returning.map(({ column, oid }) => [column, parameterType.get(oid)]));
     const bind = (column: string, value: unknown): string => {
@@ -109,14 +110,14 @@ export function compilePostgreSQLTableQuery(args: TableQuery, order?: readonly s
     let text: string;
     if (order) {
         const predicates = Array.from(args.values, ([column, value]) => value === null
-            ? `${q(column)} IS NULL` : `${q(column)} OPERATOR(pg_catalog.=) ${bind(column, value)}`);
+            ? `${physical(column)} IS NULL` : `${physical(column)} OPERATOR(pg_catalog.=) ${bind(column, value)}`);
         const where = predicates.length ? ` WHERE ${predicates.join(' AND ')}` : '';
-        const sorting = order.map(column => `${q(column)} USING OPERATOR(pg_catalog.<)`).join(',');
-        text = `SELECT ${columns} FROM ONLY ${table}${where} ORDER BY ${sorting} LIMIT 1`;
+        const sorting = order.map(column => `${physical(column)} USING OPERATOR(pg_catalog.<)`).join(',');
+        text = `SELECT ${columns} FROM ONLY ${table} AS mapped${where} ORDER BY ${sorting} LIMIT 1`;
     } else {
         const names = Array.from(args.values.keys(), q).join(',');
         const parameters = Array.from(args.values, ([column, value]) => bind(column, value)).join(',');
-        text = `INSERT INTO ${table} (${names}) VALUES(${parameters}) RETURNING ${columns}`;
+        text = `INSERT INTO ${table} AS mapped (${names}) VALUES(${parameters}) RETURNING ${columns}`;
     }
     const plan = Object.freeze({ kind: readOnly ? 'table-find' : 'table-insert' });
     plans.set(plan, Object.freeze({ text, bindings: positional(bindings), connectionRead: false, readOnly, businessDispatch: true, cleanupControl: false }));

@@ -22,7 +22,9 @@ import {
 import { prepareMySQLCatalog, type MySQLCatalogAuthority } from '../adapters/mysql/catalog-authority';
 import { grantMySQLDocumentMapping } from '../adapters/mysql/document-mapping';
 import { isRetryableMySQLDeadlock } from '../adapters/mysql/operation-evidence';
+import { canonicalMySQLPhysicalName } from '../adapters/mysql/physical-name';
 import { MySQLRegisteredDocumentStore } from '../adapters/mysql/registered-document-store';
+import { MySQLTableStore } from '../adapters/mysql/table-store';
 import { MySQLSourceRegistry, type MySQLDatabaseScope } from '../adapters/mysql/source-registry';
 import { mysqlPendingCollection, mysqlPendingDatabase } from './runtime-mysql-pending-methods';
 
@@ -31,13 +33,14 @@ type Database = SqlDatabaseSlice & SqlDatabaseExecutionPort;
 interface CrudOptions { deadlineMs: number; signal?: AbortSignal; transaction?: SqlPublicTransactionFacade }
 const crudFields = new Set(['maxTimeMS', 'signal', 'cache', 'autoInvalidate', 'writeConcern', 'session']);
 
-function validateQuery(query: unknown): asserts query is Record<string, unknown> {
+function validateQuery(query: unknown, table: boolean): asserts query is Record<string, unknown> {
     assertPlainSqlInput(query, 'MySQL equality query');
     for (const key of Reflect.ownKeys(query)) {
         const property = Object.getOwnPropertyDescriptor(query, key);
         if (typeof key !== 'string' || !property || !('value' in property)) {
             throw createError('INVALID_ARGUMENT', 'MySQL equality query requires string data properties');
         }
+        if (table) continue;
         const value = property.value;
         if (key.split('.').some(part => part.startsWith('$')) ||
             (value && typeof value === 'object' && !types.isProxy(value) &&
@@ -72,7 +75,7 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
     readonly #registry: MySQLSourceRegistry<MySQLCatalogAuthority>;
     readonly #policy;
     readonly #policyFingerprint: string;
-    readonly #stores = new Map<string, MySQLRegisteredDocumentStore>();
+    readonly #stores = new Map<string, MySQLRegisteredDocumentStore | MySQLTableStore>();
     readonly #operations = new Map<AbortController, Promise<unknown>>();
     readonly #sessions = new SqlSessionOwner();
     readonly #transactions: SqlPublicTransactions<SqlTransactionOptions, SqlPublicTransactionFacade>;
@@ -144,13 +147,22 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
         });
     }
 
-    private store(scope: Scope, collection: string): MySQLRegisteredDocumentStore {
+    private store(scope: Scope, collection: string): MySQLRegisteredDocumentStore | MySQLTableStore {
         const key = JSON.stringify([scope.database, collection]);
         const existing = this.#stores.get(key);
         if (existing) return existing;
         const mapping = scope.mapping(collection);
-        if (mapping.mode !== 'document') {
-            throw createError('SQL_POLICY_UNRESOLVED', 'MySQL physical table mapping execution is pending');
+        if (mapping.mode === 'table') {
+            const store = new MySQLTableStore(scope.owner, scope.source, scope.authority,
+                scope.readonly ? { ...mapping, writable: false } : mapping, scope.limits, async (unit, context, actual, budget) => {
+                    for (const candidate of this.sameSourceMappings(scope, true)) {
+                        if (candidate.table === actual || await canonicalMySQLPhysicalName(scope.owner, scope.source, context, unit, candidate.table, budget) === actual) {
+                            this.assertPolicy(candidate.alias.database, candidate.alias.collection, 'write', 'insertOne');
+                        }
+                    }
+                });
+            this.#stores.set(key, store);
+            return store;
         }
         const alias = { context: scope.mappingContext, database: scope.database, collection };
         const table = mapping.table ?? collection;
@@ -177,12 +189,19 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
         return store;
     }
 
-    private sameSourceMappings(scope: Scope): ReadonlyArray<{ alias: LogicalAlias; table: string }> {
+    private possiblySameTableSource(left: Scope, right: Scope): boolean {
+        // Matching server observations restrict policy for a possible alias.
+        // Only exact source receipts authorize transaction and lease sharing.
+        return left.source === right.source || (left.observedServerUUID === right.observedServerUUID
+            && left.source.source.namespace === right.source.source.namespace);
+    }
+
+    private sameSourceMappings(scope: Scope, includePossible = false): ReadonlyArray<{ alias: LogicalAlias; table: string }> {
         const scopes = this.#registry.scopes();
         return Object.entries(this.options.config.mappings ?? {}).flatMap(([key, mapping]) => {
             const [database, collection] = JSON.parse(key) as [string, string];
             const other = scopes.find(item => item.database === database);
-            if (other?.source !== scope.source) return [];
+            if (!other || (includePossible ? !this.possiblySameTableSource(scope, other) : other.source !== scope.source)) return [];
             return [{ alias: { context: other.mappingContext, database, collection }, table: mapping.table ?? collection }];
         });
     }
@@ -195,13 +214,19 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
         await this.#registry.connect();
         await this.#registry.validatePrepared(async () => {
             this.live();
+            const tables: Array<{ scope: Scope; actual: string; key: string }> = [];
             for (const key of Object.keys(this.options.config.mappings ?? {})) {
                 const [database, collection] = JSON.parse(key) as [string, string];
                 const scope = this.#registry.preparedScopes().find(item => item.database === database);
                 if (!scope) throw createError('MAPPING_INVALID', 'MySQL mapping database has not been admitted');
                 const context = this.context(scope, true, this.#registry.admissionDeadline, this.#registry.admissionSignal);
-                await this.store(scope, collection).inspectMapping(context);
+                const table = await this.store(scope, collection).inspectMapping(context);
                 this.live();
+                if (!table) continue;
+                if (tables.some(prior => this.possiblySameTableSource(scope, prior.scope) && prior.actual === table.actual && prior.key !== table.key)) {
+                    throw createError('MAPPING_INVALID', 'MySQL aliases declare different identities for the same physical table');
+                }
+                tables.push({ scope, ...table });
             }
             this.#registry.commitAdmission();
         });
@@ -295,7 +320,8 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
                     findOne: async (query: Readonly<Record<string, unknown>> = {}, input?: unknown) => {
                         try {
                             this.live();
-                            validateQuery(query);
+                            const mapping = scope.mapping(collection);
+                            validateQuery(query, mapping.mode === 'table');
                             const options = this.crudOptions(input);
                             const store = this.store(scope, collection);
                             const snapshot = options.transaction ? this.snapshot(query) : query;

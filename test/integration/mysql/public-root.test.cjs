@@ -73,7 +73,8 @@ async function fixture(t, format, options = {}) {
     madeDatabase = true;
     await oracle.query('CREATE USER ' + account + " IDENTIFIED BY ''");
     madeUser = true;
-    await oracle.query('GRANT SELECT, INSERT, UPDATE ON ' + quote(database) + '.* TO ' + account);
+    const privileges = options.readonlyPrivileges ? 'SELECT' : 'SELECT, INSERT, UPDATE';
+    if (!options.tableOnlyPrivileges) await oracle.query('GRANT ' + privileges + ' ON ' + quote(database) + '.* TO ' + account);
     await oracle.query('GRANT SELECT ON performance_schema.* TO ' + account);
     await oracle.query('GRANT SELECT ON mysql.func TO ' + account);
 
@@ -154,6 +155,212 @@ async function fixture(t, format, options = {}) {
 }
 
 for (const format of formats) {
+    test(format + ' existing InnoDB table proves identity, bound native values and same-lease settlement', async t => {
+        const f = await fixture(t, format, { empty: true }), table = quote(f.database) + '.catalog_items';
+        const tenant = quote('$tenant');
+        await oracle.query(`CREATE TABLE ${table} (${tenant} varchar(20) NOT NULL, sku int unsigned NOT NULL, quantity bigint unsigned NOT NULL,
+            note varchar(20), payload varbinary(32), PRIMARY KEY (${tenant},sku)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin`);
+        const mapping = { mode: 'table', table: 'catalog_items', key: { columns: ['$tenant', 'sku'], kind: 'compound', codecs: ['string', 'number'] }, fields: {
+            quantity: { column: 'quantity', type: 'bigint', nullable: false }, 'note.short': { column: 'note', type: 'string' }, payload: { column: 'payload', type: 'binary' },
+        } };
+        const bootstrap = f.root();
+        await bootstrap.connect(); await bootstrap.close();
+        const native = await f.native();
+        const root = f.root({ source: { connection: native }, databases: { other: { source: { connection: native } } }, mappings: {
+            '["app","items"]': mapping, '["other","rows"]': mapping,
+        } });
+        const access = await root.connect(), items = access.collection('items'), alias = access.db('other').collection('rows');
+        const _id = { sku: 4294967295, $tenant: 'North ' }, binary = Buffer.from([0, 255, 48]);
+        const input = { _id, quantity: 18446744073709551615n, payload: binary };
+        const tx = await root.startSession();
+        try {
+            await tx.start();
+            const inserted = await items.insertOne(input, { session: tx.session });
+            assert.deepEqual(inserted, { acknowledged: true, insertedId: { $tenant: 'North ', sku: 4294967295 } });
+            assert.deepEqual(await alias.findOne({ _id: inserted.insertedId }, { session: tx.session }), { ...input, 'note.short': null });
+            assert.deepEqual(await alias.findOne({ _id, quantity: input.quantity }, { session: tx.session }), { ...input, 'note.short': null });
+            const [[invisible]] = await oracle.query(`SELECT COUNT(*) AS n FROM ${table}`);
+            assert.equal(Number(invisible.n), 0);
+            await tx.abort();
+        } finally { await tx.end(); }
+        assert.deepEqual((await oracle.query(`SELECT ${tenant} FROM ${table}`))[0], []);
+        await root.withTransaction(async active => { await alias.insertOne(input, { session: active.session }); });
+        const [persisted] = await oracle.query(`SELECT ${tenant} AS tenant,sku,CAST(quantity AS CHAR) AS quantity,payload FROM ${table}`);
+        assert.deepEqual(persisted, [{ tenant: 'North ', sku: 4294967295, quantity: '18446744073709551615', payload: binary }]);
+        await oracle.query(`INSERT INTO ${table} (${tenant},sku,quantity,note) VALUES (?,?,?,?)`, ['North', 4294967295, '9007199254740993', 'native']);
+        assert.deepEqual(await items.findOne({ '_id.$tenant': 'North', 'note.short': 'native' }), {
+            _id: { $tenant: 'North', sku: 4294967295 }, quantity: 9007199254740993n, 'note.short': 'native', payload: null,
+        });
+        const mutable = { _id: { $tenant: 'Snapshot', sku: 4 }, quantity: 7n, payload: Buffer.from([16]) };
+        const pendingInsert = items.insertOne(mutable);
+        mutable._id.$tenant = 'Changed'; mutable.quantity = 8n; mutable.payload[0] = 32;
+        const savedKey = { $tenant: 'Snapshot', sku: 4 };
+        assert.deepEqual(await pendingInsert, { acknowledged: true, insertedId: savedKey });
+        const query = { _id: { ...savedKey } }, pendingFind = alias.findOne(query);
+        query._id.$tenant = 'Changed';
+        assert.deepEqual(await pendingFind, { _id: savedKey, quantity: 7n, 'note.short': null, payload: Buffer.from([16]) });
+        await assert.rejects(items.findOne({ unmatched: 'value', $unknown: 1 }), { code: 'SQL_POLICY_UNRESOLVED' });
+        assert.deepEqual((await oracle.query(`SELECT ${tenant} AS tenant,CAST(quantity AS CHAR) AS quantity,payload FROM ${table} WHERE sku=4`))[0],
+            [{ tenant: 'Snapshot', quantity: '7', payload: Buffer.from([16]) }]);
+        await assert.rejects(items.insertOne({ ...input, quantity: 18446744073709551616n }), error => error.code === 'VALUE_ENCODE_FAILED'
+            && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        await oracle.query(`RENAME TABLE ${table} TO ${quote(f.database)}.old_catalog_items`);
+        await oracle.query(`CREATE TABLE ${table} LIKE ${quote(f.database)}.old_catalog_items`);
+        await assert.rejects(items.findOne({ _id }), { code: 'MAPPING_STALE' });
+        await assert.rejects(items.insertOne(input), { code: 'MAPPING_STALE' });
+        assert.deepEqual((await oracle.query(`SELECT ${tenant} FROM ${table}`))[0], []);
+        assert.deepEqual((await f.tableNames()).sort(), ['catalog_items', 'old_catalog_items']);
+        await root.close();
+        assert.deepEqual((await native.query('SELECT 41 AS n'))[0], [{ n: 41 }]);
+    });
+
+    test(format + ' existing MySQL table admits only proved keys and rejects newly visible trigger effects', async t => {
+        const f = await fixture(t, format, { empty: true }), table = quote(f.database) + '.plain_items', audit = quote(f.database) + '.audit_items';
+        await oracle.query(`CREATE TABLE ${table} (id int NOT NULL, candidate int, value int NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+        await oracle.query(`CREATE TABLE ${audit} (id int NOT NULL) ENGINE=InnoDB`);
+        const mapping = { mode: 'table', table: 'plain_items', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] } };
+        const config = declaration => ({ mappings: { '["app","items"]': declaration } });
+        const invalid = f.root(config({ ...mapping, key: { ...mapping.key, columns: ['candidate'] } }));
+        await assert.rejects(invalid.connect(), error => error.code === 'MAPPING_INVALID' && error.details.reason === 'TABLE_KEY_NOT_PROVED');
+        const root = f.root(config(mapping)), items = (await root.connect()).collection('items');
+        assert.deepEqual(await items.insertOne({ _id: 1, value: 8 }), { acknowledged: true, insertedId: 1 });
+        await oracle.query(`CREATE TRIGGER ${quote(f.database)}.record_insert AFTER INSERT ON ${table} FOR EACH ROW INSERT INTO ${audit} VALUES (NEW.id)`);
+        await assert.rejects(items.insertOne({ _id: 2, value: 9 }), error => ['MAPPING_INVALID', 'MAPPING_STALE'].includes(error.code)
+            && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        const reopened = f.root(config(mapping));
+        await assert.rejects(reopened.connect(), error => error.code === 'MAPPING_INVALID' && error.details.reason === 'MYSQL_METADATA_TRIGGER_PRESENT');
+        assert.deepEqual((await oracle.query(`SELECT id,candidate,value FROM ${table}`))[0], [{ id: 1, candidate: null, value: 8 }]);
+        assert.deepEqual((await oracle.query(`SELECT id FROM ${audit}`))[0], []);
+    });
+
+    test(format + ' MySQL table aliases preserve one identity and check native write privileges', async t => {
+        const f = await fixture(t, format, { empty: true, readonlyPrivileges: true });
+        const table = quote(f.database) + '.alias_items', account = "'" + f.endpoint.user + "'@'127.0.0.1'";
+        await oracle.query(`CREATE TABLE ${table} (id int NOT NULL PRIMARY KEY, alt int NOT NULL UNIQUE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+        const mapping = { mode: 'table', table: 'alias_items', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] } };
+        const settings = declaration => ({ mappings: { '["app","items"]': declaration } });
+        await assert.rejects(f.root(settings(mapping)).connect(), error => error.code === 'MAPPING_INVALID' && /permissions/.test(error.message));
+        const readonly = f.root(settings({ ...mapping, writable: false }));
+        assert.equal(await (await readonly.connect()).collection('items').findOne({ _id: 1 }), null);
+        await readonly.close();
+        await oracle.query(`GRANT INSERT ON ${table} TO ${account}`);
+        const alternate = f.root(settings({ ...mapping, key: { ...mapping.key, columns: ['alt'] } }));
+        await assert.rejects(alternate.connect(), error => error.code === 'MAPPING_INVALID' && error.details.reason === 'TABLE_KEY_NOT_PROVED');
+        const alias = connection => ({ source: { connection }, databases: { other: { source: { connection } } } });
+        const conflicting = f.root({ ...alias(await f.native()), mappings: {
+            '["app","items"]': mapping, '["other","view"]': { ...mapping, key: { ...mapping.key, codecs: ['bigint'] } },
+        } });
+        await assert.rejects(conflicting.connect(), { code: 'MAPPING_INVALID', message: 'MySQL aliases declare different identities for the same physical table' });
+        await conflicting.close();
+        const strict = f.root({ ...alias(await f.native()), mappings: { '["app","items"]': mapping, '["other","strict"]': mapping } }, {
+            writePathPolicy: { namespaces: { 'other.strict': 'model-only' } },
+        });
+        const items = (await strict.connect()).collection('items');
+        await assert.rejects(items.insertOne({ _id: 2, alt: 10 }), error => error.code === 'INVALID_OPERATION'
+            && error.details[0].reason === 'WRITE_PATH_POLICY' && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        await strict.close();
+        const separate = f.root({ databases: { other: { source: { endpoint: f.endpoint } } }, mappings: {
+            '["app","items"]': mapping, '["other","strict"]': mapping,
+        } }, { writePathPolicy: { namespaces: { 'other.strict': 'model-only' } } });
+        const separateItems = (await separate.connect()).collection('items');
+        await assert.rejects(separateItems.insertOne({ _id: 2, alt: 10 }), error => error.code === 'INVALID_OPERATION'
+            && error.details[0].reason === 'WRITE_PATH_POLICY' && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        await separate.close();
+        const root = f.root(settings(mapping)), ordinary = (await root.connect()).collection('items');
+        await oracle.query(`REVOKE INSERT ON ${table} FROM ${account}`);
+        await assert.rejects(ordinary.insertOne({ _id: 3, alt: 11 }), error => error.code === 'MAPPING_STALE'
+            && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        assert.deepEqual((await oracle.query(`SELECT id FROM ${table}`))[0], []);
+    });
+
+    test(format + ' MySQL table admission charges unmapped metadata rows and observes uniqueness settings', async t => {
+        const f = await fixture(t, format, { empty: true }), table = quote(f.database) + '.budget_items';
+        const columns = Array.from({ length: 40 }, (_, index) => `extra${index} int`).join(',');
+        await oracle.query(`CREATE TABLE ${table} (id bigint PRIMARY KEY, ${columns}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+        const mapping = { mode: 'table', table: 'budget_items', key: { columns: ['id'], kind: 'scalar', codecs: ['bigint'] }, fields: {} };
+        const settings = { mappings: { '["app","items"]': mapping } };
+        for (const maxRows of [24, 65]) {
+            const tight = f.root({ ...settings, execution: { maxRows } });
+            await assert.rejects(tight.connect(), error => error.code === 'RESOURCE_LIMIT' && error.details.resource === 'metadata'
+                && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        }
+        const narrow = f.root({ mappings: { '["app","items"]': { ...mapping, key: { ...mapping.key, codecs: ['number'] } } } });
+        await assert.rejects(narrow.connect(), error => error.code === 'MAPPING_INVALID' && error.details.reason === 'TABLE_KEY_NOT_PROVED');
+        const [[{ checks }]] = await oracle.query('SELECT @@global.unique_checks AS checks');
+        assert.equal(Number(checks), 1);
+        try {
+            await oracle.query('SET GLOBAL unique_checks=0');
+            const unproved = f.root(settings);
+            await assert.rejects(unproved.connect(), error => error.code === 'MAPPING_INVALID' && /uniqueness checks/.test(error.message));
+        } finally { await oracle.query('SET GLOBAL unique_checks=1'); }
+        const [[{ mode }]] = await oracle.query('SELECT @@global.sql_mode AS mode');
+        try {
+            await oracle.query('SET GLOBAL sql_mode=?', ['NO_BACKSLASH_ESCAPES']);
+            const unproved = f.root(settings);
+            await assert.rejects(unproved.connect(), error => error.code === 'MAPPING_INVALID' && /parser profile/.test(error.message));
+        } finally { await oracle.query('SET GLOBAL sql_mode=?', [mode]); }
+        const root = f.root(settings);
+        const items = (await root.connect()).collection('items');
+        assert.deepEqual(await items.insertOne({ _id: 9223372036854775807n }), { acknowledged: true, insertedId: 9223372036854775807n });
+        assert.deepEqual((await oracle.query(`SELECT CAST(id AS CHAR) AS id FROM ${table}`))[0], [{ id: '9223372036854775807' }]);
+    });
+
+    test(format + ' MySQL mapped ACL changes before dispatch and native readback preserve the actual outcome', async t => {
+        const f = await fixture(t, format, { empty: true, tableOnlyPrivileges: true });
+        const table = quote(f.database) + '.permission_race', account = "'" + f.endpoint.user + "'@'127.0.0.1'";
+        await oracle.query(`CREATE TABLE ${table} (id int NOT NULL PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+        await oracle.query(`GRANT SELECT,INSERT ON ${table} TO ${account}`);
+        const mapping = { mode: 'table', table: 'permission_race', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] } };
+        const settings = { mappings: { '["app","items"]': mapping } };
+        const former = f.root(settings), formerlyReadable = (await former.connect()).collection('items');
+        await oracle.query(`REVOKE SELECT ON ${table} FROM ${account}`);
+        await assert.rejects(formerlyReadable.findOne({ _id: 15 }), error => error.code === 'MAPPING_STALE'
+            && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        await former.close();
+        await oracle.query(`GRANT SELECT ON ${table} TO ${account}`);
+        const beforeDispatch = f.root(settings), ready = (await beforeDispatch.connect()).collection('items');
+        const observerLock = await mysql.createConnection(input.endpoint);
+        let observing;
+        try {
+            await observerLock.beginTransaction();
+            await observerLock.query('SELECT name FROM mysql.func WHERE name=? FOR UPDATE', ['__msq_mysql_document_v1']);
+            observing = ready.insertOne({ _id: 16 }).then(value => ({ value }), error => ({ error }));
+            await f.waitForRowLock();
+            await oracle.query(`REVOKE SELECT ON ${table} FROM ${account}`);
+        } finally {
+            await observerLock.rollback();
+            await observerLock.end();
+        }
+        const { error: preDispatchError } = await observing;
+        assert.equal(preDispatchError?.code, 'MAPPING_STALE');
+        assert.equal(preDispatchError.details.reason, 'MYSQL_MAPPED_PERMISSION_CHANGED');
+        assert.equal(preDispatchError.context.phase, 'validate');
+        assert.equal(preDispatchError.context.outcome, 'not-started');
+        assert.ok([1142, 1143].includes(preDispatchError.context.nativeCode));
+        assert.deepEqual((await oracle.query(`SELECT id FROM ${table}`))[0], []);
+        await beforeDispatch.close();
+        await oracle.query(`GRANT SELECT ON ${table} TO ${account}`);
+        const root = f.root(settings);
+        const items = (await root.connect()).collection('items'), blocker = await mysql.createConnection(input.endpoint);
+        let pending;
+        try {
+            await blocker.beginTransaction();
+            await blocker.query(`INSERT INTO ${table} (id) VALUES (17)`);
+            pending = items.insertOne({ _id: 17 }).then(value => ({ value }), error => ({ error }));
+            await f.waitForRowLock();
+            await oracle.query(`REVOKE SELECT ON ${table} FROM ${account}`);
+        } finally {
+            await blocker.rollback();
+            await blocker.end();
+        }
+        const { error } = await pending;
+        assert.equal(error.code, 'MAPPING_STALE');
+        assert.equal(error.details.reason, 'MYSQL_MAPPED_PERMISSION_CHANGED');
+        assert.equal(error.context.phase, 'execute');
+        assert.equal(error.context.outcome, 'rolled-back');
+        assert.deepEqual((await oracle.query(`SELECT id FROM ${table}`))[0], []);
+    });
+
     test(format + ' default MySQL entry: public.document-roundtrip', async t => {
         const collection = 'w10_public_items';
         const f = await fixture(t, format, { collection });

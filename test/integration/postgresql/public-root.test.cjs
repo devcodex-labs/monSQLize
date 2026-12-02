@@ -167,6 +167,25 @@ for (const format of ['cjs', 'esm']) {
         assert.equal((await oracle.query(`SELECT is_called FROM ${sequence}`)).rows[0].is_called, false);
     });
 
+    test(format + ' PostgreSQL table orders by a physical key that shares a decoder result name', async t => {
+        const f = await fixture(t, format), table = `${f.schema}.encode_items`;
+        await oracle.query(`CREATE TABLE ${table} (encode integer NOT NULL, "$shard" bigint NOT NULL, payload bytea NOT NULL, label text, PRIMARY KEY (encode,"$shard"))`);
+        await oracle.query(`GRANT SELECT,INSERT ON ${table} TO ${role}`);
+        const mapping = { mode: 'table', table: 'encode_items', key: { columns: ['encode', '$shard'], kind: 'compound', codecs: ['number', 'bigint'] },
+            fields: { payload: { column: 'payload', type: 'binary' }, 'label.short': { column: 'label', type: 'string' } } };
+        const narrow = f.root({ mappings: { '["shop","rows"]': { ...mapping, key: { ...mapping.key, codecs: ['number', 'number'] } } } });
+        await assert.rejects(narrow.connect(), error => error.code === 'MAPPING_INVALID' && error.details.reason === 'TABLE_KEY_NOT_PROVED');
+        const root = f.root({ mappings: { '["shop","rows"]': mapping } });
+        const rows = (await root.connect()).collection('rows');
+        await rows.insertOne({ _id: { encode: 7, $shard: 1n }, payload: Buffer.from([0]) });
+        const row = { _id: { encode: 5, $shard: 9223372036854775807n }, payload: Buffer.from([255]), 'label.short': 'physical order' };
+        const inserted = await rows.insertOne(row);
+        assert.deepEqual(await rows.findOne(), row);
+        assert.deepEqual(await rows.findOne({ _id: inserted.insertedId }), row);
+        assert.deepEqual(await rows.findOne({ 'label.short': 'physical order' }), row);
+        await assert.rejects(rows.findOne({ unmatched: 'value', $unknown: 1 }), { code: 'SQL_POLICY_UNRESOLVED' });
+    });
+
     test(format + ' existing PostgreSQL table verifies non-null keys and native write permission before dispatch', async t => {
         const f = await fixture(t, format), table = `${f.schema}.permission_items`;
         await oracle.query(`CREATE TABLE ${table} (id integer UNIQUE, label text NOT NULL)`);

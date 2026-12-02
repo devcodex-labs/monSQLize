@@ -1,6 +1,4 @@
 import { createError } from '../../core/errors';
-import { decodeLogicalValue } from '../../core/runtime/value-codec';
-import { snapshotLogicalEquality } from '../../core/query/logical-equality';
 import { physicalBytes } from './catalog';
 import type { PostgreSQLTableColumn, PostgreSQLTableLayout } from './table-mapping';
 
@@ -67,7 +65,7 @@ function keyValues(layout: PostgreSQLTableLayout, id: unknown): unknown[] {
 }
 
 export function postgreSQLTableInsert(layout: PostgreSQLTableLayout, input: Record<string, unknown>): ReadonlyMap<string, unknown> {
-    const key = keyValues(layout, input._id);
+    const key = keyValues(layout, has(input, '_id') ? input._id : undefined);
     const values = new Map(layout.keys.map((column, i) => [column.column, key[i]]));
     for (const [name, value] of Object.entries(input)) {
         if (name === '_id') continue;
@@ -81,29 +79,36 @@ export function postgreSQLTableInsert(layout: PostgreSQLTableLayout, input: Reco
 
 export function postgreSQLTablePredicates(layout: PostgreSQLTableLayout, query: Readonly<Record<string, unknown>>): ReadonlyMap<string, unknown> | undefined {
     const values = new Map<string, unknown>();
+    let possible = true;
     const put = (column: PostgreSQLTableColumn, value: unknown): boolean => {
         if (values.has(column.column)) return values.get(column.column) === value;
         values.set(column.column, value);
         return true;
     };
-    for (const { path, encoded } of snapshotLogicalEquality(query)) {
-        const expected = decodeLogicalValue(encoded);
-        const [name, component] = path;
-        if (name === '_id' && path.length === 1) {
+    for (const [name, expected] of Object.entries(query)) {
+        const operatorValue = expected && typeof expected === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(expected))
+            && Object.keys(expected).some(key => key.startsWith('$'));
+        if (name === '_id' && (layout.keys.length > 1 || !operatorValue)) {
             const keys = keyValues(layout, expected);
-            if (!layout.keys.every((column, index) => put(column, keys[index]))) return undefined;
+            if (!layout.keys.every((column, index) => put(column, keys[index]))) possible = false;
             continue;
         }
-        const compound = name === '_id' && layout.keys.length > 1 && path.length === 2;
-        const column = compound ? layout.keys.find(key => key.column === component) : layout.fields.get(name);
-        if (column && !compound && path.length !== 1) throw createError('SQL_POLICY_UNRESOLVED', 'Nested table equality has no qualified PostgreSQL producer');
+        const literal = layout.fields.get(name), path = name.split('.');
+        const component = !literal && path[0] === '_id' && layout.keys.length > 1 && path.length === 2
+            ? layout.keys.find(key => key.column === path[1]) : undefined;
+        if (operatorValue || !literal && !component && path.some(part => part.startsWith('$'))) {
+            throw createError('SQL_POLICY_UNRESOLVED', 'PostgreSQL table query operator compilation is pending');
+        }
+        const column = literal ?? component ?? layout.fields.get(path[0]);
+        if (column && !literal && !component && path.length !== 1) throw createError('SQL_POLICY_UNRESOLVED', 'Nested table equality has no qualified PostgreSQL producer');
         if (!column || expected === undefined || expected === null && !column.nullable) {
             if (!column && expected === undefined) continue;
-            return undefined;
+            possible = false;
+            continue;
         }
-        if (!put(column, convert(column, expected, false))) return undefined;
+        if (!put(column, convert(column, expected, false))) possible = false;
     }
-    return values;
+    return possible ? values : undefined;
 }
 
 export function postgreSQLTableDocument(layout: PostgreSQLTableLayout, row: readonly unknown[]): Record<string, unknown> {

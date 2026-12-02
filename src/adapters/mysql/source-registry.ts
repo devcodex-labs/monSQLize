@@ -26,6 +26,7 @@ export interface MySQLCatalogPreparation {
 export type MySQLCatalogPreparer<Authority extends object>=(input:MySQLCatalogPreparation)=>Promise<{readonly source:SqlSourcePort;readonly authority:Authority}>;
 export interface MySQLDatabaseScope<Authority extends object> {
     readonly database:string;readonly mappingContext:string;readonly owner:MySQLResourceOwner;readonly source:SqlSourcePort;readonly authority:Authority;
+    readonly observedServerUUID:string;
     readonly readonly:boolean;readonly limits:Readonly<{maxRows:number;maxBytes:number}>;mapping(collection:string):ServerMapping;
 }
 interface Declaration {name?:string;readonly source:MySQLSource}
@@ -126,7 +127,7 @@ export class MySQLSourceRegistry<Authority extends object> {
                 const definitions=Object.entries(this.#config.mappings??{}).filter(([key])=>JSON.parse(key)[0]===database);
                 // This is a logical mapping label, never a proof of physical sharing.
                 const mappingContext=createHash('sha256').update(JSON.stringify(['mysql-logical-context-v1',lease.identity.serverUUID,lease.identity.database,database,definitions])).digest('hex');
-                this.#scopes.set(database,Object.freeze({database,mappingContext,owner,source:prepared.source,authority:prepared.authority,readonly:this.#config.readonly??false,limits,
+                this.#scopes.set(database,Object.freeze({database,mappingContext,owner,source:prepared.source,authority:prepared.authority,observedServerUUID:lease.identity.serverUUID,readonly:this.#config.readonly??false,limits,
                     mapping:(collection:string)=>this.#config.mappings?.[JSON.stringify([database,collection])]??{mode:'document',table:collection}}));
             }
             if(group.aliases.includes(first))this.#default=first.name??lease.identity.database;
