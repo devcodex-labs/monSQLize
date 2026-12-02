@@ -6,6 +6,7 @@ import {lexSql} from '../../core/query/sql-lex';
  * This is a schema comparison, never an object identity or SQL authorization. */
 export interface CurrentMySQLDefinition {
  readonly ddl:string;
+ readonly physicalName:string;
  readonly engine:string;
  readonly signature:string;
 }
@@ -39,5 +40,15 @@ export function currentMySQLDefinition(ddl:unknown,serverVersion:number,maxBytes
   signature.push(token.kind+'\0'+token.raw);
  }
  if(depth!==0||!closed||!engine)throw createError('MAPPING_INVALID','MySQL current engine or complete schema is unavailable');
- return Object.freeze({ddl,engine,signature:createHash('sha256').update(signature.join('\0')).digest('hex')});
+ const physicalName=tokens[2]!.raw.slice(1,-1).replace(/``/g,'`');
+ return Object.freeze({ddl,physicalName,engine,signature:createHash('sha256').update(signature.join('\0')).digest('hex')});
+}
+
+/** Storage shape only; the current BASE witness separately pins identity. */
+export function mySQLStorageShape(ddl:string):string {
+ const lex=lexSql(ddl,{backend:'mysql',serverVersion:80400,characterSet:'utf8mb4',ansiQuotes:false,noBackslashEscapes:false});
+ if(lex.issues.length)throw createError('MAPPING_INVALID','MySQL storage definition cannot be compared');
+ const tokens=lex.tokens.filter(token=>token.channel==='code'),opening=tokens.findIndex(token=>token.raw==='(');
+ if(opening<3||tokens[0]?.raw.toUpperCase()!=='CREATE'||tokens[1]?.raw.toUpperCase()!=='TABLE')throw createError('MAPPING_INVALID','MySQL storage shape requires a TABLE declaration');
+ return tokens.slice(opening).map(token=>token.kind==='word'?token.raw.toUpperCase():token.raw).join('\0');
 }

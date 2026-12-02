@@ -7,7 +7,8 @@
 #include "mysql-udf-types.h"
 #include "mysql-observer-layout.h"
 
-/* Exact-build effects observer, limited to two fixed metadata tables. It reads no
+/* Exact-build effects observers. The original entry retains its fixed domain.
+ * The separate document entry accepts only nonreserved BASE names. It reads no
  * trigger body, invokes no C++ method, and never caches a TABLE across calls. */
 typedef void *(__cdecl *current_thread_fn)(void);
 static INIT_ONCE image_once=INIT_ONCE_STATIC_INIT;
@@ -59,12 +60,12 @@ __declspec(dllexport) bool __cdecl __msq_mysql_guard_v1_init(UDF_INIT *init,UDF_
     if(args->arg_count!=2||args->arg_type[0]!=STRING_RESULT||args->arg_type[1]!=STRING_RESULT){strcpy(message,"Observer requires database and fixed-table strings");return true;}
     init->maybe_null=false;init->const_item=false;init->decimals=0;init->max_length=20;init->ptr=NULL;return false;
 }
-__declspec(dllexport) long long __cdecl __msq_mysql_guard_v1(UDF_INIT *init,UDF_ARGS *args,unsigned char *is_null,unsigned char *error) {
-    (void)init;*is_null=0;*error=0;
-    if(!image_valid||!current_thread||args->arg_count!=2||!args->args[0]||!args->args[1]||!args->lengths[0]||args->lengths[0]>256||!args->lengths[1]||args->lengths[1]>64)return -1;
+static long long observe_open_table(UDF_ARGS *args,int document) {
+    if(!image_valid||!current_thread||args->arg_count!=2||!args->args[0]||!args->args[1]||!args->lengths[0]||args->lengths[0]>256||!args->lengths[1]||args->lengths[1]>(document?256:64))return -1;
     const char *database=args->args[0],*name=args->args[1];size_t db_length=args->lengths[0],name_length=args->lengths[1];
     const char *catalog="__msq_scope_catalog",*counter="__msq_row_counters";
-    if(!((name_length==strlen(catalog)&&memcmp(name,catalog,name_length)==0)||(name_length==strlen(counter)&&memcmp(name,counter,name_length)==0)))return -1;
+    if(document){if(name_length>=6&&_strnicmp(name,"__msq_",6)==0)return -1;}
+    else if(!((name_length==strlen(catalog)&&memcmp(name,catalog,name_length)==0)||(name_length==strlen(counter)&&memcmp(name,counter,name_length)==0)))return -1;
     void *thd=current_thread();if(!readable(thd,MSQ_THD_SIZE)||u32_at(thd,MSQ_THD_IN_SUB_STMT)||u32_at(thd,MSQ_THD_LOCKED_TABLES)||u32_at(thd,MSQ_THD_OPEN_STATE_FLAGS))return -1;
     void *table=pointer_at(thd,MSQ_THD_OPEN_TABLES),*seen[64];size_t visited=0,matches=0;long long result=-1;
     while(table){
@@ -79,6 +80,22 @@ __declspec(dllexport) long long __cdecl __msq_mysql_guard_v1(UDF_INIT *init,UDF_
     }
     return matches==1?result:-1;
 }
+__declspec(dllexport) long long __cdecl __msq_mysql_guard_v1(UDF_INIT *init,UDF_ARGS *args,unsigned char *is_null,unsigned char *error) {
+    (void)init;*is_null=0;*error=0;return observe_open_table(args,0);
+}
 __declspec(dllexport) void __cdecl __msq_mysql_guard_v1_deinit(UDF_INIT *init) {(void)init;}
 
 #include "directory.inc"
+
+/* A separate entry point preserves the fixed-table observer's closed domain.
+ * This fact alone does not authorize a document, mapping or SQL statement. */
+__declspec(dllexport) bool __cdecl __msq_mysql_document_v1_init(UDF_INIT *init,UDF_ARGS *args,char *message) {
+    return __msq_mysql_guard_v1_init(init,args,message);
+}
+__declspec(dllexport) long long __cdecl __msq_mysql_document_v1(UDF_INIT *init,UDF_ARGS *args,unsigned char *is_null,unsigned char *error) {
+    (void)init;*is_null=0;*error=0;
+    void *thd=current_thread?current_thread():NULL;
+    if(!readable(thd,MSQ_THD_SIZE)||!(u32_at(thd,MSQ_DIRECTORY_THD_SERVER_STATUS)&1))return -1;
+    return observe_open_table(args,1);
+}
+__declspec(dllexport) void __cdecl __msq_mysql_document_v1_deinit(UDF_INIT *init) {(void)init;}

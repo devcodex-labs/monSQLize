@@ -29,9 +29,19 @@ function rows(value:any):Record<string,unknown>[] {if(!Array.isArray(value)||!Ar
  * The UDF/cache source must be observable. No weaker fallback is permitted. */
 export async function assertMySQLCurrentMetadataEffects(owner:MySQLResourceOwner,source:SqlSourcePort,context:SqlExecutionContext,unit:SqlUnitOfWork,
     database:string,table:'__msq_scope_catalog'|'__msq_row_counters',budget:MySQLMetadataBudget):Promise<void>{
+    return assertCurrentEffects(owner,source,context,unit,database,table,budget,false);
+}
+/** Used only after authentic registration and current exact BASE shape proof.
+ * Incoming-FK guards for future update/delete are separate obligations. */
+export async function assertMySQLCurrentDocumentEffects(owner:MySQLResourceOwner,source:SqlSourcePort,context:SqlExecutionContext,unit:SqlUnitOfWork,
+    database:string,table:string,budget:MySQLMetadataBudget):Promise<void>{
+    return assertCurrentEffects(owner,source,context,unit,database,table,budget,true);
+}
+async function assertCurrentEffects(owner:MySQLResourceOwner,source:SqlSourcePort,context:SqlExecutionContext,unit:SqlUnitOfWork,
+    database:string,table:string,budget:MySQLMetadataBudget,document:boolean):Promise<void>{
     assertMySQLSource(owner,source);
     if(source.source.namespace!==database)throw failure(context,'MYSQL_EFFECTS_SOURCE_MISMATCH');
-    if(table!=='__msq_scope_catalog'&&table!=='__msq_row_counters')throw failure(context,'MYSQL_EFFECTS_TARGET_UNSUPPORTED');
+    if(document?/^__msq_/i.test(table):table!=='__msq_scope_catalog'&&table!=='__msq_row_counters')throw failure(context,'MYSQL_EFFECTS_TARGET_UNSUPPORTED');
     budget.bytes(4096);budget.rows(3);
     await executeSqlUnit(source,unit,context,metadataExecution(owner,context,async lease=>{
         try{
@@ -41,9 +51,9 @@ export async function assertMySQLCurrentMetadataEffects(owner:MySQLResourceOwner
             // P_S reads actual udf_hash, rather than trusting persistent rows.
             // Its native all-UDF materialization is a separate budget axis;
             // LIMIT bounds this response, not that internal server work.
-            await lockMySQLNativeObserver(lease,context,'effects');
-            const column=table==='__msq_scope_catalog'?'format':'object_generation';
-            const query='SELECT '+functionName+'(CONVERT(? USING utf8mb4),CONVERT(? USING utf8mb4)) AS proof,actual.'+quoteIdentifier(column)+' AS unused FROM (SELECT 1) AS seed LEFT JOIN '+quoteIdentifier(database)+'.'+quoteIdentifier(table)+' AS actual ON FALSE';
+            await lockMySQLNativeObserver(lease,context,document?'document':'effects');
+            const column=document?'row_key':table==='__msq_scope_catalog'?'format':'object_generation';
+            const query='SELECT '+(document?'__msq_mysql_document_v1':functionName)+'(CONVERT(? USING utf8mb4),CONVERT(? USING utf8mb4)) AS proof,actual.'+quoteIdentifier(column)+' AS unused FROM (SELECT 1) AS seed LEFT JOIN '+quoteIdentifier(database)+'.'+quoteIdentifier(table)+' AS actual ON FALSE';
             // Always a fresh COM_QUERY after the registration fence. Do not
             // replace with a prepared/execute cache or a schema-qualified call.
             const observed=rows(await lease.query(query,[database,table],binding(2)));

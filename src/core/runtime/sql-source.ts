@@ -12,7 +12,7 @@ const unitAuthorities = new WeakMap<SqlUnitOfWork, {
     readonly execute: (context: ExecutionContext, statement: SqlExecution) => Promise<SqlDriverResult>;
     readonly invalidate: () => void;
 }>();
-interface SqlUnitReturnEvidence { readonly rollback: 'confirmed' | 'not-attempted' | 'unknown'; }
+interface SqlUnitReturnEvidence { readonly rollback: 'confirmed' | 'not-attempted' | 'unknown';readonly commit:'confirmed'|'unconfirmed'; }
 const returnHooks = new WeakMap<SqlUnitOfWork, Array<(evidence: SqlUnitReturnEvidence) => void>>();
 const returningUnits = new WeakSet<SqlUnitOfWork>();
 const cleanupContexts = new WeakMap<SqlUnitOfWork, {readonly context: () => ExecutionContext}>();
@@ -34,7 +34,8 @@ export function assertSqlUnit(source: SqlSourcePort, unit: SqlUnitOfWork): void 
 }
 
 /** Adapter-local restoration must finish before another unit can be admitted.
- * Hooks are synchronous, private, and cannot publish transaction settlement. */
+ * Hooks are synchronous and private. They consume only the core's actual
+ * commit/return evidence and cannot manufacture transaction settlement. */
 export function beforeSqlUnitReturn(source: SqlSourcePort, unit: SqlUnitOfWork, callback: (evidence: SqlUnitReturnEvidence) => void): void {
     assertSqlUnit(source, unit);
     if (returningUnits.has(unit)) throw createError('CONNECTION_CLOSED', 'SQL unit is already returning');
@@ -207,6 +208,7 @@ class SqlUnit implements SqlUnitOfWork {
     #tail: Promise<unknown> = Promise.resolve();
     #closing: Promise<void> | undefined;
     #transaction: 'idle' | 'active' | 'unknown' = 'idle';
+    #confirmedCommit=false;
     #connectionUnusable=false;
     #transactionContext: ExecutionContext | undefined;
     #terminal: { kind: 'commit' | 'rollback'; promise: Promise<void> } | undefined;
@@ -305,11 +307,12 @@ class SqlUnit implements SqlUnitOfWork {
             catch (error) {
                 if((error as {[unusableSqlConnection]?:boolean})?.[unusableSqlConnection])this.#connectionUnusable=true;
                 const outcome = (error as MonSQLizeError)?.context?.outcome;
+                if(outcome==='committed')this.#confirmedCommit=true;
                 if (outcome === 'committed' || outcome === 'rolled-back') this.#transaction = 'idle';
                 else if (outcome === 'partial' || outcome === 'not-started') this.#transaction = 'active';
                 throw error;
             }
-            this.#transaction = 'idle';
+            this.#transaction = 'idle';this.#confirmedCommit=true;
         });
     }
 
@@ -334,7 +337,7 @@ class SqlUnit implements SqlUnitOfWork {
                 if (this.#transaction === 'idle' && (error as MonSQLizeError)?.context?.outcome === 'rolled-back') rollback = 'confirmed';
                 failures.push(error);
             }
-            const evidence: SqlUnitReturnEvidence = Object.freeze({rollback});
+            const evidence: SqlUnitReturnEvidence = Object.freeze({rollback,commit:this.#confirmedCommit?'confirmed':'unconfirmed'});
             const hooks = returnHooks.get(this); returnHooks.delete(this);
             for (const hook of hooks ?? []) {
                 try {

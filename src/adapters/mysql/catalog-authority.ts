@@ -18,7 +18,7 @@ export interface MySQLCatalogAuthority {readonly profile:'connection-local-obser
 export interface MySQLCatalogAbsenceObservation {readonly kind:'unresolved-absence'}
 export interface MySQLRegisteredCatalogObservation {readonly kind:'registered';readonly manifest:MySQLCatalogManifest}
 type Observation=MySQLCatalogAbsenceObservation|MySQLRegisteredCatalogObservation;
-interface State {readonly owner:MySQLResourceOwner;readonly source:SqlSourcePort;readonly catalog:MySQLManifestCatalog;readonly limits:MySQLManifestLimits}
+interface State {readonly owner:MySQLResourceOwner;readonly source:SqlSourcePort;readonly catalog:MySQLManifestCatalog;readonly witnesses:MySQLObjectWitnesses;readonly limits:MySQLManifestLimits}
 const authorities=new WeakMap<MySQLCatalogAuthority,State>();
 
 function current(authority:MySQLCatalogAuthority,source:SqlSourcePort,context:SqlExecutionContext):State {
@@ -45,6 +45,14 @@ export async function readMySQLCatalogAuthority(authority:MySQLCatalogAuthority,
     return observe(current(authority,source,context),context,unit);
 }
 
+/** Internal consumer of the existing source's one witness manager. No caller
+ * flags or second manager may manufacture authority. Unit provenance remains
+ * enforced by every real metadata execution below the current observation. */
+export async function accessMySQLCatalogAuthority(authority:MySQLCatalogAuthority,source:SqlSourcePort,context:SqlExecutionContext,unit:SqlUnitOfWork){
+    const state=current(authority,source,context),observation=await observe(state,context,unit);
+    return Object.freeze({observation,catalog:state.catalog,witnesses:state.witnesses});
+}
+
 /** Ordinary-source catalog observer, not the default public host. Its current
  * four-name proof is separate from installation/prefix/routine conflict checks.
  * The registry retains responsibility for
@@ -62,7 +70,7 @@ export async function prepareMySQLCatalog(input:MySQLCatalogPreparation):Promise
     const context:SqlExecutionContext=Object.freeze({...input.control,source:source.source,leaseId:source.leaseId,runtimeId:input.runtimeId,scopeGeneration:input.generation,
         policyFingerprint:'mysql-catalog-admission-v1',projectionFingerprint:'metadata',readOnly:true});
     // Retention above precedes this first catalog await, including failure.
-    const state:State={owner:input.owner,source,catalog,limits:input.limits};
+    const state:State={owner:input.owner,source,catalog,witnesses,limits:input.limits};
     await withMySQLUnit(input.owner,source,context,unit=>observe(state,context,unit));
     authorities.set(authority,state);
     return Object.freeze({source,authority});

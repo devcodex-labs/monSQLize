@@ -2,7 +2,7 @@ import { createError } from '../../core/errors';
 import { snapshotSqlBindings, type SqlBindingLayout, type SqlBindingValue } from '../../core/query/sql-bindings';
 
 export type TemplateKind = 'source-read' | 'probe' | 'document-lock' | 'catalog-read' | 'catalog-lock'
-    | 'aliases-update' | 'counter-update' | 'bucket-read' | 'document-insert' | 'document-page' | 'catalog-page' | 'name-open' | 'held-table-name';
+    | 'aliases-update' | 'counter-update' | 'bucket-read' | 'document-insert' | 'document-page' | 'registered-document-page' | 'catalog-page' | 'name-open' | 'held-table-name';
 
 interface TemplateData {
     readonly text: string;
@@ -106,6 +106,10 @@ export function compileTemplate(kind: TemplateKind, database: string, table: str
             text = `SELECT CAST(row_key AS CHAR) AS row_key,CASE WHEN OCTET_LENGTH(canonical_key)+OCTET_LENGTH(document_payload)<=? THEN canonical_key END AS canonical_key,CASE WHEN OCTET_LENGTH(canonical_key)+OCTET_LENGTH(document_payload)<=? THEN document_payload END AS document_payload,codec_version,schema_generation,OCTET_LENGTH(canonical_key)+OCTET_LENGTH(document_payload) AS row_bytes FROM ${target} WHERE row_key>? ORDER BY row_key LIMIT 1`;
             count = 3;
             break;
+        case 'registered-document-page':
+            text = `SELECT CAST(row_key AS CHAR) AS row_key,CASE WHEN OCTET_LENGTH(canonical_key)+OCTET_LENGTH(document_payload)+8<=? AND ? THEN canonical_key END AS canonical_key,CASE WHEN OCTET_LENGTH(canonical_key)+OCTET_LENGTH(document_payload)+8<=? AND ? THEN document_payload END AS document_payload,codec_version,schema_generation,CAST(OCTET_LENGTH(canonical_key)+OCTET_LENGTH(document_payload)+8 AS CHAR) AS row_bytes FROM ${target} WHERE ? IS NULL OR row_key>? ORDER BY row_key LIMIT 1`;
+            count = 6;
+            break;
         default:
             throw createError('SQL_POLICY_UNRESOLVED', 'Unknown internal MySQL document program');
     }
@@ -116,7 +120,7 @@ export function compileTemplate(kind: TemplateKind, database: string, table: str
     });
     const snapshot = snapshotSqlBindings(values, layout);
     const receipt = Object.freeze({ kind });
-    const business = ['aliases-update', 'counter-update', 'bucket-read', 'document-insert', 'document-page'].includes(kind);
+    const business = ['aliases-update', 'counter-update', 'bucket-read', 'document-insert', 'document-page', 'registered-document-page'].includes(kind);
     templates.set(receipt, Object.freeze({ text, values: snapshot, layout, readonly, business }));
     return receipt;
 }

@@ -26,6 +26,18 @@ function fixture(overrides: Partial<SqlPhysicalOperations> = {}) {
     return { source, calls, context, raw };
 }
 
+test('unit return publishes confirmed commit only after actual physical settlement',async()=>{
+    const entered=barrier(),settled=barrier(),f=fixture({async commit(){entered.release();await settled.promise;}}),unit=await f.source.acquire(f.context);await unit.begin(f.context);let evidence:string|undefined;beforeSqlUnitReturn(f.source,unit,fact=>{evidence=fact.commit;});const committing=unit.commit(f.context);await entered.promise;const returning=unit.release();assert.equal(evidence,undefined);settled.release();await committing;await returning;assert.equal(evidence,'confirmed');
+});
+
+for(const outcome of ['not-started','committed'] as const)test('commit return evidence preserves a delivered '+outcome+' failure',async()=>{
+    const failure=Object.assign(new Error('native commit acknowledgement'),{context:{outcome}}),f=fixture({async commit(){throw failure;}}),unit=await f.source.acquire(f.context);await unit.begin(f.context);let evidence:string|undefined;beforeSqlUnitReturn(f.source,unit,fact=>{evidence=fact.commit;});await assert.rejects(unit.commit(f.context),error=>error===failure);await unit.release();assert.equal(evidence,outcome==='committed'?'confirmed':'unconfirmed');
+});
+
+test('rollback and an uncertain BEGIN never manufacture confirmed commit evidence',async()=>{
+    for(const uncertain of [false,true]){const failure=Object.assign(new Error('uncertain begin'),{context:{outcome:'committed'}}),f=fixture(uncertain?{async begin(){throw failure;}}:{}),unit=await f.source.acquire(f.context);let evidence:string|undefined;beforeSqlUnitReturn(f.source,unit,fact=>{evidence=fact.commit;});if(uncertain)await assert.rejects(unit.begin(f.context),error=>error===failure);else{await unit.begin(f.context);await unit.rollback(f.context);}await unit.release();assert.equal(evidence,'unconfirmed');}
+});
+
 test('private return restoration runs after physical rollback and before the next unit', async () => {
     const f = fixture(), unit = await f.source.acquire(f.context), foreign = fixture(); let restored = false;
     await unit.begin(f.context);

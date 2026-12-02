@@ -1,12 +1,18 @@
-# MySQL fixed metadata observer
+# MySQL managed storage observers
 
 This in-development companion is a native loadable function, not a Node driver,
-general SQL executor or server replacement. Its current domain is the two fixed
-metadata tables `__msq_scope_catalog` and `__msq_row_counters`. A separate
+general SQL executor or server replacement. The original effects entry retains
+its two fixed metadata tables `__msq_scope_catalog` and `__msq_row_counters`. A separate
 `__msq_mysql_catalog_v1` observer covers the existence of those two names plus
 legacy `__msq_source` and `__msq_catalog`, including views. The exact Windows
 x64 MySQL 8.4.13 executable and PDB hashes are recorded in `profiles/`.
-Other builds, platforms and ordinary business-table effects remain unqualified.
+`__msq_mysql_document_v1` separately observes a currently open nonreserved BASE
+table's trigger state in an active transaction. The SDK first verifies actual
+catalog registration, mapping, generation, object witness and exact document
+storage shape. This observer alone is not a SQL or document authorization.
+Current acceptance covers registered document insertion; general business SQL,
+incoming-FK effects for future update/delete, other builds and platforms remain
+unqualified.
 
 Build offline with:
 
@@ -66,6 +72,9 @@ enforce that calling protocol or identify a durable source.
 To update, drain consumers before DROP FUNCTION or DLL replacement; Windows
 may retain mapped DLLs. Drain both observer registrations before replacing an
 older DLL that has no directory entry point, then explicitly recreate them.
+When upgrading to a document-capable DLL, drain all three known registrations;
+leaving any entry registered can retain the mapped Windows library. Inspect
+each actual registration before recreating it; no automatic replacement occurs.
 Installation statements can partially succeed; inspect actual registrations
 after any failure and do not report a rollback of MySQL DDL.
 Keep the old qualified artifact and registration facts
@@ -82,3 +91,12 @@ complete DD objects and perform IO; five nonblocking lock attempts do not imply
 that every internal operation is nonblocking or fully memory-bounded.
 Full resource-budget and public-host
 acceptance remain open. This README does not claim B02 or four-backend completion.
+
+The registered document adapter preserves configured identifier spelling. For
+the qualified mode1 profile it requests folding from the server using
+`LOWER(CONVERT(? USING utf8mb3) COLLATE utf8mb3_general_ci)`, the charset used by
+that exact parser, and compares the selected object's canonical SHOW name.
+Different directory spellings that fold to one table are rejected. Unicode
+BMP names longer than 64 UTF-8 bytes remain valid within MySQL's 64-character
+limit and the host filesystem's path limit. No JavaScript lowercase operation
+or permission-filtered absence establishes physical identity.
