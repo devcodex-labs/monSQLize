@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createError } from '../errors';
 import { combineCleanupFailure } from '../errors/cleanup';
+import { observeSqlCancellation } from './cancellation';
 import type { SqlExecutionContext, SqlSourcePort, SqlUnitOfWork } from './sql-port';
 
 export type SqlSessionState = 'pending' | 'starting' | 'active' | 'closing' | 'committed' | 'aborted' | 'failed' | 'ended';
@@ -10,6 +11,7 @@ interface RecordState {
     state: SqlSessionState; unit?: SqlUnitOfWork; starting?: Promise<void>; tail: Promise<unknown>;
     terminal?: { kind: 'commit' | 'abort' | 'end'; promise: Promise<void> };
     closeRequested: boolean; activeWrites: number; lastTransactionState: 'idle' | 'active' | 'unknown'; workDeadlineMs?: number;
+    startingControl?: AbortController;
 }
 interface LogicalAction { readonly source: SqlSourcePort; readonly unit: SqlUnitOfWork; readonly record: RecordState; live: boolean }
 const logicalActions = new WeakMap<SqlExecutionContext, LogicalAction>();
@@ -77,11 +79,15 @@ export class SqlSessionOwner {
         try { this.admission(startingContext); } catch(error) { return Promise.reject(error); }
         record.workDeadlineMs = startingContext.deadlineMs;
         record.state = 'starting';
+        const control = new AbortController();
+        const stop = observeSqlCancellation(startingContext.signal, () => control.abort());
+        const context = Object.freeze({ ...startingContext, signal: control.signal });
+        record.startingControl = control;
         record.starting = (async () => {
             try {
-                record.unit = await record.source.acquire(startingContext);
+                record.unit = await record.source.acquire(context);
                 if (record.closeRequested || this.#stopping) throw createError('CONNECTION_CLOSED', 'SQL session start was superseded by close');
-                await record.unit.begin(startingContext);
+                await record.unit.begin(context);
                 if (record.closeRequested || this.#stopping) throw createError('CONNECTION_CLOSED', 'SQL session start was superseded by close');
                 record.state = 'active';
             } catch (error) {
@@ -89,7 +95,7 @@ export class SqlSessionOwner {
                 try { await this.release(record); }
                 catch (cleanup) { throw combineCleanupFailure(error, cleanup, 'SQL session start and cleanup failed'); }
                 throw error;
-            }
+            } finally { stop(); record.startingControl = undefined; }
         })(); return record.starting;
     }
     /** Accepted callbacks remain valid after terminal admission closes. */
@@ -136,11 +142,15 @@ export class SqlSessionOwner {
         if (record.state === 'ended' || record.state === 'committed' || record.state === 'aborted') return Promise.resolve();
         if (kind === 'commit' && record.state !== 'active') return Promise.reject(createError('INVALID_OPERATION', 'SQL session is not active'));
         record.closeRequested = true; record.state = 'closing';
+        record.startingControl?.abort();
         const operation = (async () => {
             await record.starting?.catch(() => {}); await record.tail;
             let failure: unknown;
             try {
-                if (kind === 'commit') { await record.unit!.commit(this.cleanupContext(record)); record.state = 'committed'; }
+                if (kind === 'commit') {
+                    await record.unit!.commit({ ...this.cleanupContext(record), commitDeadlineMs: record.workDeadlineMs });
+                    record.state = 'committed';
+                }
                 else if (record.unit?.transactionState === 'active' || record.unit?.transactionState === 'unknown') {
                     await record.unit.rollback(this.cleanupContext(record)); record.state = 'aborted';
                 }
@@ -158,12 +168,14 @@ export class SqlSessionOwner {
         const { signal: _signal, deadlineMs: _deadline, ...context } = record.context; return context;
     }
     private async release(record: RecordState): Promise<void> {
-        if (record.unit) {
-            const unit=record.unit;
-            try { await unit.release(); } finally { record.lastTransactionState=unit.transactionState; }
+        const unit = record.unit;
+        try {
+            if (unit) await unit.release(this.cleanupContext(record));
+        } finally {
+            if (unit) record.lastTransactionState = unit.transactionState;
             record.unit = undefined;
+            this.#live.delete(record);
         }
-        this.#live.delete(record);
     }
     /** Entry must call this BEFORE registry/source.close, so a source cannot
      * release a unit in the middle of a logical callback's non-driver await.

@@ -204,7 +204,7 @@ for (const format of ['cjs', 'esm']) {
             const native = await f.native();
             assert.deepEqual((await native.query("SELECT current_setting('transaction_isolation') AS isolation,current_setting('transaction_read_only') AS readonly")).rows,
                 [{ isolation: 'repeatable read', readonly: 'on' }]);
-            root = f.root(); const access = await root.connect(), tx = await root.startSession();
+            root = f.root(); const access = await root.connect(), tx = await root.startSession({ timeout: 2147483648 });
             try {
                 await tx.start();
                 assert.equal((await access.collection('items').findOne({ _id: 'visible' }, { session: tx.session })).value, 'before');

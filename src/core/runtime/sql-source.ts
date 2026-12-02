@@ -1,6 +1,6 @@
 import { createError } from '../errors';
 import { combineCleanupFailure } from '../errors/cleanup';
-import { observeSqlCancellation as observeCancellation } from './cancellation';
+import { observeSqlCancellation as observeCancellation, scheduleSqlDeadline } from './cancellation';
 import type { SourceBinding } from './ports';
 import type { SqlExecutionContext as ExecutionContext, SqlCompilation, SqlDriverResult, SqlExecution, SqlPhysicalOperations, SqlSourcePort, SqlUnitOfWork } from './sql-port';
 import { randomUUID } from 'node:crypto';
@@ -70,7 +70,7 @@ interface Waiter {
 
 function admissionError(context: ExecutionContext): Error | undefined {
     if (context.signal?.aborted) return createError('OPERATION_CANCELLED', 'SQL admission was cancelled');
-    if (context.deadlineMs !== undefined && context.deadlineMs <= Date.now()) {
+    if ((context.deadlineMs ?? context.commitDeadlineMs ?? Infinity) <= Date.now()) {
         return createError('QUERY_TIMEOUT', 'SQL admission deadline expired');
     }
     return undefined;
@@ -114,7 +114,7 @@ export class SqlSource implements SqlSourcePort {
         const unavailable = admissionError(context);
         if (unavailable) return Promise.reject(unavailable);
         return new Promise((resolve, reject) => {
-            let timer: ReturnType<typeof setTimeout> | undefined;
+            let stopDeadline = () => {};
             let stopObserving = () => {};
             const stopWaiting = (error: unknown) => {
                 const index = this.#waiters.indexOf(waiter);
@@ -125,14 +125,12 @@ export class SqlSource implements SqlSourcePort {
             };
             const cancel = () => stopWaiting(createError('OPERATION_CANCELLED', 'SQL admission was cancelled'));
             const waiter: Waiter = { context, resolve, reject, dispose() {
-                if (timer) clearTimeout(timer);
+                stopDeadline();
                 stopObserving();
             } };
             this.#waiters.push(waiter);
             stopObserving = observeCancellation(context.signal, cancel);
-            if (context.deadlineMs !== undefined) {
-                timer = setTimeout(() => stopWaiting(createError('QUERY_TIMEOUT', 'SQL admission deadline expired')), Math.max(1, context.deadlineMs - Date.now()));
-            }
+            stopDeadline = scheduleSqlDeadline(context.deadlineMs, () => stopWaiting(createError('QUERY_TIMEOUT', 'SQL admission deadline expired')));
             this.#dispatch();
         });
     }
@@ -320,7 +318,7 @@ class SqlUnit implements SqlUnitOfWork {
         return this.#terminate('rollback', context, () => this.#rollbackPhysical(context));
     }
 
-    release(): Promise<void> {
+    release(cleanupContext?: ExecutionContext): Promise<void> {
         if (this.#closing) return this.#closing;
         returningUnits.add(this);
         this.#closing = this.#tail.then(async () => {
@@ -330,7 +328,7 @@ class SqlUnit implements SqlUnitOfWork {
             try {
                 if (this.#transaction === 'active' && this.#transactionContext) {
                     rollback = 'unknown';
-                    await this.#rollbackPhysical(this.#transactionContext);
+                    await this.#rollbackPhysical(cleanupContext ?? this.#transactionContext);
                     rollback = 'confirmed'; reusable = true;
                 }
             } catch (error) {
@@ -405,9 +403,9 @@ class SqlUnit implements SqlUnitOfWork {
         if (unavailable) return Promise.reject(unavailable);
         return new Promise<T>((resolve, reject) => {
             let state: 'queued' | 'running' | 'settled' = 'queued';
-            let timer: ReturnType<typeof setTimeout> | undefined;
+            let stopDeadline = () => {};
             let stopObserving = () => {};
-            const dispose = () => { if (timer) clearTimeout(timer); stopObserving(); };
+            const dispose = () => { stopDeadline(); stopObserving(); };
             const cancelQueued = (error: unknown) => {
                 if (state !== 'queued') return;
                 state = 'settled';
@@ -431,10 +429,8 @@ class SqlUnit implements SqlUnitOfWork {
             if (!cleanup) {
                 stopObserving = observeCancellation(context.signal,
                     () => cancelQueued(createError('OPERATION_CANCELLED', 'Queued SQL operation was cancelled')));
-                if (context.deadlineMs !== undefined) {
-                    timer = setTimeout(() => cancelQueued(createError('QUERY_TIMEOUT', 'Queued SQL operation deadline expired')),
-                        Math.max(1, context.deadlineMs - Date.now()));
-                }
+                stopDeadline = scheduleSqlDeadline(context.deadlineMs ?? context.commitDeadlineMs,
+                    () => cancelQueued(createError('QUERY_TIMEOUT', 'Queued SQL operation deadline expired')));
             }
         });
     }

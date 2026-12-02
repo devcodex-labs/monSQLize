@@ -1,10 +1,12 @@
 'use strict';
 const { dirname, relative, resolve } = require('node:path');
 const groups = Object.freeze({
-    'sql-core': ['src/core/runtime/sql-source', 'src/core/runtime/sql-session', 'src/core/runtime/sql-port', 'src/core/runtime/sql-public-transactions'],
+    'sql-core': ['src/core/runtime/sql-source', 'src/core/runtime/sql-session', 'src/core/runtime/sql-port',
+        'src/core/runtime/sql-public-transactions', 'src/core/runtime/sql-server-transaction-options', 'src/core/runtime/cancellation'],
     'sqlite-runtime': ['src/entry/runtime-sqlite-public', 'src/entry/runtime-sqlite-slice'],
     'postgresql-runtime': ['src/entry/runtime-postgresql-public', 'src/adapters/postgresql/config', 'src/adapters/postgresql/installation-registry', 'src/entry/runtime-administration', 'src/adapters/postgresql/installation-manager'],
     'mysql-runtime': ['src/entry/runtime-mysql-public', 'src/adapters/mysql/config'],
+    'runtime-configuration': ['src/core/runtime/logical-alias', 'src/core/runtime/sql-public-input'],
 });
 
 /** Only explicit authority boundaries are externalized. Backend-private
@@ -14,7 +16,8 @@ function sqlPartitionBoundary(root, format, outfile, ownAsset) {
     const extension = format === 'cjs' ? 'cjs' : 'mjs', targets = new Map();
     for (const [asset, sources] of Object.entries(groups)) {
         if (asset === ownAsset) continue;
-        const destination = resolve(root, `dist/${format}/adapters/${asset}.${extension}`);
+        const target = asset === 'runtime-configuration' ? asset : 'adapters/' + asset;
+        const destination = resolve(root, `dist/${format}/${target}.${extension}`);
         for (const source of sources) targets.set(resolve(root, source), destination);
     }
     return { name: 'sql-partition-boundary', setup(builder) {

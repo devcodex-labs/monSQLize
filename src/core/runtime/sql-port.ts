@@ -2,6 +2,8 @@ import type { ExecutionContext, SourceBinding } from './ports';
 
 export interface SqlExecutionContext extends ExecutionContext {
     readonly leaseId: string;
+    /** Transaction work deadline, consumed before the terminal command is dispatched. */
+    readonly commitDeadlineMs?: number;
 }
 
 /** Adapter attestation that this physical connection cannot safely serve another unit. */
@@ -48,7 +50,7 @@ export interface SqlUnitOfWork {
     begin(context: SqlExecutionContext): Promise<void>;
     commit(context: SqlExecutionContext): Promise<void>;
     rollback(context: SqlExecutionContext): Promise<void>;
-    release(): Promise<void>;
+    release(cleanupContext?: SqlExecutionContext): Promise<void>;
 }
 
 export interface SqlSourcePort {

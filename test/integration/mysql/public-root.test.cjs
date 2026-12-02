@@ -23,6 +23,7 @@ before(async () => {
     const [[identity]] = await oracle.query('SELECT @@server_uuid AS uuid, nonce FROM fixture_identity');
     assert.equal(identity.uuid, input.serverUUID);
     assert.equal(identity.nonce, input.nonce);
+    assert.equal((await oracle.query("SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME='events_transactions_current'"))[0][0].ENABLED, 'YES');
     for (const name of functions) {
         assert.equal((await oracle.query('SELECT name FROM mysql.func WHERE name=?', [name]))[0].length, 0);
         await oracle.query("CREATE FUNCTION " + name + " RETURNS INTEGER SONAME 'monsqlize_mysql_guard_v1.dll'");
@@ -102,14 +103,25 @@ async function fixture(t, format, options = {}) {
             return runtime;
         },
         otherFormat: () => load(format === 'cjs' ? 'esm' : 'cjs'),
-        async native() {
+        async native(track = true) {
             const { tls: _tls, ...driverOptions } = endpoint;
             const native = await mysql.createConnection(driverOptions);
-            natives.push(native);
+            if (track) natives.push(native);
             await native.reset();
             return native;
         },
         async rows() { return (await oracle.query('SELECT document_payload FROM ' + quote(database) + '.' + quote(table)))[0]; },
+        async transactionProfile() {
+            return (await oracle.query("SELECT e.ISOLATION_LEVEL AS isolation, e.ACCESS_MODE AS mode FROM performance_schema.events_transactions_current e JOIN performance_schema.threads t ON t.THREAD_ID=e.THREAD_ID WHERE t.PROCESSLIST_USER=? AND e.STATE='ACTIVE'", [user]))[0];
+        },
+        async waitForRowLock() {
+            for (let attempt = 0; attempt < 100; attempt++) {
+                const [[row]] = await oracle.query('SELECT COUNT(*) AS n FROM performance_schema.data_lock_waits w JOIN performance_schema.threads t ON t.THREAD_ID=w.REQUESTING_THREAD_ID WHERE t.PROCESSLIST_USER=?', [user]);
+                if (Number(row.n) > 0) return;
+                await new Promise(resolve => setTimeout(resolve, 20));
+            }
+            assert.fail('The actual SDK connection did not reach the row lock');
+        },
         async manifest() {
             const [[row]] = await oracle.query('SELECT manifest FROM ' + quote(database) + '.__msq_scope_catalog');
             return JSON.parse(row.manifest.toString());
@@ -150,6 +162,213 @@ for (const format of formats) {
         assert.equal(result.namespace.db, 'app');
         assert.deepEqual((await f.rows()).map(row => JSON.parse(row.document_payload)), [result.document]);
         assert.equal(await f.counter(), '2');
+    });
+
+    for (const [caseId, visible] of [['public.transaction-abort', false], ['public.transaction-commit', true],
+        ['public.with-transaction', true], ['public.transaction-opaque', false]]) {
+        test(format + ' default MySQL entry: ' + caseId, async t => {
+            const collection = 'w10_public_items';
+            const f = await fixture(t, format, { collection });
+            const result = await runPublicBusiness({ Constructor: f.Constructor, config: f.sdkOptions(), caseId, names: { collection } });
+            assert.deepEqual((await f.rows()).map(row => JSON.parse(row.document_payload)), visible ? [result.document] : []);
+            assert.equal(await f.counter(), visible ? '2' : '1');
+            assert.deepEqual(await f.transactionProfile(), []);
+        });
+    }
+
+    test(format + ' transaction checks the native profile, visibility and session scope', async t => {
+        const f = await fixture(t, format);
+        const secondary = await fixture(t, format, { alias: 'secondary' });
+        const root = f.root({ databases: { secondary: { source: { endpoint: secondary.endpoint } } } });
+        const { collection } = await root.connect();
+        const items = collection('items');
+        const otherItems = root.db('secondary').collection('items');
+        assert.equal(root.getTransactionStats(), null);
+        const external = secondary.root();
+        await external.connect();
+        const foreign = await external.startSession();
+        try {
+            for (const [level, isolation] of [[undefined, 'READ COMMITTED'], ['repeatable-read', 'REPEATABLE READ'], ['serializable', 'SERIALIZABLE']]) {
+                const tx = await root.startSession({ isolationLevel: level, readOnly: level !== undefined,
+                    timeout: level === 'serializable' ? 2147483648 : undefined });
+                try {
+                    await tx.start();
+                    const options = { session: tx.session };
+                    assert.deepEqual((await f.transactionProfile()).map(row => ({ ...row })), [{ isolation, mode: level ? 'READ ONLY' : 'READ WRITE' }]);
+                    await assert.rejects(otherItems.findOne({}, options), { code: 'TRANSACTION_SCOPE_MISMATCH' });
+                    await assert.rejects(items.findOne({}, { session: { ...tx.session } }), { code: 'TRANSACTION_SCOPE_MISMATCH' });
+                    await assert.rejects(items.findOne({}, { session: foreign.session }), { code: 'TRANSACTION_SCOPE_MISMATCH' });
+                    if (level === undefined) {
+                        const input = { _id: 1, nested: { value: 'before' } };
+                        const inserting = items.insertOne(input, options);
+                        input._id = 99;
+                        input.nested.value = 'after';
+                        const query = { _id: 1, nested: { value: 'before' } };
+                        const reading = items.findOne(query, options);
+                        query._id = 99;
+                        query.nested.value = 'after';
+                        assert.deepEqual(await inserting, { acknowledged: true, insertedId: 1 });
+                        assert.deepEqual(await reading, { _id: 1, nested: { value: 'before' } });
+                        assert.equal((await f.rows()).length, 0);
+                        assert.equal(await f.counter(), '1');
+                        assert.equal(tx.getStats().operationCount, 1);
+                    } else {
+                        await assert.rejects(items.insertOne({ _id: 2 }, options), error => error.code === 'INVALID_OPERATION' &&
+                            error.details.reason === 'READ_ONLY_TRANSACTION' && error.context.outcome === 'not-started');
+                    }
+                    assert.deepEqual(await items.findOne({ _id: 1 }, options), { _id: 1, nested: { value: 'before' } });
+                    await tx.commit();
+                } finally { await tx.end(); }
+            }
+        } finally { await foreign.end(); }
+        assert.equal((await f.rows()).length, 1);
+        assert.equal(await f.counter(), '2');
+        assert.equal((await secondary.rows()).length, 0);
+        const stats = root.getTransactionStats();
+        assert.equal(stats.activeTransactions, 0);
+        assert.equal(stats.successfulTransactions, 3);
+        assert.equal(stats.writeTransactions, 1);
+        assert.equal(stats.readOnlyTransactions, 2);
+    });
+
+    test(format + ' transaction cannot start when its actual profile is unobservable', async t => {
+        const f = await fixture(t, format);
+        const root = f.root();
+        const { collection } = await root.connect();
+        await oracle.query("UPDATE performance_schema.setup_consumers SET ENABLED='NO' WHERE NAME='events_transactions_current'");
+        try {
+            const tx = await root.startSession();
+            try {
+                await assert.rejects(tx.start(), error => error.code === 'SQL_POLICY_UNRESOLVED' && error.context.outcome === 'rolled-back');
+                assert.equal(tx.state, 'aborted');
+            } finally { await tx.end(); }
+        } finally {
+            await oracle.query("UPDATE performance_schema.setup_consumers SET ENABLED='YES' WHERE NAME='events_transactions_current'");
+        }
+        assert.equal(await collection('items').findOne({ _id: 1 }), null);
+        await root.withTransaction(tx => Promise.resolve(assert.equal(tx.state, 'active')));
+        assert.deepEqual(await f.rows(), []);
+    });
+
+    test(format + ' retries only the callback of the actual MySQL deadlock victim', async t => {
+        const f = await fixture(t, format);
+        const root = f.root();
+        const { collection } = await root.connect();
+        const items = collection('items');
+        const schema = quote(f.database);
+        const blocker = await mysql.createConnection(input.endpoint);
+        t.after(() => blocker.end());
+        await blocker.query('CREATE TABLE ' + schema + '.peer_work (id INT PRIMARY KEY, value INT NOT NULL) ENGINE=InnoDB');
+        await blocker.query('INSERT INTO ' + schema + '.peer_work VALUES ?', [Array.from({ length: 24 }, (_, i) => [i, 0])]);
+        await blocker.beginTransaction();
+        await blocker.query('UPDATE ' + schema + '.peer_work SET value=1');
+        await blocker.query('SELECT next_row FROM ' + schema + '.__msq_row_counters FOR UPDATE');
+        const unblock = async () => {
+            try {
+                await f.waitForRowLock();
+                await blocker.query('SELECT format FROM ' + schema + '.__msq_scope_catalog WHERE format=1 FOR UPDATE');
+            } finally { await blocker.rollback(); }
+        };
+        let nativeError;
+        const attempts = [];
+        const options = { maxRetries: 1 };
+        const work = root.withTransaction(async tx => {
+            attempts.push(tx.id);
+            try { return await items.insertOne({ _id: 'deadlock-retry' }, { session: tx.session }); }
+            catch (error) { nativeError = error; options.database = 'unregistered'; throw error; }
+        }, options);
+        const [peer, retried] = await Promise.allSettled([unblock(), work]);
+        if (peer.status === 'rejected') throw peer.reason;
+        if (retried.status === 'rejected') throw retried.reason;
+        assert.deepEqual(retried.value, { acknowledged: true, insertedId: 'deadlock-retry' });
+        assert.equal(new Set(attempts).size, 2);
+        assert.equal(nativeError.code, 'WRITE_CONFLICT');
+        assert.equal(nativeError.context.nativeCode, 1213);
+        assert.equal(nativeError.context.outcome, 'rolled-back');
+        assert.equal(nativeError.context.transactionId, attempts[0]);
+        for (const failure of [nativeError, Object.assign(new Error('callback'), { code: nativeError.code, context: nativeError.context })]) {
+            let calls = 0;
+            await assert.rejects(root.withTransaction(() => { calls++; return Promise.reject(failure); }), error => error === failure);
+            assert.equal(calls, 1);
+        }
+        const thrown = Proxy.revocable({}, {});
+        thrown.revoke();
+        await root.withTransaction(() => Promise.reject(thrown.proxy)).then(
+            () => assert.fail('The callback must reject'), error => assert.equal(error === thrown.proxy, true));
+        assert.deepEqual((await f.rows()).map(row => JSON.parse(row.document_payload)), [{ _id: 'deadlock-retry' }]);
+        assert.equal(await f.counter(), '2');
+    });
+
+    test(format + ' closes and restores an active readonly borrowed transaction without waiting for its callback', async t => {
+        const f = await fixture(t, format);
+        const native = await f.native();
+        const [[before]] = await native.query('SELECT CONNECTION_ID() AS id, @@transaction_isolation AS isolation, @@transaction_read_only AS readonly');
+        await native.reset();
+        const root = f.root({ source: { connection: native, ownership: 'borrowed' }, readonly: true });
+        const { collection } = await root.connect();
+        await assert.rejects(root.withTransaction(async tx => {
+            assert.deepEqual((await f.transactionProfile()).map(row => ({ ...row })), [{ isolation: 'SERIALIZABLE', mode: 'READ ONLY' }]);
+            await assert.rejects(collection('items').insertOne({ _id: 1 }, { session: tx.session }),
+                error => error.code === 'INVALID_OPERATION' && error.details.reason === 'READ_ONLY_SOURCE');
+            await root.close();
+            assert.equal(tx.state, 'aborted');
+        }, { isolationLevel: 'serializable', readOnly: false, timeout: 4000 }), { code: 'INVALID_OPERATION' });
+        const [[after]] = await native.query('SELECT CONNECTION_ID() AS id, @@transaction_isolation AS isolation, @@transaction_read_only AS readonly');
+        assert.deepEqual(after, before);
+        assert.deepEqual(await f.transactionProfile(), []);
+        assert.deepEqual(await f.rows(), []);
+    });
+
+    test(format + ' an unlimited session can end while waiting for the active source lease', { timeout: 5000 }, async t => {
+        const f = await fixture(t, format);
+        const root = f.root();
+        const { collection } = await root.connect();
+        const active = await root.startSession({ timeout: 0 });
+        const queued = await root.startSession({ timeout: 0 });
+        await active.start();
+        try {
+            const rejected = assert.rejects(queued.start(), { code: 'OPERATION_CANCELLED' });
+            let timer;
+            try {
+                await Promise.race([queued.end(), new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('The queued session did not end')), 1000);
+                })]);
+                await rejected;
+            } finally { clearTimeout(timer); }
+            assert.equal(queued.state, 'aborted');
+            assert.deepEqual((await f.transactionProfile()).map(row => ({ ...row })), [{ isolation: 'READ COMMITTED', mode: 'READ WRITE' }]);
+            assert.equal(await collection('items').findOne({ _id: 1 }, { session: active.session }), null);
+        } finally { await active.abort(); await queued.end(); }
+        assert.deepEqual(await f.transactionProfile(), []);
+    });
+
+    test(format + ' a timed out borrowed transaction can be recovered by its native owner', { timeout: 10000 }, async t => {
+        const f = await fixture(t, format);
+        const native = await f.native(false);
+        const root = f.root({ source: { connection: native, ownership: 'borrowed' } });
+        const { collection } = await root.connect();
+        let notice;
+        root.on('nativeIsolation', item => { notice = item; });
+        const tx = await root.startSession();
+        await tx.start();
+        const unlock = await f.lockCatalog();
+        try {
+            const blocked = assert.rejects(collection('items').findOne({ _id: 1 }, { session: tx.session, maxTimeMS: 1200 }), error =>
+                error.code === 'QUERY_TIMEOUT' && error.context?.outcome === 'unknown');
+            await f.waitCatalogPending();
+            await blocked;
+        } finally { await unlock(); }
+        try {
+            await assert.rejects(tx.end());
+            assert.equal(tx.outcome, 'unknown');
+            assert.equal(root.getTransactionStats().activeTransactions, 0);
+            await assert.rejects(root.close());
+            assert.equal(notice?.reason, 'NATIVE_SESSION_UNCLEAN');
+            await assert.rejects(native.query('SELECT 1'), { code: 'CONNECTION_IN_USE' });
+        } finally { if (notice) await notice.ownerClose(); }
+        await root.close();
+        assert.deepEqual(await f.rows(), []);
+        assert.deepEqual(await f.transactionProfile(), []);
     });
 
     test(format + ' default MySQL root dispatches registered documents and closes old accessors', async t => {
@@ -293,7 +512,12 @@ for (const format of formats) {
         await assert.rejects(db().dropDatabase({ confirm: true }), pending);
         await assert.rejects(db().sql('SELECT 1'), pending);
         await assert.rejects(db().prepare('SELECT 1'), pending);
-        await assert.rejects(runtime.startSession(), { code: 'SQL_POLICY_UNRESOLVED' });
+        for (const input of [{ isolationLevel: null }, { isolationLevel: 'read-uncommitted' }, { readOnly: null }, { readConcern: {} }]) {
+            await assert.rejects(runtime.startSession(input), { code: 'INVALID_ARGUMENT' });
+            await assert.rejects(runtime.withTransaction(() => assert.fail('Invalid transaction callback started'), input), error =>
+                error.code === 'INVALID_ARGUMENT' && error.context?.backend === 'mysql' && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        }
+        await assert.rejects(runtime.withTransaction(null), error => error.code === 'INVALID_ARGUMENT' && error.context?.outcome === 'not-started');
         let reads = 0;
         const hostileRule = Object.defineProperty({}, 'mode', { enumerable: true, get: () => { reads++; return 'allow-both'; } });
         await assert.rejects(f.root({}, { writePathPolicy: { default: hostileRule } }).connect(), { code: 'INVALID_CONFIG' });

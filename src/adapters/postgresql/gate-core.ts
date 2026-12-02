@@ -1,5 +1,5 @@
 import { types } from 'node:util';
-import { observeSqlCancellation } from '../../core/runtime/cancellation';
+import { observeSqlCancellation, scheduleSqlDeadline } from '../../core/runtime/cancellation';
 import { sendCancel, type CancelDelivery } from './cancel';
 import { codeOf, failure } from './errors';
 import type { NativeClient, NativeConnection, NativeQuery, PgDriver, PostgreSQLGate, QueryControl, QueryOutput, TransactionStatus } from './driver-protocol';
@@ -77,7 +77,7 @@ export function reserveCore(driver: PgDriver, input: unknown): GateCore {
     };
     const query = async (text: string, bindings: readonly unknown[] = [], control: QueryControl = {}): Promise<QueryOutput> => {
         assertHeld();
-        if (control.signal?.aborted || (control.deadlineMs !== undefined && Date.now() >= control.deadlineMs)) {
+        if (control.signal?.aborted || Date.now() >= Math.min(control.deadlineMs ?? Infinity, control.commitDeadlineMs ?? Infinity)) {
             const error = failure('QUERY_NOT_DISPATCHED', control.signal?.aborted ? 'OPERATION_CANCELLED' : 'QUERY_TIMEOUT'); error.beforeDispatch = true; throw error;
         }
         if (client._activeQuery || queue.length || sent.length) throw failure('NATIVE_INTERNAL_CONCURRENCY');
@@ -92,10 +92,10 @@ export function reserveCore(driver: PgDriver, input: unknown): GateCore {
             let settled = false; let readySeen = false; let stopReason: string | undefined;
             let wireState:TransactionStatus|undefined;
             let cancellation: Promise<CancelDelivery> | undefined;
-            let deadlineTimer: ReturnType<typeof setTimeout> | undefined; let settlementTimer: ReturnType<typeof setTimeout> | undefined;
+            let stopDeadline: (() => void) | undefined; let settlementTimer: ReturnType<typeof setTimeout> | undefined;
             let stopObserving: (() => void) | undefined;
             const cleanup = (): void => {
-                clearTimeout(deadlineTimer); clearTimeout(settlementTimer); stopObserving?.();
+                stopDeadline?.(); clearTimeout(settlementTimer); stopObserving?.();
                 connection.removeListener('readyForQuery', ready); connection.removeListener('end', ended); client.removeListener('error', errored);
                 if (active) allowed.delete(active);
             };
@@ -132,9 +132,12 @@ export function reserveCore(driver: PgDriver, input: unknown): GateCore {
             active = new driver.Query({ text, values, rowMode: 'array', types: { getTypeParser: () => value => value } },
                 (error, result) => { callbackError = error; outcome = result; });
             allowed.add(active); connection.on('readyForQuery', ready); connection.on('end', ended); client.on('error', errored);
+            if (control.commitDeadlineMs !== undefined && Date.now() >= control.commitDeadlineMs) {
+                const error = failure('QUERY_NOT_DISPATCHED', 'QUERY_TIMEOUT'); error.beforeDispatch = true; settle(error); return;
+            }
             try { originalQuery.call(client, active); } catch (error) { failed = true; settle(error); }
             if (!settled && control.signal) stopObserving = observeSqlCancellation(control.signal, abort);
-            if (!settled && control.deadlineMs !== undefined) deadlineTimer = setTimeout(() => stop('QUERY_TIMEOUT'), Math.max(1, control.deadlineMs - Date.now()));
+            if (!settled) stopDeadline = scheduleSqlDeadline(control.deadlineMs, () => stop('QUERY_TIMEOUT'));
             if (control.signal?.aborted) abort();
         });
     };

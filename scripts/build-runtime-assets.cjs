@@ -33,9 +33,10 @@ function runtimeAssetBoundary(root, format) {
 function errorAssetBoundary(root, format, outfile) {
     const extension = format === 'cjs' ? 'cjs' : 'mjs';
     const source = resolve(root, 'src/core/errors/index.ts');
+    const cleanup = resolve(root, 'src/core/errors/cleanup.ts');
     const destination = resolve(root, 'dist/' + format + '/core/errors.' + extension);
-    const exports = [...new Set([...readFileSync(source, 'utf8').matchAll(/^export (?:const|function|class) (\w+)/gm)]
-        .map(match => match[1]))];
+    const exports = [...new Set([source, cleanup].flatMap(file =>
+        [...readFileSync(file, 'utf8').matchAll(/^export (?:const|function|class) (\w+)/gm)].map(match => match[1])))];
     let specifier = relative(dirname(resolve(root, outfile)), destination).replace(/\\/g, '/');
     if (!specifier.startsWith('.')) specifier = './' + specifier;
     return {
@@ -50,9 +51,9 @@ function errorAssetBoundary(root, format, outfile) {
             }));
             builder.onResolve({ filter: /.*/, namespace: 'shared-error-asset' }, args =>
                 ({ path: args.path, external: true }));
-            builder.onResolve({ filter: /^\..*\/errors(?:\/index)?(?:\.js)?$/ }, args => {
+            builder.onResolve({ filter: /^\..*\/errors(?:\/(?:index|cleanup))?(?:\.js)?$/ }, args => {
                 const base = resolve(args.resolveDir, args.path.replace(/\.js$/, ''));
-                return base + '.ts' === source || resolve(base, 'index.ts') === source
+                return base + '.ts' === source || base + '.ts' === cleanup || resolve(base, 'index.ts') === source
                     ? { path: 'registry', namespace: 'shared-error-asset' } : undefined;
             });
         },

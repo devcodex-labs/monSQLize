@@ -6,7 +6,7 @@ import type {MySQLBusinessDispatch, MySQLControlFailureFacts} from '../../types/
 
 /** Admission has no published SourceBinding yet. Deadline control does not
  * require, create, or authenticate a source or transaction capability. */
-export type MySQLControlContext = Pick<SqlExecutionContext, 'signal' | 'deadlineMs' | 'operationId' | 'transactionId'>;
+export type MySQLControlContext = Pick<SqlExecutionContext, 'signal' | 'deadlineMs' | 'operationId' | 'transactionId' | 'commitDeadlineMs'>;
 
 /** A mirrored signal must retain an already-cancelled input even on the
  * polling compatibility path, before any queued native work can start. */
@@ -23,6 +23,7 @@ interface Frame {
     readonly deadline?: number;
     readonly business?: MySQLBusinessDispatch;
     businessStarted?: boolean;
+    commitStarted?: boolean;
     dispatched: number;
     closed: boolean;
     failure?: Error;
@@ -31,6 +32,9 @@ interface Frame {
     invalidate?: (cause: Error) => void;
 }
 const failures = new WeakMap<Error, MySQLControlFailureFacts & {readonly controller: MySQLExecutionControl; readonly context: MySQLControlContext}>();
+function deadline(frame: Frame): number {
+    return Math.min(frame.deadline ?? Infinity, frame.commitStarted ? Infinity : frame.context.commitDeadlineMs ?? Infinity);
+}
 export function isMySQLControlFailure(error: unknown): error is Error {
     return error instanceof Error && failures.has(error);
 }
@@ -61,7 +65,7 @@ export class MySQLExecutionControl {
         if (frame.failure) throw frame.failure;
         if (frame.closed) throw createError('INVALID_OPERATION', 'MySQL execution scope has already settled');
         if (frame.context.signal?.aborted) frame.stop?.('OPERATION_CANCELLED');
-        else if (frame.deadline !== undefined && frame.deadline <= Date.now()) frame.stop?.('QUERY_TIMEOUT');
+        else if (deadline(frame) <= Date.now()) frame.stop?.('QUERY_TIMEOUT');
         if (frame.failure) throw frame.failure;
     }
 
@@ -83,7 +87,7 @@ export class MySQLExecutionControl {
             };
             const stop = (code: 'OPERATION_CANCELLED' | 'QUERY_TIMEOUT') => {
                 if (settled) return;
-                const started = frame.dispatched > 0;
+                const started = context.commitDeadlineMs === undefined ? frame.dispatched > 0 : frame.commitStarted === true;
                 const error = createError(code, code === 'QUERY_TIMEOUT' ? 'MySQL execution deadline expired' : 'MySQL execution was cancelled');
                 error.context = { backend: 'mysql', phase: frame.terminal ? 'post' : phase,
                     outcome: frame.terminal ?? (started ? 'unknown' : 'not-started'), operationId: context.operationId,
@@ -93,8 +97,8 @@ export class MySQLExecutionControl {
                 finish(error);
             };
             const tick = () => {
-                if (frame.deadline === undefined || settled) return;
-                const remaining = frame.deadline - Date.now();
+                const remaining = deadline(frame) - Date.now();
+                if (!Number.isFinite(remaining) || settled) return;
                 if (remaining <= 0) stop('QUERY_TIMEOUT');
                 else timer = setTimeout(tick, Math.min(remaining, 2147483647));
             };
@@ -157,6 +161,7 @@ export class MySQLExecutionControl {
         return { check: () => { if (frame) this.#assert(frame); },
             start: kind => {
                 if (frame) this.#assert(frame);
+                if (frame?.phase === 'commit' && text === 'COMMIT' && kind === 'Query') frame.commitStarted = true;
                 for (let scope = frame; scope; scope = scope.parent) {
                     if (scope.business?.kind === kind && (scope.business.text === undefined || scope.business.text === text) && !scope.businessStarted) { scope.businessStarted = true; scope.business.started(); }
                 }

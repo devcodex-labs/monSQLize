@@ -4,7 +4,7 @@ import type { SecureContextOptions } from 'node:tls';
 import type { SqlExecution, SqlExecutionContext } from '../../core/runtime/sql-port';
 
 export type ResultLimits = NonNullable<SqlExecution['limits']>;
-export interface QueryControl extends Pick<SqlExecutionContext, 'signal' | 'deadlineMs'> {
+export interface QueryControl extends Pick<SqlExecutionContext, 'signal' | 'deadlineMs' | 'commitDeadlineMs'> {
     readonly limits?: ResultLimits;
     readonly cancelTimeoutMS?: number;
     readonly settlementGraceMS?: number;

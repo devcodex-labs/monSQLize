@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { SqlSource, beforeSqlUnitReturn, bindSqlUnitCleanupContext, invalidateSqlUnit } from '../../../src/core/runtime/sql-source';
+import { SqlSessionOwner } from '../../../src/core/runtime/sql-session';
+import { SqlPublicTransactionFacade, SqlPublicTransactions } from '../../../src/core/runtime/sql-public-transactions';
 import type { SourceBinding } from '../../../src/core/runtime/ports';
 import type { SqlExecutionContext, SqlPhysicalOperations } from '../../../src/core/runtime/sql-port';
 import {unusableSqlConnection} from '../../../src/core/runtime/sql-port';
@@ -24,6 +27,16 @@ function fixture(overrides: Partial<SqlPhysicalOperations> = {}) {
     const context: SqlExecutionContext = { source: binding, runtimeId: 'runtime', scopeGeneration: 7, leaseId: source.leaseId,
         policyFingerprint: 'policy', projectionFingerprint: 'projection', operationId: 'op' };
     return { source, calls, context, raw };
+}
+
+function publicTransactions(f: ReturnType<typeof fixture>, timeout = 0) {
+    const sessions = new SqlSessionOwner();
+    const transactions = new SqlPublicTransactions(sessions, {
+        backend: 'mysql', normalize: () => ({ options: {}, settings: { timeout, enableRetry: false, maxRetries: 0, retryDelay: 0, retryBackoff: 1 } }),
+        resolve: () => ({ source: f.source, context: f.context }),
+        createTransaction: (source, context, duration, settled) => new SqlPublicTransactionFacade('mysql', sessions, source, context, duration, settled),
+    });
+    return { sessions, transactions };
 }
 
 test('unit return publishes confirmed commit only after actual physical settlement',async()=>{
@@ -310,4 +323,105 @@ test('SQL source close settles work and rolls back despite the original cancella
     assert.deepEqual(calls, ['begin', 'execute']);
     finish.release(); await running; await closing;
     assert.deepEqual(calls, ['begin', 'execute', 'rollback:true', 'dispose:clean']);
+});
+
+test('a requested session commit expires while an admitted action is still settling', async () => {
+    const f = fixture();
+    const { sessions, transactions } = publicTransactions(f, 120);
+    const entered = barrier();
+    const settled = barrier();
+    let work: Promise<void> | undefined;
+    let transaction: SqlPublicTransactionFacade | undefined;
+    const expired = assert.rejects(transactions.withTransaction(async tx => {
+        transaction = tx;
+        work = sessions.run(tx.session, f.context, async () => { entered.release(); await settled.promise; });
+        await entered.promise;
+    }), error => {
+        const failure = error as { code: string; context?: { phase: string; outcome: string } };
+        return !(error instanceof AggregateError) && failure.code === 'QUERY_TIMEOUT' && failure.context?.phase === 'commit'
+            && failure.context.outcome === 'rolled-back';
+    });
+    await entered.promise;
+    await delay(130);
+    settled.release();
+    await Promise.all([expired, work]);
+    assert.equal(transaction?.outcome, 'aborted');
+    await transaction?.abort();
+    assert.equal(transactions.getStats().failedTransactions, 1);
+    assert.deepEqual(f.calls, ['begin', 'rollback']);
+    await f.source.close();
+});
+
+test('an actively started session treats a long timeout as an absolute deadline', async () => {
+    const f = fixture();
+    const sessions = new SqlSessionOwner();
+    const transaction = new SqlPublicTransactionFacade('mysql', sessions, f.source, f.context, 2147483648, () => {});
+    await transaction.start();
+    await delay(25);
+    assert.equal(transaction.outcome, 'active');
+    await transaction.commit();
+    assert.deepEqual(f.calls, ['begin', 'commit']);
+    await f.source.close();
+});
+
+test('once dispatched a session commit is governed by terminal settlement', async () => {
+    const entered = barrier();
+    const settled = barrier();
+    const f = fixture({ async commit(context) {
+        assert.equal(context.deadlineMs, undefined);
+        assert.ok(context.commitDeadlineMs! > Date.now());
+        entered.release();
+        await settled.promise;
+    } });
+    const sessions = new SqlSessionOwner();
+    const outcomes: string[] = [];
+    const transaction = new SqlPublicTransactionFacade('mysql', sessions, f.source, f.context, 120, tx => outcomes.push(tx.outcome));
+    await transaction.start();
+    const commitment = transaction.commit();
+    await entered.promise;
+    await delay(130);
+    assert.throws(() => transaction.assertAcceptingWrites(), { code: 'INVALID_OPERATION' });
+    await assert.rejects(transaction.abort(), { code: 'INVALID_OPERATION' });
+    assert.deepEqual(outcomes, []);
+    settled.release();
+    await commitment;
+    assert.equal(transaction.outcome, 'committed');
+    assert.deepEqual(outcomes, ['committed']);
+    await f.source.close();
+});
+
+test('public transaction close can finish pending source disposal after a rejected end', async () => {
+    const primary = Object.assign(new Error('rollback settlement was lost'), { [unusableSqlConnection]: true, context: { outcome: 'unknown' } });
+    const disposal = new Error('source cleanup was interrupted');
+    let releases = 0;
+    const f = fixture({ async rollback() { throw primary; }, async dispose(disposition) {
+        assert.equal(disposition, 'quarantine');
+        if (++releases === 1) throw disposal;
+    } });
+    const { transactions } = publicTransactions(f);
+    const tx = await transactions.startSession();
+    await tx.start();
+    await assert.rejects(tx.end(), error => error === primary);
+    assert.equal(tx.outcome, 'unknown');
+    assert.equal(transactions.getStats().activeTransactions, 0);
+    await assert.rejects(transactions.closeBeforeSources(() => f.source.close()), AggregateError);
+    await transactions.closeBeforeSources(() => f.source.close());
+    assert.equal(releases, 2);
+    await assert.rejects(tx.end(), error => error === primary);
+});
+
+test('cleanup aggregation keeps the callback value when its proxy has been revoked', async () => {
+    const rollback = Object.assign(new Error('rollback settlement was lost'), { [unusableSqlConnection]: true, context: { outcome: 'unknown' } });
+    const f = fixture({ async rollback() { throw rollback; } });
+    const { transactions } = publicTransactions(f);
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    await transactions.withTransaction(() => Promise.reject(revoked.proxy)).then(
+        () => assert.fail('Expected the callback and cleanup failure'), error => {
+            assert.ok(error instanceof AggregateError);
+            assert.equal(Object.getOwnPropertyDescriptor(error, 'cause')?.value === revoked.proxy, true);
+            assert.equal(error.errors[0] === revoked.proxy, true);
+            assert.equal(error.errors[1], rollback);
+        });
+    await transactions.closeBeforeSources(() => f.source.close());
 });

@@ -1,7 +1,8 @@
+import { types } from 'node:util';
 import type { DatabaseErrorContext } from '../../../types/base';
 
 function copyFailureMetadata(primary: unknown, combined: Error): void {
-    if (primary !== null && (typeof primary === 'object' || typeof primary === 'function')) {
+    if (primary !== null && (typeof primary === 'object' || typeof primary === 'function') && !types.isProxy(primary)) {
         for (const key of ['code', 'details', 'context', 'statementIndex', 'nativeCode']) {
             const descriptor = Object.getOwnPropertyDescriptor(primary, key);
             if (descriptor && 'value' in descriptor) {

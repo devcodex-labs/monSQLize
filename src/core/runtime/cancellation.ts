@@ -12,3 +12,18 @@ export function observeSqlCancellation(signal: AbortSignal | undefined, cancel: 
     poll.unref();
     return () => clearInterval(poll);
 }
+
+export function scheduleSqlDeadline(deadline: number | undefined, expire: () => void, unref = false): () => void {
+    if (deadline === undefined) return () => {};
+    let timer: ReturnType<typeof setTimeout>;
+    function schedule(remaining: number): void {
+        timer = setTimeout(() => {
+            const delay = deadline! - Date.now();
+            if (delay > 0) schedule(delay);
+            else expire();
+        }, Math.max(1, Math.min(2147483647, remaining)));
+        if (unref) timer.unref();
+    }
+    schedule(deadline - Date.now());
+    return () => clearTimeout(timer);
+}

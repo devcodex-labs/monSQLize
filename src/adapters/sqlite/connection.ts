@@ -113,8 +113,9 @@ export function attachSQLiteSource(resources: SQLiteResources, source: SourceBin
         },
         async commit(context) {
             try {
-                if (nativeState.transactionState === 2 && context.deadlineMs !== undefined) {
-                    await resources.business.commitBefore(BigInt(context.deadlineMs));
+                const deadline = context.commitDeadlineMs ?? context.deadlineMs;
+                if (nativeState.transactionState === 2 && deadline !== undefined) {
+                    await resources.business.commitBefore(BigInt(deadline));
                     nativeState = { autocommit: true, transactionState: 0 };
                 } else await execute(context, { text: 'COMMIT', bindings: [] }, true);
             } catch (error) {

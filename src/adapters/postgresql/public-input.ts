@@ -1,5 +1,2 @@
-import { types } from 'node:util';
-import { createError } from '../../core/errors';
-export function assertPlain(value:unknown,label:string):asserts value is Record<string,unknown>{if(!value||typeof value!=='object'||types.isProxy(value)||![Object.prototype,null].includes(Object.getPrototypeOf(value)))throw createError('INVALID_ARGUMENT',`${label} must be a plain data object`);}
-export function optionsRecord(value:unknown,label:string):Record<string,unknown>{if(value===undefined)return{};assertPlain(value,label);const result:Record<string,unknown>={};for(const key of Reflect.ownKeys(value)){const property=Object.getOwnPropertyDescriptor(value,key);if(typeof key!=='string'||!property||!('value'in property))throw createError('INVALID_ARGUMENT',`${label} requires string data properties`);if(property.value!==undefined)Object.defineProperty(result,key,{value:property.value,enumerable:true,writable:true,configurable:true});}return result;}
-export function logicalName(value:unknown,label:string,registeredSelection=false):asserts value is string{if(typeof value!=='string'||!value.length||!registeredSelection&&!value.trim()||value.includes('\0'))throw createError('INVALID_ARGUMENT',`Invalid ${label}`);}
+export { assertPlainSqlInput as assertPlain, assertSqlLogicalName as logicalName } from '../../core/runtime/sql-public-input';
+export { sqlPublicOptions as optionsRecord } from '../../core/runtime/sql-server-transaction-options';

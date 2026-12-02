@@ -1,5 +1,6 @@
 import type {SourceBinding} from '../../core/runtime/ports';
 import {SqlSource} from '../../core/runtime/sql-source';
+import {sqlServerTransactionProfile} from '../../core/runtime/sql-server-transaction-options';
 import {settledSqlTransaction,unusableSqlConnection,type SqlExecution,type SqlExecutionContext,type SqlDriverResult,type SqlPhysicalOperations} from '../../core/runtime/sql-port';
 import {createError} from '../../core/errors';
 import {attachFailureContext,attachFailureEvidence,combineCleanupFailure} from '../../core/errors/cleanup';
@@ -11,7 +12,7 @@ import {consumeCanonicalBinding,type CanonicalSourceReceipt} from './catalog';
 import {isMySQLControlFailure} from './execution-control';
 import {isMySQLCleanupContext} from './operation-context';
 import {withMySQLCleanupSettlement} from './cleanup-settlement';
-import {captureMySQLOperation,captureMySQLBusinessDispatch,currentMySQLCleanup,observeMySQLSettlement,stampMySQLPreDispatch} from './operation-evidence';
+import {attestMySQLDeadlock,captureMySQLOperation,captureMySQLBusinessDispatch,currentMySQLCleanup,observeMySQLSettlement,stampMySQLPreDispatch} from './operation-evidence';
 import type {MySQLOperationToken} from '../../types/internal/mysql-operation';
 
 interface Receipt {readonly owner:MySQLResourceOwner;readonly scope:SqlSource;readonly context:Readonly<SqlExecutionContext>;readonly bindings:readonly SqlBindingValue[];readonly layout:SqlBindingLayout;readonly text:string;readonly readonly:boolean;readonly business:boolean;}
@@ -109,7 +110,7 @@ export function mysqlPhysical(owner:MySQLResourceOwner):SqlPhysicalOperations {
   const wrapped=createError(code,'MySQL physical operation failed',undefined,cause);
   wrapped.context={backend:'mysql',phase,outcome:beforeDispatch?'not-started':'unknown',operationId:context.operationId,
    ...(context.transactionId===undefined?{}:{transactionId:context.transactionId}),...(native?.errno===undefined?{}:{nativeCode:native.errno})};
-  try{const lease=await owner.resource(true);const actual=await lease.controlled(context,actualState);Object.defineProperty(wrapped,settledSqlTransaction,{value:actual});if(native.errno===1213&&actual==='idle'){wrapped.context={...wrapped.context!,outcome:'rolled-back'};observeMySQLSettlement(token,'rolled-back',wrapped);}}
+  try{const lease=await owner.resource(true);const actual=await lease.controlled(context,actualState);Object.defineProperty(wrapped,settledSqlTransaction,{value:actual});if(native.errno===1213&&actual==='idle'){wrapped.context={...wrapped.context!,outcome:'rolled-back'};attestMySQLDeadlock(wrapped,context.transactionId);observeMySQLSettlement(token,'rolled-back',wrapped);}}
   catch{state='unknown';Object.defineProperty(wrapped,unusableSqlConnection,{value:true});}
   return wrapped;
  }
@@ -175,8 +176,49 @@ export function mysqlPhysical(owner:MySQLResourceOwner):SqlPhysicalOperations {
     },undefined,proof.business?{kind:'Execute',started:captureMySQLBusinessDispatch(owner)}:undefined);
    }catch(error){throw await failure(error,context,'execute',false,token);}
   });},
-  begin(context){return serial(async()=>{const token=captureMySQLOperation(owner);preflight(context,'execute',state);try{const lease=await owner.resource();await lease.controlled(context,async()=>{await lease.query(context.readOnly?'START TRANSACTION READ ONLY':'START TRANSACTION');if(await actualState()!=='active')throw new Error('MySQL BEGIN did not establish a transaction');});}
-   catch(error){throw await failure(error,context,'execute',false,token);}});},
+  begin(context){return serial(async()=>{
+   const token=captureMySQLOperation(owner);
+   preflight(context,'execute',state);
+   const profile=sqlServerTransactionProfile('mysql',context,false);
+   const isolation=profile&&({ 'read-committed':'READ COMMITTED', 'repeatable-read':'REPEATABLE READ', serializable:'SERIALIZABLE' } as const)[profile.isolation];
+   let settingsPending=false;
+   let verificationFailure: { cause: unknown } | undefined;
+   try{
+    const lease=await owner.resource();
+    await lease.controlled(context,async()=>{
+     if(isolation){
+      // A failed start can leave the next-transaction setting armed.
+      settingsPending=true;
+      await lease.query('SET TRANSACTION ISOLATION LEVEL '+isolation);
+     }
+     await lease.query(context.readOnly?'START TRANSACTION READ ONLY':profile?'START TRANSACTION READ WRITE':'START TRANSACTION');
+     if(await actualState()!=='active')throw new Error('MySQL BEGIN did not establish a transaction');
+     settingsPending=false;
+     if(!profile)return;
+     try{
+      const [rows]=await lease.query("SELECT ISOLATION_LEVEL AS isolation, ACCESS_MODE AS mode FROM performance_schema.events_transactions_current WHERE THREAD_ID=PS_CURRENT_THREAD_ID() AND STATE='ACTIVE'");
+      if(rows.length!==1||rows[0].isolation!==isolation||rows[0].mode!==(profile.readOnly?'READ ONLY':'READ WRITE')){
+       throw new Error('MySQL active transaction settings differ');
+      }
+     }catch(error){
+      try{
+       await lease.query('ROLLBACK');
+       if(await actualState()!=='idle')throw new Error('MySQL profile rollback did not establish idle');
+      }catch(cleanup){throw combineCleanupFailure(error,cleanup,'MySQL profile verification and rollback failed');}
+      verificationFailure={cause:error};
+     }
+    });
+   }catch(error){
+    const result=await failure(error,context,'execute',false,token);
+    if(!settingsPending&&state==='idle')throw result;
+    state='unknown';
+    throw withMySQLCleanupSettlement(attachFailureEvidence(result,unusableSqlConnection,true),owner.close('quarantine'));
+   }
+   if(verificationFailure){
+    const result=createError('SQL_POLICY_UNRESOLVED','MySQL transaction settings were unverified',undefined,verificationFailure.cause as Error);
+    throw attachFailureContext(result,{backend:'mysql',phase:'execute',outcome:'rolled-back',operationId:context.operationId,transactionId:context.transactionId});
+   }
+  });},
   commit(context){return serial(async()=>{const token=captureMySQLOperation(owner);preflight(context,'commit',state);try{const lease=await owner.resource();await lease.controlled(context,async()=>{await lease.query('COMMIT');if(await actualState()!=='idle')throw new Error('MySQL COMMIT did not establish idle');},'commit');observeMySQLSettlement(token,'committed');}
    catch(error){throw await failure(error,context,'commit',false,token);}});},
   rollback(context){return serial(async()=>{const token=captureMySQLOperation(owner),cleanup=currentMySQLCleanup(owner,context);if(state==='idle')return;

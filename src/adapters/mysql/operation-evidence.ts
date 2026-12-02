@@ -22,6 +22,15 @@ const settlements = new WeakMap<SqlUnitOfWork, Settlement>();
 const tokens = new WeakMap<MySQLOperationToken, {readonly state: State; readonly settlement: Settlement}>();
 const rejected = new WeakMap<Error, {readonly state: State; readonly context: SqlExecutionContext; readonly dispatch: number}>();
 const reports = new WeakMap<Error, MySQLOperationFrame>();
+const deadlocks = new WeakMap<Error, string>();
+
+export function attestMySQLDeadlock(error: Error, transactionId: string | undefined): void {
+    if (transactionId !== undefined) deadlocks.set(error, transactionId);
+}
+
+export function isRetryableMySQLDeadlock(error: unknown, transactionId: string): boolean {
+    return deadlocks.get(error as Error) === transactionId;
+}
 function stateFor(frame: MySQLOperationFrame): State {
     const state = states.get(frame);
     if (!state?.live) throw createError('INVALID_OPERATION', 'MySQL operation frame is not authentic and live');
@@ -53,6 +62,7 @@ export function registerMySQLRollback(unit: SqlUnitOfWork, rollback: () => void)
 export function contextualizeMySQLFailure(frame: MySQLOperationFrame, error: Error, context: DatabaseErrorContext): Error {
     const state = stateFor(frame), previous = reports.get(error);
     const result = previous && previous !== frame ? copyFailureContext(error, context) : attachFailureContext(error, context);
+    attestMySQLDeadlock(result, deadlocks.get(error));
     const proof = rejected.get(error);
     if (proof?.state.root === state.root && state.root.live) rejected.set(result, proof);
     reports.set(result, frame); return result;

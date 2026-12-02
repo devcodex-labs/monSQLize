@@ -19,8 +19,7 @@ import { PostgreSQLSourceRegistry, type PostgreSQLDatabaseScope, type RegistryHo
 import { PostgreSQLInstallationRegistry } from '../adapters/postgresql/installation-registry';
 import { inspectPostgreSQLPolicyAliases, PostgreSQLDocumentStore } from '../adapters/postgresql/document-store';
 import { grantDocumentMapping } from '../adapters/postgresql/document-mapping';
-import { postgreSQLTransactionOptions } from '../adapters/postgresql/public-transaction-options';
-import { bindPostgreSQLTransaction } from '../adapters/postgresql/transaction-profile';
+import { bindSqlServerTransaction, sqlServerTransactionOptions } from '../core/runtime/sql-server-transaction-options';
 import { isRetryablePostgreSQLFailure } from '../adapters/postgresql/resources';
 import { assertPlain, logicalName, optionsRecord } from '../adapters/postgresql/public-input';
 import { beginPostgreSQLMetadataOperation } from '../adapters/postgresql/metadata-budget';
@@ -47,11 +46,11 @@ export class PostgreSQLPublicRootHost implements SqlRootHost<'postgresql'> {
         approvals.assertSupportedPools([hooks.pool??null]);
         this.#hooks=hooks;this.#options=Object.freeze({...options,config:normalizePostgreSQLConfig(options.config,options.database??options.databaseName)});
         this.#policy=normalizeWritePathPolicy(policyInput(this.#options.writePathPolicy));this.#defaults=Object.freeze(optionsRecord(this.#options.transaction,'PostgreSQL transaction defaults'));
-        postgreSQLTransactionOptions(undefined,this.#defaults);
+        sqlServerTransactionOptions('postgresql',undefined,this.#defaults);
         this.#registry=new PostgreSQLSourceRegistry(this.#options.config,this.#options.database??this.#options.databaseName,runtimeId,generation,approvals,hooks);
-        this.#transactions=new SqlPublicTransactions(this.#sessions,{backend:'postgresql',normalize:input=>this.validated(()=>postgreSQLTransactionOptions(input,this.#defaults,name=>this.#registry.scopes().some(scope=>scope.database===name))),resolve:input=>this.validated(()=>{
+        this.#transactions=new SqlPublicTransactions(this.#sessions,{backend:'postgresql',normalize:input=>this.validated(()=>sqlServerTransactionOptions('postgresql',input,this.#defaults,name=>this.#registry.scopes().some(scope=>scope.database===name))),resolve:input=>this.validated(()=>{
             this.live();if(input.pool!==undefined&&input.pool!==(hooks.pool??undefined))throw createError('POOL_NOT_FOUND','Transaction pool is not registered');
-            const scope=this.#registry.scope(input.database);return{source:scope.source,context:bindPostgreSQLTransaction(this.context(scope,false,false),input)};
+            const scope=this.#registry.scope(input.database);return{source:scope.source,context:bindSqlServerTransaction('postgresql',this.context(scope,false,false),input)};
         }),createTransaction:(source,context,timeout,settled)=>this.validated(()=>new SqlPublicTransactionFacade('postgresql',this.#sessions,source,context,timeout,settled)),isRetryable:isRetryablePostgreSQLFailure,assertAdmission:()=>this.live(),maxStatsSamples:this.#defaults.maxStatsSamples});
     }
     private live():void{if(this.#stopped)throw createError('CONNECTION_CLOSED','PostgreSQL root host is closing');}

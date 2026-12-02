@@ -9,30 +9,30 @@ import { attachFailureContext } from '../core/errors/cleanup';
 import { observeSqlCancellation } from '../core/runtime/cancellation';
 import { configRecord, validateConfiguration } from '../core/runtime/config-values';
 import type { SqlExecutionContext } from '../core/runtime/sql-port';
+import { SqlSessionOwner } from '../core/runtime/sql-session';
+import { SqlPublicTransactionFacade, SqlPublicTransactions } from '../core/runtime/sql-public-transactions';
+import type { SqlTransactionOptions } from '../core/runtime/sql-public-transaction';
+import { assertPlainSqlInput } from '../core/runtime/sql-public-input';
+import { bindSqlServerTransaction, sqlPublicOptions, sqlServerTransactionOptions } from '../core/runtime/sql-server-transaction-options';
+import { decodeLogicalValue, encodeLogicalValue } from '../core/runtime/value-codec';
 import { logicalAliasKey, type LogicalAlias } from '../core/runtime/logical-alias';
 import {
     assertDbLevelWritePathAllowed, assertWritePathAllowed, normalizeWritePathPolicy,
 } from '../capabilities/write-path-policy';
 import { prepareMySQLCatalog, type MySQLCatalogAuthority } from '../adapters/mysql/catalog-authority';
 import { grantMySQLDocumentMapping } from '../adapters/mysql/document-mapping';
+import { isRetryableMySQLDeadlock } from '../adapters/mysql/operation-evidence';
 import { MySQLRegisteredDocumentStore } from '../adapters/mysql/registered-document-store';
 import { MySQLSourceRegistry, type MySQLDatabaseScope } from '../adapters/mysql/source-registry';
 import { mysqlPendingCollection, mysqlPendingDatabase } from './runtime-mysql-pending-methods';
 
 type Scope = MySQLDatabaseScope<MySQLCatalogAuthority>;
 type Database = SqlDatabaseSlice & SqlDatabaseExecutionPort;
-interface CrudOptions { deadlineMs: number; signal?: AbortSignal }
-const crudFields = new Set(['maxTimeMS', 'signal', 'cache', 'autoInvalidate', 'writeConcern']);
-
-function assertPlain(value: unknown, label: string): asserts value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || types.isProxy(value) ||
-        ![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
-        throw createError('INVALID_ARGUMENT', `${label} must be a plain data object`);
-    }
-}
+interface CrudOptions { deadlineMs: number; signal?: AbortSignal; transaction?: SqlPublicTransactionFacade }
+const crudFields = new Set(['maxTimeMS', 'signal', 'cache', 'autoInvalidate', 'writeConcern', 'session']);
 
 function validateQuery(query: unknown): asserts query is Record<string, unknown> {
-    assertPlain(query, 'MySQL equality query');
+    assertPlainSqlInput(query, 'MySQL equality query');
     for (const key of Reflect.ownKeys(query)) {
         const property = Object.getOwnPropertyDescriptor(query, key);
         if (typeof key !== 'string' || !property || !('value' in property)) {
@@ -74,6 +74,8 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
     readonly #policyFingerprint: string;
     readonly #stores = new Map<string, MySQLRegisteredDocumentStore>();
     readonly #operations = new Map<AbortController, Promise<unknown>>();
+    readonly #sessions = new SqlSessionOwner();
+    readonly #transactions: SqlPublicTransactions<SqlTransactionOptions, SqlPublicTransactionFacade>;
     #closed = false;
     #closing?: Promise<void>;
 
@@ -84,6 +86,21 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
         this.#registry = new MySQLSourceRegistry(
             options.config, options.database ?? options.databaseName, runtimeId, generation, prepareMySQLCatalog, hooks,
         );
+        const defaults = Object.freeze(sqlPublicOptions(options.transaction, 'MySQL transaction defaults'));
+        sqlServerTransactionOptions('mysql', undefined, defaults);
+        this.#transactions = new SqlPublicTransactions(this.#sessions, {
+            backend: this.backend, assertAdmission: () => this.live(), isRetryable: isRetryableMySQLDeadlock,
+            maxStatsSamples: defaults.maxStatsSamples as number | undefined,
+            normalize: input => this.validated(() => sqlServerTransactionOptions('mysql', input, defaults,
+                name => this.#registry.scopes().some(scope => scope.database === name))),
+            resolve: input => this.validated(() => {
+                if (input.pool !== undefined) throw createError('POOL_NOT_FOUND', 'Transaction pool is not registered');
+                const scope = this.#registry.scope(input.database);
+                return { source: scope.source, context: bindSqlServerTransaction('mysql', this.context(scope, false), input) };
+            }),
+            createTransaction: (source, context, timeout, settled) =>
+                new SqlPublicTransactionFacade(this.backend, this.#sessions, source, context, timeout, settled),
+        });
     }
 
     private live(): void {
@@ -97,13 +114,17 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
         });
     }
 
+    private validated<T>(action: () => T): T {
+        try { return action(); } catch (error) { throw this.validation(error); }
+    }
+
     private pending(operation: string, assertCurrent: () => void): never {
         assertCurrent();
         this.live();
         throw this.validation(createError('SQL_POLICY_UNRESOLVED', 'MySQL operation is pending', { operation }));
     }
 
-    private context(scope: Scope, readOnly: boolean, deadlineMs: number, signal: AbortSignal): SqlExecutionContext {
+    private context(scope: Scope, readOnly: boolean, deadlineMs?: number, signal?: AbortSignal): SqlExecutionContext {
         return Object.freeze({
             source: scope.source.source, leaseId: scope.source.leaseId, runtimeId: this.runtimeId,
             scopeGeneration: this.generation, operationId: randomUUID(), policyFingerprint: this.#policyFingerprint,
@@ -187,35 +208,27 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
     }
 
     private crudOptions(input: unknown): CrudOptions {
-        const fields = new Map<string, unknown>();
-        if (input !== undefined) {
-            assertPlain(input, 'MySQL operation options');
-            for (const key of Reflect.ownKeys(input)) {
-                const property = Object.getOwnPropertyDescriptor(input, key);
-                if (typeof key !== 'string' || !property || !('value' in property)) {
-                    throw createError('INVALID_ARGUMENT', 'MySQL operation options require string data properties');
-                }
-                if (property.value === undefined) continue;
-                if (!crudFields.has(key)) throw createError('SQL_POLICY_UNRESOLVED', 'MySQL operation option is pending', { field: key });
-                fields.set(key, property.value);
-            }
+        const fields = sqlPublicOptions(input, 'MySQL operation options');
+        for (const key of Object.keys(fields)) {
+            if (!crudFields.has(key)) throw createError('SQL_POLICY_UNRESOLVED', 'MySQL operation option is pending', { field: key });
         }
-        if (fields.has('writeConcern')) throw createError('INVALID_ARGUMENT', 'MongoDB writeConcern is not a MySQL option');
-        if (fields.has('cache') && fields.get('cache') !== false || fields.get('autoInvalidate') === true) {
+        if (fields.writeConcern !== undefined) throw createError('INVALID_ARGUMENT', 'MongoDB writeConcern is not a MySQL option');
+        if (fields.cache !== undefined && fields.cache !== false || fields.autoInvalidate === true) {
             throw createError('SQL_POLICY_UNRESOLVED', 'MySQL cache integration is pending');
         }
-        if (fields.has('autoInvalidate') && fields.get('autoInvalidate') !== false) {
+        if (fields.autoInvalidate !== undefined && fields.autoInvalidate !== false) {
             throw createError('INVALID_ARGUMENT', 'Invalid MySQL autoInvalidate option');
         }
-        const maxTimeMS = fields.has('maxTimeMS') ? fields.get('maxTimeMS') : this.options.maxTimeMS ?? 2000;
+        const maxTimeMS = fields.maxTimeMS === undefined ? this.options.maxTimeMS ?? 2000 : fields.maxTimeMS;
         if (typeof maxTimeMS !== 'number' || !Number.isSafeInteger(maxTimeMS) || maxTimeMS < 1 || maxTimeMS > 300000) {
             throw createError('INVALID_ARGUMENT', 'Invalid MySQL operation deadline');
         }
-        const signal = fields.get('signal');
+        const signal = fields.signal;
         if (signal !== undefined && !(signal instanceof AbortSignal)) {
             throw createError('INVALID_ARGUMENT', 'MySQL signal must be an AbortSignal');
         }
-        return { deadlineMs: Date.now() + maxTimeMS, signal };
+        const transaction = fields.session === undefined ? undefined : this.#transactions.transaction(fields.session);
+        return { deadlineMs: Date.now() + maxTimeMS, signal, transaction };
     }
 
     private perform<T>(scope: Scope, options: CrudOptions, readOnly: boolean,
@@ -224,7 +237,13 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
         const stop = observeSqlCancellation(options.signal, () => control.abort());
         if (options.signal?.aborted) control.abort();
         const context = this.context(scope, readOnly, options.deadlineMs, control.signal);
-        const operation = run(context).finally(() => {
+        const transaction = options.transaction;
+        const work = transaction ? this.#sessions.run(transaction.session, context, async (_unit, effective) => {
+            const result = await run(effective);
+            this.#transactions.executed(effective, !readOnly);
+            return result;
+        }) : run(context);
+        const operation = work.finally(() => {
             stop();
             this.#operations.delete(control);
         });
@@ -265,11 +284,12 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
                     insertOne: async (document: Record<string, unknown>, input?: InsertOneSimplifiedOptions) => {
                         try {
                             this.live();
-                            assertPlain(document, 'MySQL document');
+                            assertPlainSqlInput(document, 'MySQL document');
                             const options = this.crudOptions(input);
                             if (scope.readonly) throw createError('INVALID_OPERATION', 'MySQL source is readonly', { reason: 'READ_ONLY_SOURCE' });
                             const store = this.store(scope, collection);
-                            return await this.perform(scope, options, false, context => store.insertOne(context, document));
+                            const snapshot = options.transaction ? this.snapshot(document) : document;
+                            return await this.perform(scope, options, false, context => store.insertOne(context, snapshot));
                         } catch (error) { throw this.validation(error); }
                     },
                     findOne: async (query: Readonly<Record<string, unknown>> = {}, input?: unknown) => {
@@ -278,7 +298,8 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
                             validateQuery(query);
                             const options = this.crudOptions(input);
                             const store = this.store(scope, collection);
-                            return await this.perform(scope, options, true, context => store.findEqual(context, query));
+                            const snapshot = options.transaction ? this.snapshot(query) : query;
+                            return await this.perform(scope, options, true, context => store.findEqual(context, snapshot));
                         } catch (error) { throw this.validation(error); }
                     },
                 });
@@ -286,12 +307,34 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
         });
     }
 
+    private snapshot(value: Readonly<Record<string, unknown>>): Record<string, unknown> {
+        return decodeLogicalValue(encodeLogicalValue(value)) as Record<string, unknown>;
+    }
+
+    async startSession(input?: SqlTransactionOptions): Promise<SqlPublicTransactionFacade> {
+        try { return await this.#transactions.startSession(input); }
+        catch (error) { throw this.validation(error); }
+    }
+
+    withTransaction<T>(callback: (transaction: SqlPublicTransactionFacade) => Promise<T>, input?: SqlTransactionOptions): Promise<T> {
+        if (typeof callback !== 'function') {
+            return Promise.reject(this.validation(createError('INVALID_ARGUMENT', 'Transaction callback must be a function')));
+        }
+        return this.#transactions.withTransaction(callback, input);
+    }
+
+    getTransactionStats() {
+        const stats = this.#transactions.getStats();
+        return stats.totalTransactions ? stats : null;
+    }
+
     close(): Promise<void> {
         if (this.#closing) return this.#closing;
         this.#closed = true;
         for (const controller of this.#operations.keys()) controller.abort();
         const unsettled = [...this.#operations.values()];
-        const closing = this.#registry.close().then(async () => { await Promise.allSettled(unsettled); });
+        const closing = this.#transactions.closeBeforeSources(() => this.#registry.close())
+            .finally(async () => { await Promise.allSettled(unsettled); });
         this.#closing = closing;
         void closing.catch(() => { if (this.#closing === closing) this.#closing = undefined; });
         return closing;

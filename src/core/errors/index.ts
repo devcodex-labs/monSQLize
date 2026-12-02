@@ -198,3 +198,4 @@ export function createQueryTimeoutError(timeoutMs?: number): MonSQLizeError {
     return createError(ErrorCodes.QUERY_TIMEOUT, msg);
 }
 
+export { attachFailureContext, attachFailureEvidence, combineCleanupFailure, copyFailureContext } from './cleanup';

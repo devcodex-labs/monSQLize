@@ -1,5 +1,6 @@
 import { createError } from '../errors';
 import { attachFailureContext, combineCleanupFailure } from '../errors/cleanup';
+import { scheduleSqlDeadline } from './cancellation';
 import type { MonSQLizeError } from '../../../types/base';
 import type { CacheInvalidationIntent, TransactionInfo, TransactionStats } from '../../../types/transaction';
 import type { SqlExecutionContext, SqlSourcePort } from './sql-port';
@@ -16,7 +17,7 @@ export interface SqlPublicTransactionsHooks<Options,Tx extends SqlPublicTransact
     resolve(options:Options):{readonly source:SqlSourcePort;readonly context:SqlExecutionContext};
     createTransaction(source:SqlSourcePort,context:SqlExecutionContext,timeout:number,settled:(transaction:Tx)=>void):Tx;
     /** Classification alone cannot bypass confirmed whole-transaction rollback. */
-    readonly isRetryable?:(error:unknown)=>boolean;
+    readonly isRetryable?:(error:unknown,transactionId:string)=>boolean;
     readonly assertAdmission?:()=>void;
     readonly maxStatsSamples?:number;
 }
@@ -24,6 +25,7 @@ export interface SqlPublicTransactionsHooks<Options,Tx extends SqlPublicTransact
 // This holds only admission callbacks, never another source/lease authority.
 // An already-issued pending public handle must not bypass manager.stopAdmission.
 const startAdmissions=new WeakMap<SqlPublicTransactionFacade,()=>void>();
+const settling = 'SQL transaction is settling';
 
 /** Backend-neutral thin public facade. Actual source/lease/lifecycle authority
  * remains the same injected SqlSessionOwner; this module opens no connection.
@@ -36,7 +38,7 @@ export class SqlPublicTransactionFacade implements SqlPublicTransaction {
     readonly #owner: SqlSessionOwner;
     readonly #timeout: number;
     readonly #settled: (transaction: SqlPublicTransactionFacade) => void;
-    #startedAt?: number; #finishedAt?: number; #timer?: ReturnType<typeof setTimeout>;
+    #startedAt?: number; #finishedAt?: number; #cancelDeadline?: () => void;
     #start?: Promise<void>; #commit?: Promise<void>; #abort?: Promise<void>; #end?: Promise<void>;
     #writes = 0; #outcome: 'pending'|'active'|'committed'|'aborted'|'unknown' = 'pending';
     #timeoutError?: Error;
@@ -55,7 +57,7 @@ export class SqlPublicTransactionFacade implements SqlPublicTransaction {
     }
     get outcome(): 'pending'|'active'|'committed'|'aborted'|'unknown' { return this.#outcome; }
     get expired(): boolean { return this.#timeoutError !== undefined; }
-    #stopTimer(): void { if (this.#timer) clearTimeout(this.#timer); this.#timer = undefined; }
+    #stopTimer(): void { this.#cancelDeadline?.(); this.#cancelDeadline = undefined; }
     #finish(): void { this.#stopTimer(); this.#finishedAt ??= Date.now(); this.#settled(this); }
     start(): Promise<void> {
         if (this.#start && this.#outcome === 'pending' && !this.#abort && !this.#end) return this.#start;
@@ -67,12 +69,10 @@ export class SqlPublicTransactionFacade implements SqlPublicTransaction {
         const deadlineMs = this.#timeout ? this.#startedAt + this.#timeout : undefined;
         this.#start = this.#owner.start(this.session, { deadlineMs }).then(() => {
             this.#outcome = 'active';
-            if (deadlineMs !== undefined) {
-                this.#timer = setTimeout(() => {
-                    this.#timeoutError = createError('QUERY_TIMEOUT','Transaction work deadline expired');
-                    void this.abort().catch(() => {});
-                }, Math.max(1, deadlineMs-Date.now())); this.#timer.unref?.();
-            }
+            this.#cancelDeadline = scheduleSqlDeadline(deadlineMs, () => {
+                this.#timeoutError = createError('QUERY_TIMEOUT','Transaction work deadline expired');
+                void this.abort().catch(() => {});
+            }, true);
         }, error => { this.#outcome = this.#owner.transactionState(this.session) === 'idle' ? 'aborted' : 'unknown'; this.#finish(); throw error; });
         return this.#start;
     }
@@ -80,6 +80,7 @@ export class SqlPublicTransactionFacade implements SqlPublicTransaction {
         if (this.#commit) return this.#commit;
         if(this.#timeout&&this.#startedAt!==undefined&&Date.now()>=this.#startedAt+this.#timeout&&!this.#timeoutError)this.#timeoutError=createError('QUERY_TIMEOUT','Transaction work deadline expired');
         if(this.#timeoutError){const error=this.#timeoutError;return this.abort().then(()=>{throw error;});}
+        if (this.#abort || this.#end) return Promise.reject(createError('INVALID_OPERATION', settling));
         if (this.#outcome !== 'active') return Promise.reject(createError('INVALID_OPERATION',`${this.backend} transaction is not active`));
         // The core refuses a live write iterator without closing admission.
         // Preserve the work timer on that recoverable refusal.
@@ -101,6 +102,8 @@ export class SqlPublicTransactionFacade implements SqlPublicTransaction {
     }
     abort(): Promise<void> {
         if (this.#abort) return this.#abort;
+        if (this.#outcome === 'aborted') return Promise.resolve();
+        if (this.#commit || this.#end) return Promise.reject(createError('INVALID_OPERATION', settling));
         this.#stopTimer();
         this.#abort = this.#owner.abort(this.session).then(() => {
             if (this.#outcome !== 'committed' && this.#outcome !== 'unknown') this.#outcome = 'aborted'; this.#finish();
@@ -111,9 +114,16 @@ export class SqlPublicTransactionFacade implements SqlPublicTransaction {
         this.#stopTimer();
         this.#end = this.#owner.end(this.session).then(() => {
             if (this.#outcome === 'pending' || this.#outcome === 'active') this.#outcome = 'aborted'; this.#finish();
+        }, error => {
+            if (this.#outcome === 'pending' || this.#outcome === 'active') {
+                this.#outcome = this.#owner.transactionState(this.session) === 'idle' ? 'aborted' : 'unknown';
+            }
+            this.#finish();
+            throw error;
         }); return this.#end;
     }
     assertAcceptingWrites(): void {
+        if (this.#commit || this.#end) throw createError('INVALID_OPERATION', settling);
         if(this.#timeout&&this.#startedAt!==undefined&&Date.now()>=this.#startedAt+this.#timeout&&!this.#timeoutError){this.#timeoutError=createError('QUERY_TIMEOUT','Transaction work deadline expired');void this.abort().catch(()=>{});}
         if (this.#timeoutError) throw this.#timeoutError;
         if (!this.#owner.isActive(this.session)) throw createError('INVALID_OPERATION',`${this.backend} transaction has stopped accepting operations`);
@@ -152,9 +162,14 @@ export class SqlPublicTransactions<Options, Tx extends SqlPublicTransactionFacad
     async whenSettled():Promise<void>{await Promise.allSettled([...this.#work]);}
     async startSession(input?:Options): Promise<Tx> {
         this.admission();
-        const {options,settings}=this.#hooks.normalize(input),{source,context}=this.#hooks.resolve(options);
+        const { options, settings } = this.#hooks.normalize(input);
+        return this.createSession(options, settings.timeout);
+    }
+    private createSession(options: Options, timeout: number): Tx {
         this.admission();
-        const transaction=this.#hooks.createTransaction(source,context,settings.timeout,tx=>this.finished(tx));
+        const { source, context } = this.#hooks.resolve(options);
+        this.admission();
+        const transaction=this.#hooks.createTransaction(source,context,timeout,tx=>this.finished(tx));
         startAdmissions.set(transaction,()=>this.admission());
         this.#sessions.set(transaction.session,transaction);this.#transactions.set(transaction.id,transaction);this.#total++;return transaction;
     }
@@ -183,16 +198,16 @@ export class SqlPublicTransactions<Options, Tx extends SqlPublicTransactionFacad
     }
     private async runTransaction<T>(callback:(transaction:Tx)=>Promise<T>,input?:Options):Promise<T>{
         if (typeof callback !== 'function') throw createError('INVALID_ARGUMENT','Transaction callback must be a function');
-        const {settings}=this.#hooks.normalize(input);
+        const { options, settings } = this.#hooks.normalize(input);
         for(let attempt=0;;attempt++) {
-            const transaction=await this.startSession(input);let failure:unknown;let retry=false;let result:T|undefined;let completed=false;
+            const transaction=this.createSession(options,settings.timeout);let failure:unknown;let retry=false;let result:T|undefined;let completed=false;
             try { await transaction.start();result=await callback(transaction);await transaction.commit();completed=true; }
             catch(error) {
                 failure=error;
-                if(transaction.outcome!=='committed'&&transaction.outcome!=='unknown') {
+                if(transaction.outcome==='pending'||transaction.outcome==='active') {
                     try {await transaction.abort();}catch(cleanup){failure=combineCleanupFailure(error,cleanup,`${this.backend} callback and abort failed`);}
                 }
-                retry=settings.enableRetry&&attempt<settings.maxRetries&&(this.#hooks.isRetryable?.(error)??((error as MonSQLizeError)?.code==='WRITE_CONFLICT'))
+                retry=settings.enableRetry&&attempt<settings.maxRetries&&(this.#hooks.isRetryable?.(error,transaction.id)??((error as MonSQLizeError)?.code==='WRITE_CONFLICT'))
                     &&transaction.outcome==='aborted'&&this.#owner.transactionState(transaction.session)==='idle';
             }
             finally {
@@ -214,5 +229,16 @@ export class SqlPublicTransactions<Options, Tx extends SqlPublicTransactionFacad
         const outcomes=await Promise.allSettled([...this.#transactions.values()].map(transaction=>transaction.end()));
         const failures=outcomes.filter((item):item is PromiseRejectedResult=>item.status==='rejected').map(item=>item.reason);
         if(failures.length)throw new AggregateError(failures,`${this.backend} public transactions did not end`);
+    }
+    closeBeforeSources(closeSources: () => Promise<void>): Promise<void> {
+        this.stopAdmission();
+        return this.#owner.closeBeforeSources(async () => {
+            const [settled, closed] = await Promise.allSettled([this.endAll(), closeSources()]);
+            if (settled.status === 'rejected' && closed.status === 'rejected') {
+                throw combineCleanupFailure(settled.reason, closed.reason, `${this.backend} session and source cleanup failed`);
+            }
+            if (settled.status === 'rejected') throw settled.reason;
+            if (closed.status === 'rejected') throw closed.reason;
+        });
     }
 }
