@@ -1,6 +1,6 @@
 import {createError} from '../../core/errors';
 import type {SqlExecutionContext,SqlSourcePort,SqlUnitOfWork} from '../../core/runtime/sql-port';
-import {executeSqlUnit} from '../../core/runtime/sql-source';
+import {executeSqlUnit,beforeSqlUnitReturn} from '../../core/runtime/sql-source';
 import {lexSql} from '../../core/query/sql-lex';
 import {assertMySQLSource,metadataExecution} from './physical';
 import type {MySQLResourceOwner} from './owner';
@@ -44,7 +44,8 @@ export function mysqlRowCounterDefinition(database:string):string{return'CREATE 
  * Explicit management installs these objects outside user transactions. */
 export class MySQLManifestCatalog {
     readonly #database:string;readonly #serverUUID:string;
-    readonly #limits:MySQLManifestLimits;#generation?:string;#known=false;#stale=false;
+    readonly #limits:MySQLManifestLimits;#generation?:string;#stale=false;
+    readonly #unitGenerations=new WeakMap<SqlUnitOfWork,string>();readonly #observedUnits=new WeakSet<SqlUnitOfWork>();
     #catalog?:MySQLObjectWitness;#counter?:MySQLObjectWitness;
     constructor(private readonly owner:MySQLResourceOwner,private readonly source:SqlSourcePort,private readonly witnesses:MySQLObjectWitnesses,
         scope:{readonly database:string;readonly serverUUID:string},limits:MySQLManifestLimits){
@@ -58,7 +59,7 @@ export class MySQLManifestCatalog {
     private async existing(context:SqlExecutionContext,unit:SqlUnitOfWork,budget:MySQLMetadataBudget):Promise<boolean>{
         budget.bytes(1024);
         const actual=await this.native(context,unit,async lease=>rows(await lease.query('SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME IN (?,?,?,?) LIMIT 5',[this.#database,...names],layout(5))));
-        if(!actual.length){if(this.#known)throw createError('MAPPING_STALE','MySQL manifest catalog disappeared');return false;}
+        if(!actual.length){if(this.#generation!==undefined||this.#unitGenerations.has(unit))throw createError('MAPPING_STALE','MySQL manifest catalog disappeared');return false;}
         if(actual.length!==2||!names.slice(0,2).every(name=>actual.some(row=>row.name===name)))throw createError('MAPPING_INVALID','MySQL manifest catalog has an incomplete or mixed registration');
         return true;
     }
@@ -89,9 +90,11 @@ export class MySQLManifestCatalog {
                 const length=exactLength(result[0]!.bytes);
                 budget.blob(length);const manifest=decodeMySQLCatalogManifest(result[0]!.body,{database:this.#database,serverUUID:this.#serverUUID},this.#limits);
                 budget.rows(1+manifest.objects.reduce((count,object)=>count+1+object.aliases.length,0));
-                if(this.#generation!==undefined&&this.#generation!==manifest.generation)throw createError('MAPPING_STALE','MySQL manifest generation changed');
-                const previous=this.#generation;this.#generation=manifest.generation;this.#known=true;
-                if(previous===undefined)onMySQLOperationRollback(unit,()=>{if(this.#generation===manifest.generation)this.#generation=previous;});
+                const pinned=this.#generation??this.#unitGenerations.get(unit);
+                if(pinned!==undefined&&pinned!==manifest.generation)throw createError('MAPPING_STALE','MySQL manifest generation changed');
+                const previous=this.#unitGenerations.get(unit);this.#unitGenerations.set(unit,manifest.generation);
+                onMySQLOperationRollback(unit,()=>{if(this.#unitGenerations.get(unit)===manifest.generation){if(previous!==undefined)this.#unitGenerations.set(unit,previous);else this.#unitGenerations.delete(unit);}});
+                if(!this.#observedUnits.has(unit)){this.#observedUnits.add(unit);beforeSqlUnitReturn(this.source,unit,evidence=>{const generation=this.#unitGenerations.get(unit);if(evidence.commit==='confirmed'&&generation!==undefined)this.#generation=generation;this.#unitGenerations.delete(unit);});}
                 return manifest;
             }catch(error){if((error as {code?:string})?.code==='MAPPING_STALE')this.#stale=true;throw error;}
         });

@@ -5,7 +5,7 @@ import {randomUUID} from 'node:crypto';
 import mysql from 'mysql2/promise';
 import type {ConnectionOptions} from 'mysql2';
 import type {SqlExecutionContext} from '../../../src/core/runtime/sql-port';
-type API=typeof import('../../../src/adapters/mysql/manifest-catalog')&typeof import('../../../src/adapters/mysql/metadata-budget')&typeof import('../../../src/adapters/mysql/owner')&typeof import('../../../src/adapters/mysql/physical')&typeof import('../../../src/adapters/mysql/operation')&typeof import('../../../src/adapters/mysql/object-witness')&typeof import('../../../src/adapters/mysql/catalog-manifest');
+type API=typeof import('../../../src/adapters/mysql/manifest-catalog')&typeof import('../../../src/adapters/mysql/metadata-budget')&typeof import('../../../src/adapters/mysql/owner')&typeof import('../../../src/adapters/mysql/physical')&typeof import('../../../src/adapters/mysql/operation')&typeof import('../../../src/adapters/mysql/object-witness')&typeof import('../../../src/adapters/mysql/catalog-manifest')&typeof import('../../../src/core/runtime/sql-session');
 const configured=process.env.MONSQLIZE_TEST_MYSQL_CONFIG,mechanism=process.env.MONSQLIZE_TEST_MYSQL_MECHANISM;
 assert.ok(configured,'A dedicated MySQL fixture is required');assert.ok(mechanism,'A fresh manifest mechanism is required');
 const input=JSON.parse(configured);let api:API;
@@ -56,6 +56,20 @@ test('empty manifest reads perform no DDL and reject incomplete reserved registr
     assert.equal((await f.oracle.query('SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=?',[f.database]))[0].length,0);
     await f.oracle.query(api.mysqlManifestCatalogDefinition(f.database));
     const incomplete=r.context();await assert.rejects(api.withMySQLUnit(r.owner,r.source,incomplete,unit=>r.catalog.read(incomplete,unit)),{code:'MAPPING_INVALID'});
+});
+for(const settlement of ['commit','abort','savepoint'] as const)for(const mutation of ['generation','absence'] as const)test('first late manifest observation publishes only after '+settlement+' before native '+mutation+' mutation',async t=>{
+    const f=await fixture(t,false),r=await f.open(),empty=r.context();assert.equal(await api.withMySQLUnit(r.owner,r.source,empty,unit=>r.catalog.read(empty,unit)),undefined);
+    await f.oracle.query(api.mysqlManifestCatalogDefinition(f.database));await f.oracle.query(api.mysqlRowCounterDefinition(f.database));await f.oracle.query('INSERT INTO `'+f.database+'`.`__msq_scope_catalog` VALUES(1,?)',[Buffer.from(JSON.stringify(f.manifest))]);await f.oracle.query('INSERT INTO `'+f.database+'`.`__msq_row_counters` VALUES(?,1)',[f.objectGeneration]);
+    const sessions=new api.SqlSessionOwner(),handle=sessions.create(r.source,r.context(false));t.after(()=>sessions.end(handle));await sessions.start(handle);
+    if(settlement==='savepoint'){const sentinel=new Error('Outer savepoint rejects a successful first nested catalog read');await assert.rejects(sessions.run(handle,r.context(),(_unit,context)=>api.withMySQLUnit(r.owner,r.source,context,async()=>{assert.deepEqual(await api.withMySQLUnit(r.owner,r.source,context,unit=>r.catalog.read(context,unit)),f.manifest);throw sentinel;})),error=>error===sentinel);assert.equal(sessions.transactionState(handle),'active');await sessions.commit(handle);}
+    else{assert.deepEqual(await sessions.run(handle,r.context(),(_unit,context)=>api.withMySQLUnit(r.owner,r.source,context,unit=>r.catalog.read(context,unit))),f.manifest);await sessions[settlement](handle);}await sessions.end(handle);
+    const next={...f.manifest,generation:randomUUID()};
+    if(mutation==='generation'){await f.oracle.query('UPDATE `'+f.database+'`.`__msq_scope_catalog` SET manifest=? WHERE format=1',[Buffer.from(JSON.stringify(next))]);assert.deepEqual(JSON.parse((await f.oracle.query('SELECT manifest FROM `'+f.database+'`.`__msq_scope_catalog`'))[0][0].manifest.toString()),next);}
+    else{await f.oracle.query('DROP TABLE `'+f.database+'`.`__msq_row_counters`');await f.oracle.query('DROP TABLE `'+f.database+'`.`__msq_scope_catalog`');assert.equal((await f.oracle.query('SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=?',[f.database]))[0].length,0);}
+    const read=()=>{const context=r.context();return api.withMySQLUnit(r.owner,r.source,context,unit=>r.catalog.read(context,unit));};
+    if(settlement==='commit'){for(let attempt=0;attempt<2;attempt++)await assert.rejects(read(),{code:'MAPPING_STALE'});}else assert.deepEqual(await read(),mutation==='generation'?next:undefined);
+    if(mutation==='generation'){assert.deepEqual(JSON.parse((await f.oracle.query('SELECT manifest FROM `'+f.database+'`.`__msq_scope_catalog`'))[0][0].manifest.toString()),next);assert.equal((await f.oracle.query('SELECT CAST(next_row AS CHAR) AS value FROM `'+f.database+'`.`__msq_row_counters`'))[0][0].value,'1');}
+    else assert.equal((await f.oracle.query('SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=?',[f.database]))[0].length,0);
 });
 for(const isolation of ['READ COMMITTED','REPEATABLE READ'])test('manifest current read ignores an earlier business snapshot under '+isolation,async t=>{
     const f=await fixture(t),r=await f.open();await f.oracle.query('CREATE TABLE `'+f.database+'`.`business`(id INT PRIMARY KEY,value INT) ENGINE=InnoDB');await f.oracle.query('INSERT INTO `'+f.database+'`.`business` VALUES(1,1)');
