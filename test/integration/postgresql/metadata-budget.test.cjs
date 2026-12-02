@@ -17,12 +17,36 @@ const {runTemplate}=require(base+'adapters/postgresql/catalog.js');
 const {PostgreSQLDocumentStore}=require(base+'adapters/postgresql/document-store.js');
 const {PostgreSQLPublicRootHost}=require(base+'entry/runtime-postgresql-public.js');
 const {reserveClient}=require(base+'adapters/postgresql/driver-gate.js');
+const {beforeSqlUnitReturn}=require(base+'core/runtime/sql-source.js');
+const {SqlSessionOwner}=require(base+'core/runtime/sql-session.js');
 assert.ok(process.env.MONSQLIZE_TEST_PG_URL);
 const url=new URL(process.env.MONSQLIZE_TEST_PG_URL),oracle=new pg.Client({connectionString:url.href,ssl:false});oracle.on('error',()=>{});
 const q=value=>'"'+value.replaceAll('"','""')+'"';
 const endpoint={host:url.hostname,port:Number(url.port),database:url.pathname.slice(1),user:url.username,tls:{mode:'disable'}};
 before(async()=>{await oracle.connect();assert.equal((await oracle.query("SELECT current_setting('monsqlize.b02_nonce') AS n")).rows[0].n,process.env.MONSQLIZE_TEST_PG_NONCE);await require('./fixture-guard.cjs').prepareGuardRole(oracle,url.username);});
 after(()=>oracle.end());
+
+for(const variant of ['propagated','read','empty','caught'])test('nested admission failure retains '+variant+' outer dispatch evidence and preserves exact savepoint effects',async t=>{
+    const schema='budget_'+randomUUID().replaceAll('-','');await oracle.query('CREATE SCHEMA '+q(schema));const owner=new PostgreSQLResourceOwner(),sessions=new SqlSessionOwner();let handle;
+    t.after(async()=>{try{if(handle)await sessions.end(handle);}finally{try{await owner.close();}finally{await oracle.query('DROP SCHEMA '+q(schema)+' CASCADE');}}});
+    const resource=await owner.connectEndpoint(endpoint,{schema,connectTimeoutMS:30000}),opened=await openConnectionLocalCatalog(resource),source=opened.source,scope={mappingContext:'test',logicalDatabase:'app',collection:'items'},limits={maxRows:2,maxBytes:1048576},store=new PostgreSQLDocumentStore(resource,source,opened.authority,scope,limits),conflict=new PostgreSQLDocumentStore(resource,source,opened.authority,{...scope,table:'other'},limits);await store.insertOne({...contextForSource(source,'dispatch-seed'),deadlineMs:Date.now()+30000},{_id:'seed'});
+    handle=sessions.create(source,{...contextForSource(source,'dispatch-session'),deadlineMs:Date.now()+30000});await sessions.start(handle);
+    const action=sessions.run(handle,{...contextForSource(source,'dispatch-action'),deadlineMs:Date.now()+30000},(_unit,context)=>withPostgreSQLUnit(source,context,async()=>{if(variant==='read')assert.deepEqual(await store.findEqual(context,{_id:'seed'}),{_id:'seed'});else if(variant!=='empty')await store.insertOne(context,{_id:'prior'});try{await conflict.insertOne(context,{_id:'forbidden'});assert.fail('Conflicting alias must reject');}catch(error){if(variant!=='caught')throw error;assert.equal(error.code,'MAPPING_INVALID');assert.equal(error.context.phase,'validate');assert.equal(error.context.outcome,'not-started');}}));
+    if(variant==='caught')await action;else await assert.rejects(action,error=>{assert.equal(error.code,'MAPPING_INVALID');assert.equal(error.context.phase,variant==='empty'?'validate':'execute');assert.equal(error.context.outcome,variant==='empty'?'not-started':'rolled-back');return true;});
+    assert.equal(sessions.transactionState(handle),'active');await sessions.commit(handle);assert.equal((await oracle.query('SELECT count(*)::int AS n FROM '+q(schema)+'.items')).rows[0].n,variant==='caught'?2:1);assert.equal((await oracle.query('SELECT to_regclass($1) AS object',[q(schema)+'.other'])).rows[0].object,null);
+});
+
+for(const catalog of ['empty','existing'])test('nested successful primitives restore '+catalog+' catalog and document pins when the outer savepoint rolls back before session COMMIT',async t=>{
+    const schema='budget_'+randomUUID().replaceAll('-','');await oracle.query('CREATE SCHEMA '+q(schema));const owner=new PostgreSQLResourceOwner(),sessions=new SqlSessionOwner();let handle;
+    t.after(async()=>{const failures=[];for(const action of [...(handle?[()=>sessions.end(handle)]:[]),()=>owner.close(),()=>oracle.query('DROP SCHEMA '+q(schema)+' CASCADE')])try{await action();}catch(error){failures.push(error);}if(failures.length)throw new AggregateError(failures,'Nested primitive cleanup failed');});
+    const resource=await owner.connectEndpoint(endpoint,{schema,connectTimeoutMS:30000}),opened=await openConnectionLocalCatalog(resource),source=opened.source,store=new PostgreSQLDocumentStore(resource,source,opened.authority,{mappingContext:'test',logicalDatabase:'app',collection:'items'},{maxRows:2,maxBytes:1048576});
+    if(catalog==='existing'){const anchor=new PostgreSQLDocumentStore(resource,source,opened.authority,{mappingContext:'test',logicalDatabase:'app',collection:'anchor'},{maxRows:2,maxBytes:1048576});await anchor.insertOne({...contextForSource(source,'anchor'),deadlineMs:Date.now()+30000},{_id:'anchor'});}
+    handle=sessions.create(source,{...contextForSource(source,'nested-session'),deadlineMs:Date.now()+30000});await sessions.start(handle);const sentinel=new Error('Injected outer primitive failure after nested success');
+    await assert.rejects(sessions.run(handle,{...contextForSource(source,'nested-action'),deadlineMs:Date.now()+30000},(_unit,context)=>withPostgreSQLUnit(source,context,async()=>{await store.insertOne(context,{_id:'rolled-back'});assert.deepEqual(await store.findEqual(context,{_id:'rolled-back'}),{_id:'rolled-back'});throw sentinel;})),error=>{assert.equal(error,sentinel);assert.equal(error.context.outcome,'rolled-back');return true;});
+    assert.equal(sessions.transactionState(handle),'active');assert.equal((await oracle.query('SELECT to_regclass($1) AS object',[q(schema)+'.items'])).rows[0].object,null);await sessions.commit(handle);assert.equal((await oracle.query('SELECT to_regclass($1) AS object',[q(schema)+'.items'])).rows[0].object,null);
+    if(catalog==='empty')assert.equal((await oracle.query('SELECT to_regclass($1) AS object',[q(schema)+'.__msq_scope_source'])).rows[0].object,null);else assert.equal((await oracle.query('SELECT count(*)::int AS n FROM '+q(schema)+'.anchor')).rows[0].n,1);
+    await store.insertOne({...contextForSource(source,'after-nested-rollback'),deadlineMs:Date.now()+30000},{_id:'committed'});assert.deepEqual(await store.findEqual({...contextForSource(source,'after-nested-read'),deadlineMs:Date.now()+30000},{_id:'committed'}),{_id:'committed'});assert.equal((await oracle.query('SELECT count(*)::int AS n FROM '+q(schema)+'.items')).rows[0].n,1);
+});
 
 for(const format of ['cjs','esm'])test(format+' three catalog containers do not consume a two-business-row limit; the third business row still fails',async t=>{
     const schema='budget_'+randomUUID().replaceAll('-','');await oracle.query('CREATE SCHEMA '+q(schema));
@@ -128,14 +152,23 @@ for(const variant of ['COMMIT','ROLLBACK','ABORTED-COMMIT'])test('confirmed '+va
     }};}});
     t.after(async()=>{await owner.close();await oracle.query('DROP SCHEMA '+q(schema)+' CASCADE');});
     const resource=await owner.connectEndpoint(endpoint,{schema,connectTimeoutMS:30000}),opened=await openConnectionLocalCatalog(resource),source=opened.source;
-    const context={...contextForSource(source,'post-settlement'),deadlineMs:Date.now()+30000},unit=await source.acquire(context);await unit.begin(context);
+    const context={...contextForSource(source,'post-settlement'),deadlineMs:Date.now()+30000},unit=await source.acquire(context);await unit.begin(context);let commitEvidence;beforeSqlUnitReturn(source,unit,evidence=>{commitEvidence=evidence.commit;});
     await runTemplate(resource,unit,context,'document-ddl',{schema,table:'pending'});
     if(variant==='ABORTED-COMMIT')await assert.rejects(runTemplate(resource,unit,context,'page',{schema,table:'absent',values:[0n,1048576n,true]}),{code:'DATABASE_ERROR'});
     let error,releasing;try{await(command==='COMMIT'?unit.commit(context):unit.rollback(context));}catch(caught){error=caught;}
     try{await unit.release();}catch(caught){releasing=caught;}
     assert.ok(error,'The failed connection must be reported without discarding confirmed settlement');assert.equal(error.context.phase,'post');assert.equal(error.context.outcome,tag==='COMMIT'?'committed':'rolled-back');assert.equal(unit.transactionState,'idle');assert.equal(releasing,undefined);
     assert.equal((await oracle.query('SELECT to_regclass($1) IS NOT NULL AS present',[schema+'.pending'])).rows[0].present,tag==='COMMIT');
+    assert.equal(commitEvidence,tag==='COMMIT'?'confirmed':'unconfirmed');
     await assert.rejects(source.acquire({...contextForSource(source,'no-post-reuse'),deadlineMs:Date.now()+30000}),{code:'CONNECTION_CLOSED'});
+});
+
+test('injected lost COMMIT acknowledgement never publishes confirmed evidence despite independent durable commit',async t=>{
+    const schema='budget_'+randomUUID().replaceAll('-','');await oracle.query('CREATE SCHEMA '+q(schema));const acknowledgement=new Error('Injected acknowledgement loss after actual COMMIT');let armed=true;
+    const owner=new PostgreSQLResourceOwner({gateFactory(driver,client){const gate=reserveClient(driver,client);return{...gate,async query(text,values,control){const result=await gate.query(text,values,control);if(armed&&text==='COMMIT'){armed=false;assert.equal(result.command,'COMMIT');assert.equal(gate.status(),'I');assert.equal((await oracle.query('SELECT to_regclass($1) IS NOT NULL AS present',[schema+'.pending'])).rows[0].present,true);throw acknowledgement;}return result;}};}});
+    t.after(async()=>{await owner.close();await oracle.query('DROP SCHEMA '+q(schema)+' CASCADE');});
+    const resource=await owner.connectEndpoint(endpoint,{schema,connectTimeoutMS:30000}),opened=await openConnectionLocalCatalog(resource),source=opened.source,context={...contextForSource(source,'unknown-acknowledgement'),deadlineMs:Date.now()+30000},unit=await source.acquire(context);await unit.begin(context);await runTemplate(resource,unit,context,'document-ddl',{schema,table:'pending'});let commitEvidence;beforeSqlUnitReturn(source,unit,evidence=>{commitEvidence=evidence.commit;});
+    await assert.rejects(unit.commit(context),error=>{assert.equal(error.context.phase,'commit');assert.equal(error.context.outcome,'unknown');return true;});await unit.release();assert.equal(armed,false);assert.equal(commitEvidence,'unconfirmed');assert.equal((await oracle.query('SELECT to_regclass($1) IS NOT NULL AS present',[schema+'.pending'])).rows[0].present,true);await assert.rejects(source.acquire({...contextForSource(source,'no-reuse-after-unknown'),deadlineMs:Date.now()+30000}),{code:'CONNECTION_CLOSED'});
 });
 
 test('natural COMMIT serialization error with Ready I remains rolled back after a subsequent backend disconnect',async t=>{

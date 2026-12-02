@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createError } from '../../core/errors';
 import type { SqlDriverResult, SqlExecutionContext, SqlSourcePort, SqlUnitOfWork } from '../../core/runtime/sql-port';
+import { beforeSqlUnitReturn } from '../../core/runtime/sql-source';
 import type { Resource } from './resources';
 import { attachConnectionLocalSource, checkMeta, connectionLocalSourceTypes, registeredSourceTypes, registeredCatalogTypes, runTemplate } from './catalog';
 import { compilePgTemplate, sourceProbeBody, type TemplateKind } from './compiler';
@@ -15,7 +16,7 @@ interface Snapshot {
 }
 interface Authority {
     readonly resource: Resource; readonly info: Resource['info']; readonly source: SqlSourcePort;
-    known?: Snapshot; readonly staged: WeakMap<SqlUnitOfWork, Snapshot>;
+    known?: Snapshot; readonly staged: WeakMap<SqlUnitOfWork, Snapshot>; readonly observedUnits: WeakSet<SqlUnitOfWork>;
 }
 const authorities = new WeakMap<ConnectionLocalCatalog, Authority>();
 function relation(row: readonly unknown[] | undefined, expected: string | undefined, kind: 'installed' | 'catalog'): string {
@@ -51,6 +52,11 @@ async function snapshot(resource: Resource, execute: Execute): Promise<Snapshot 
 function same(left: Snapshot, right: Snapshot): boolean {
     return left.kind === right.kind && left.sourceOid === right.sourceOid && left.catalogOid === right.catalogOid && JSON.stringify(left.row) === JSON.stringify(right.row) && JSON.stringify(left.probe) === JSON.stringify(right.probe);
 }
+function stage(data: Authority, unit: SqlUnitOfWork, current: Snapshot): void {
+    const previous=data.staged.get(unit);data.staged.set(unit,current);
+    onPostgreSQLOperationRollback(unit,()=>{if(data.staged.get(unit)===current){if(previous)data.staged.set(unit,previous);else data.staged.delete(unit);}});
+    if(!data.observedUnits.has(unit)){data.observedUnits.add(unit);beforeSqlUnitReturn(data.source,unit,evidence=>{const committed=data.staged.get(unit);if(evidence.commit==='confirmed'&&committed)data.known=committed;data.staged.delete(unit);});}
+}
 export function isConnectionLocalCatalog(value: unknown): value is ConnectionLocalCatalog { return !!value && typeof value === 'object' && authorities.has(value as ConnectionLocalCatalog); }
 export async function openConnectionLocalCatalog(resource: Resource, control: Pick<SqlExecutionContext,'signal'|'deadlineMs'> = {}): Promise<{source: SqlSourcePort; authority: ConnectionLocalCatalog}> {
     // Idle, trusted built-in catalog probes can establish absence without
@@ -62,7 +68,7 @@ export async function openConnectionLocalCatalog(resource: Resource, control: Pi
     const context = Object.freeze({...contextForSource(source,'open-local-catalog'),...control});
     const initial = empty ? undefined : await withPostgreSQLUnit(source,context,unit => snapshot(resource,(kind,values) => runTemplate(resource,unit,context,kind,{schema:resource.info.schema,values})));
     const authority: ConnectionLocalCatalog = Object.freeze({profile:'connection-local-catalog'});
-    authorities.set(authority,{resource,info:resource.info,source,known:initial,staged:new WeakMap()}); return {source,authority};
+    authorities.set(authority,{resource,info:resource.info,source,known:initial,staged:new WeakMap(),observedUnits:new WeakSet()}); return {source,authority};
 }
 export async function validateConnectionLocalCatalog(resource: Resource, unit: SqlUnitOfWork, context: SqlExecutionContext, authority: ConnectionLocalCatalog, write: boolean, target?: string): Promise<boolean> {
     const data = authorities.get(authority);
@@ -78,11 +84,11 @@ export async function validateConnectionLocalCatalog(resource: Resource, unit: S
         const generation = randomUUID(); await execute('scope-source-ddl'); await execute('catalog-ddl');
         await execute('scope-source-insert',[resource.info.databaseOid,resource.info.schemaOid,generation]);
         observed = await snapshot(resource,execute); if (!observed) throw createError('MAPPING_STALE','Connection-local catalog creation was not observed');
-        const current=observed;const previous=data.staged.get(unit);data.staged.set(unit,current);onPostgreSQLOperationRollback(unit,()=>{if(data.staged.get(unit)===current){if(previous)data.staged.set(unit,previous);else data.staged.delete(unit);}});
+        stage(data,unit,observed);
     } else if (!staged && !data.known) {
-        // A later unit sees only committed catalog state. A marker created by
-        // this still-active unit remains staged and cannot poison rollback.
-        data.known = observed;
+        // First observation and creation obey the same settlement boundary;
+        // an aborted first read cannot publish a permanent registration pin.
+        stage(data,unit,observed);
     }
     if (write) { await execute(observed.kind==='scope'?'scope-source-lock':'source-lock'); await execute('catalog-lock-write'); }
     else await execute(observed.kind==='scope'?'local-catalog-lock-read':'catalog-lock-read');

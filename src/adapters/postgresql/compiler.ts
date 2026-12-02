@@ -67,7 +67,7 @@ export function compilePgTemplate(kind: TemplateKind, args: TemplateArgs): Seale
         case 'page': {
             const bytes = '(pg_catalog.octet_length(canonical_key)::pg_catalog.int8 OPERATOR(pg_catalog.+) pg_catalog.octet_length(document_payload)::pg_catalog.int8 OPERATOR(pg_catalog.+) 8)';
             const within = `(${bytes} OPERATOR(pg_catalog.<=) $2::pg_catalog.int8 AND $3::pg_catalog.bool)`;
-            text = `SELECT row_key::pg_catalog.text,CASE WHEN ${within} THEN canonical_key END,CASE WHEN ${within} THEN document_payload END,codec_version::pg_catalog.text,schema_generation::pg_catalog.text,${bytes}::pg_catalog.text FROM ${table} WHERE row_key OPERATOR(pg_catalog.>) $1::pg_catalog.int8 ORDER BY row_key LIMIT 1`; break;
+            text = `SELECT row_key::pg_catalog.text,CASE WHEN ${within} THEN canonical_key END,CASE WHEN ${within} THEN document_payload END,codec_version::pg_catalog.text,schema_generation::pg_catalog.text,${bytes}::pg_catalog.text FROM ${table} WHERE $1::pg_catalog.int8 IS NULL OR row_key OPERATOR(pg_catalog.>) $1::pg_catalog.int8 ORDER BY row_key LIMIT 1`; break;
         }
         default: throw createError('INVALID_OPERATION', 'PostgreSQL template is unavailable');
     }

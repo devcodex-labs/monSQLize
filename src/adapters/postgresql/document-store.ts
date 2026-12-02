@@ -5,7 +5,8 @@ import { newDocumentIdentity } from '../../core/runtime/bson-values';
 import { matchesLogicalEquality, snapshotLogicalEquality } from '../../core/query/logical-equality';
 import { claimLogicalAliases, logicalAliasKey, validateLogicalAlias, type LogicalAlias } from '../../core/runtime/logical-alias';
 import type { SqlExecutionContext, SqlSourcePort, SqlUnitOfWork } from '../../core/runtime/sql-port';
-import { borrowSqlSessionUnit, deriveSqlReadContext } from '../../core/runtime/sql-session';
+import { deriveSqlReadContext } from '../../core/runtime/sql-session';
+import { beforeSqlUnitReturn } from '../../core/runtime/sql-source';
 import type { Resource } from './resources';
 import { quoteIdentifier, type TemplateKind } from './compiler';
 import { checkMeta, documentTypes, physicalBytes, runTemplate } from './catalog';
@@ -37,6 +38,7 @@ function decodePayload(value: unknown): Record<string, unknown> {
 export class PostgreSQLDocumentStore {
     readonly #table: string; readonly #alias: LogicalAlias; #pinned: { readonly generation: string; readonly oid: string } | undefined; #invalid = false;
     readonly #unitPins = new WeakMap<SqlUnitOfWork, {readonly generation: string; readonly oid: string}>();
+    readonly #observedUnits = new WeakSet<SqlUnitOfWork>();
     readonly #mappedRead: boolean;
     constructor(private readonly resource: Resource, private readonly source: SqlSourcePort, private readonly installation: CatalogAuthority, scope: DocumentScope, private readonly limits: DocumentLimits, private readonly authorize?: (aliases: readonly LogicalAlias[], table: string, write: boolean) => void, mapping?: DocumentMappingGrant) {
         this.#table = scope.table ?? scope.collection; quoteIdentifier(this.#table);
@@ -94,7 +96,8 @@ export class PostgreSQLDocumentStore {
                 else { descriptor.aliases.push(this.#alias); await this.execute(unit, context, 'registry-alias', [encodeAliases(descriptor.aliases), descriptor.generation]); }
             }
         }
-        const previous=this.#unitPins.get(unit);const pin={generation:descriptor.generation,oid:descriptor.oid};this.#unitPins.set(unit,pin);onPostgreSQLOperationRollback(unit,()=>{if(this.#unitPins.get(unit)===pin){if(previous)this.#unitPins.set(unit,previous);else this.#unitPins.delete(unit);}});return descriptor;
+        const previous=this.#unitPins.get(unit);const pin={generation:descriptor.generation,oid:descriptor.oid};this.#unitPins.set(unit,pin);onPostgreSQLOperationRollback(unit,()=>{if(this.#unitPins.get(unit)===pin){if(previous)this.#unitPins.set(unit,previous);else this.#unitPins.delete(unit);}});
+        if(!this.#observedUnits.has(unit)){this.#observedUnits.add(unit);beforeSqlUnitReturn(this.source,unit,evidence=>{const committed=this.#unitPins.get(unit);if(evidence.commit==='confirmed'&&committed)this.#pinned=committed;this.#unitPins.delete(unit);});}return descriptor;
     }
     async inspectMapping(context: SqlExecutionContext): Promise<void> { const reading=deriveSqlReadContext(context); await withPostgreSQLUnit(this.source,reading,unit=>this.resolve(unit,reading,false).then(()=>{})); }
     async insertOne(context: SqlExecutionContext, input: Record<string, unknown>): Promise<{ acknowledged: true; insertedId: unknown }> {
@@ -106,10 +109,8 @@ export class PostgreSQLDocumentStore {
         if (inputSnapshot._id == null) inputSnapshot._id = newDocumentIdentity();
         const payload = Buffer.from(encodeLogicalValue(inputSnapshot)); const canonical = keyBytes(inputSnapshot._id); const hash = createHash('sha256').update(canonical).digest();
         if (payload.length + canonical.length > this.limits.maxBytes) throw createError('RESOURCE_LIMIT', 'Document exceeds its byte budget');
-        let published: Descriptor | undefined;
-        const result = await withPostgreSQLUnit(this.source, context, async unit => {
+        return withPostgreSQLUnit(this.source, context, async unit => {
             const descriptor = await this.resolve(unit, context, true); if (!descriptor) throw createError('MAPPING_STALE', 'Document registration was not created');
-            published = descriptor;
             const bucket = await this.execute(unit, context, 'bucket', [hash, canonical]);
             if (bucket.rows.length) throw createError('DUPLICATE_KEY', 'PostgreSQL document identity already exists');
             const rowKey = (await this.execute(unit, context, 'next-row', [descriptor.generation])).rows[0]?.[0];
@@ -117,19 +118,16 @@ export class PostgreSQLDocumentStore {
             await this.execute(unit, context, 'insert', [BigInt(rowKey), hash, canonical, payload, descriptor.generation]);
             return { acknowledged: true as const, insertedId: inputSnapshot._id };
         }).catch(error => { if (error?.code === 'MAPPING_STALE' && this.#pinned) this.#invalid = true; throw error; });
-        if (published && !borrowSqlSessionUnit(this.source,context)) this.#pinned = { generation: published.generation, oid: published.oid }; return result;
     }
     async findEqual(context: SqlExecutionContext, query: Readonly<Record<string, unknown>>): Promise<Record<string, unknown> | null> {
         if (this.#invalid) throw createError('MAPPING_STALE', 'PostgreSQL document handle was invalidated');
         const criteria = snapshotLogicalEquality(query); const reading = deriveSqlReadContext(context);
-        let published: Descriptor | undefined;
-        const result = await withPostgreSQLUnit(this.source, reading, async unit => {
+        return withPostgreSQLUnit(this.source, reading, async unit => {
             const descriptor = await this.resolve(unit, reading, false); if (!descriptor) return null;
-            published = descriptor;
-            let after = 0n; let bytes = 0;
+            let after: bigint | null = null; let bytes = 0;
             for (let seen = 0; seen <= this.limits.maxRows; seen++) {
                 const remaining = this.limits.maxBytes - bytes;
-                const row = (await this.execute(unit, reading, 'page', [after, BigInt(remaining), seen < this.limits.maxRows])).rows[0]; if (!row) return null;
+                const row: readonly unknown[] | undefined = (await this.execute(unit, reading, 'page', [after, BigInt(remaining), seen < this.limits.maxRows])).rows[0]; if (!row) return null;
                 if (typeof row[5] !== 'string' || !/^[0-9]+$/.test(row[5])) throw createError('VALUE_DECODE_FAILED', 'PostgreSQL document byte length is invalid');
                 const rowBytes = BigInt(row[5]);
                 if (seen === this.limits.maxRows || rowBytes > BigInt(remaining)) throw createError('RESOURCE_LIMIT', 'Document equality query exceeds its materialization budget');
@@ -142,6 +140,5 @@ export class PostgreSQLDocumentStore {
             }
             return null;
         }).catch(error => { if (error?.code === 'MAPPING_STALE' && this.#pinned) this.#invalid = true; throw error; });
-        if (published && !borrowSqlSessionUnit(this.source,reading)) this.#pinned = { generation: published.generation, oid: published.oid }; return result;
     }
 }
