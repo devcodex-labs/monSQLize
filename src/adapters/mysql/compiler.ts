@@ -136,6 +136,7 @@ export function templateData(value: CompiledTemplate): TemplateData {
 function parameter(column: MySQLTableColumn): string {
     if (column.type === 'string') return 'CAST(? AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin';
     if (column.type === 'binary') return 'CAST(? AS BINARY)';
+    if (column.type === 'decimal-string') return `CAST(? AS DECIMAL(${column.precision},${column.scale}))`;
     return 'CAST(? AS DECIMAL(20,0))';
 }
 

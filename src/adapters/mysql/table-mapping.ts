@@ -6,14 +6,17 @@ import type { CurrentMySQLDefinition } from './current-definition';
 
 const integerWidths = new Map([['TINYINT', 8], ['SMALLINT', 16], ['MEDIUMINT', 24], ['INT', 32], ['BIGINT', 64]]);
 
-export interface MySQLTableColumn {
+interface MySQLTableColumnBase {
     readonly name: string;
     readonly physicalType: string;
-    readonly type: ServerValueKind;
-    readonly width: number;
     readonly nullable: boolean;
     readonly unsigned: boolean;
 }
+
+export type MySQLTableColumn = MySQLTableColumnBase & (
+    { readonly type: 'decimal-string'; readonly precision: number; readonly scale: number }
+    | { readonly type: Exclude<ServerValueKind, 'decimal-string'>; readonly width: number }
+);
 
 export interface MySQLTableLayout {
     readonly keys: readonly MySQLTableColumn[];
@@ -53,6 +56,13 @@ function column(tokens: readonly SqlToken[], binaryCollation: boolean): MySQLTab
     const bits = integerWidths.get(physicalType);
     const integer = bits && /^(?:\( 1 \) )?(UNSIGNED )?(NOT NULL|DEFAULT NULL)$/.exec(suffix);
     if (integer) return { name, physicalType, type: bits === 64 ? 'bigint' : 'number', width: bits, nullable: integer[2] === 'DEFAULT NULL', unsigned: !!integer[1] };
+    if (physicalType === 'DECIMAL') {
+        const decimal = /^\( ([1-9][0-9]?) , (0|[1-9][0-9]?) \) (NOT NULL|DEFAULT NULL)$/.exec(suffix);
+        if (!decimal) return invalid('COLUMN_NATIVE_DEPENDENCIES');
+        const precision = Number(decimal[1]), scale = Number(decimal[2]);
+        if (precision > 65 || scale > Math.min(precision, 30)) return invalid('COLUMN_NATIVE_DEPENDENCIES');
+        return { name, physicalType, type: 'decimal-string', precision, scale, nullable: decimal[3] === 'DEFAULT NULL', unsigned: false };
+    }
     const variable = /^\( ([1-9][0-9]{0,4}) \) (?:(CHARACTER SET UTF8MB4 COLLATE UTF8MB4_0900_BIN|COLLATE UTF8MB4_0900_BIN) )?(NOT NULL|DEFAULT NULL)$/.exec(suffix);
     if (!variable || physicalType !== 'VARBINARY' && (physicalType !== 'VARCHAR' || !binaryCollation && !variable[2])
         || physicalType === 'VARBINARY' && variable[2]) return invalid('COLUMN_NATIVE_DEPENDENCIES');
@@ -97,8 +107,10 @@ export function inspectMySQLTable(mapping: ServerTableMapping, definition: Curre
     }
     const mapped = (name: string, type: ServerValueKind): MySQLTableColumn => {
         const field = physical.get(name);
-        const numeric = field && integerWidths.has(field.physicalType) && ['bigint', 'number', 'boolean'].includes(type);
-        if (!field || field.type !== type && !numeric) return invalid('COLUMN_CODEC_MISMATCH');
+        if (!field) return invalid('COLUMN_CODEC_MISMATCH');
+        if (field.type === type) return field;
+        if (field.type === 'decimal-string' || !integerWidths.has(field.physicalType)
+            || (type !== 'bigint' && type !== 'number' && type !== 'boolean')) return invalid('COLUMN_CODEC_MISMATCH');
         return { ...field, type };
     };
     const keyNames = mapping.key.columns;
@@ -116,7 +128,7 @@ export function inspectMySQLTable(mapping: ServerTableMapping, definition: Curre
     } else {
         for (const [name, field] of physical) {
             if (keyNames.includes(name)) continue;
-            if (name === '_id' || field.type === 'bigint') return invalid('COLUMN_EXPLICIT_CODEC_REQUIRED');
+            if (name === '_id' || field.type === 'bigint' || field.type === 'decimal-string') return invalid('COLUMN_EXPLICIT_CODEC_REQUIRED');
             fields.set(name, field);
         }
     }

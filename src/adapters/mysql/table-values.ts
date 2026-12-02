@@ -8,6 +8,18 @@ function failure(read: boolean): never {
     throw createError(read ? 'VALUE_DECODE_FAILED' : 'VALUE_ENCODE_FAILED', 'Value is outside the mapped MySQL column domain');
 }
 
+function decimal(column: Extract<MySQLTableColumn, { type: 'decimal-string' }>, value: unknown, read: boolean): string {
+    const match = typeof value === 'string' ? /^(-?)([0-9]+)(?:\.([0-9]+))?$/.exec(value) : null;
+    if (!match || match[0] !== value) return failure(read);
+    const whole = match[2].replace(/^0+(?=\d)/, ''), fraction = match[3] ?? '';
+    let scale = fraction.length;
+    while (scale > 0 && fraction[scale - 1] === '0') scale--;
+    const integerDigits = whole === '0' ? 0 : whole.length;
+    if (integerDigits > column.precision - column.scale || scale > column.scale) return failure(read);
+    if (!integerDigits && !scale) return '0';
+    return match[1] + whole + (scale ? '.' + fraction.slice(0, scale) : '');
+}
+
 function convert(column: MySQLTableColumn, value: unknown, read: boolean): unknown {
     if (value === null) return column.nullable ? null : failure(read);
     switch (column.type) {
@@ -23,6 +35,8 @@ function convert(column: MySQLTableColumn, value: unknown, read: boolean): unkno
             if (read && (value === '0' || value === '1')) return value === '1';
             if (!read && typeof value === 'boolean') return value ? 1 : 0;
             return failure(read);
+        case 'decimal-string':
+            return decimal(column, value, read);
         case 'number':
         case 'bigint': {
             let integer: bigint;

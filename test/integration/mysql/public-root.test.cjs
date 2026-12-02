@@ -273,6 +273,61 @@ for (const format of formats) {
         assert.deepEqual((await oracle.query(`SELECT id FROM ${table}`))[0], []);
     });
 
+    test(format + ' MySQL mapped DECIMAL binds exact precision and scale in keys and values', async t => {
+        const f = await fixture(t, format, { empty: true }), table = quote(f.database) + '.decimal_items';
+        await oracle.query(`CREATE TABLE ${table} (id INT NOT NULL, native_key DECIMAL(65,30) NOT NULL,
+            whole_key DECIMAL(65,0) NOT NULL,
+            price DECIMAL(20,4) DEFAULT NULL, fraction DECIMAL(3,3) DEFAULT NULL, units DECIMAL(4,0) DEFAULT NULL,
+            PRIMARY KEY(id,native_key,whole_key)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+        const mapping = { mode: 'table', table: 'decimal_items', key: { columns: ['id', 'native_key', 'whole_key'], kind: 'compound',
+            codecs: ['number', 'decimal-string', 'decimal-string'] }, fields: { price: { column: 'price', type: 'decimal-string' },
+            fraction: { column: 'fraction', type: 'decimal-string' }, units: { column: 'units', type: 'decimal-string' } } };
+        const root = f.root({ mappings: { '["app","items"]': mapping } });
+        const items = (await root.connect()).collection('items');
+        const prefix = '9'.repeat(35) + '.' + '1'.repeat(29), maximum = '9'.repeat(65);
+        const first = { id: 1, native_key: prefix + '2', whole_key: maximum };
+        const adjacent = { ...first, native_key: prefix + '3' };
+        const negative = { id: 1, native_key: '-' + adjacent.native_key, whole_key: '-' + maximum };
+        const zero = { id: 1, native_key: '0', whole_key: '0' };
+        const equivalent = { id: 1, native_key: '0' + first.native_key + '00', whole_key: '00' + maximum + '.000' };
+        assert.deepEqual(await items.insertOne({ _id: equivalent,
+            price: '00012.340000', fraction: '-0.01000', units: '-0.000' }), { acknowledged: true, insertedId: first });
+        await assert.rejects(items.insertOne({ _id: first }), { code: 'DUPLICATE_KEY' });
+        assert.deepEqual(await items.insertOne({ _id: { id: 1, native_key: '-00.00', whole_key: '-0.0' } }),
+            { acknowledged: true, insertedId: zero });
+        await oracle.query(`INSERT INTO ${table}(id,native_key,whole_key,price,fraction,units) VALUES (?,?,?,?,?,?)`,
+            [adjacent.id, adjacent.native_key, adjacent.whole_key, '9999999999999999.9999', '0.999', '-9999']);
+        await oracle.query(`INSERT INTO ${table}(id,native_key,whole_key) VALUES (?,?,?)`, [negative.id, negative.native_key, negative.whole_key]);
+        assert.deepEqual((await oracle.query(`SELECT id,CAST(native_key AS CHAR) AS value,CAST(price AS CHAR) AS price,
+            CAST(whole_key AS CHAR) AS whole_key,CAST(fraction AS CHAR) AS fraction,CAST(units AS CHAR) AS units
+            FROM ${table} ORDER BY id,native_key,whole_key`))[0], [
+            { id: 1, value: negative.native_key, whole_key: negative.whole_key, price: null, fraction: null, units: null },
+            { id: 1, value: '0.' + '0'.repeat(30), whole_key: '0', price: null, fraction: null, units: null },
+            { id: 1, value: first.native_key, whole_key: maximum, price: '12.3400', fraction: '-0.010', units: '0' },
+            { id: 1, value: adjacent.native_key, whole_key: maximum, price: '9999999999999999.9999', fraction: '0.999', units: '-9999' },
+        ]);
+        assert.deepEqual(await items.findOne({ _id: equivalent, price: '12.34000', fraction: '-0.0100' }),
+            { _id: first, price: '12.34', fraction: '-0.01', units: '0' });
+        assert.deepEqual(await items.findOne({ _id: adjacent }),
+            { _id: adjacent, price: '9999999999999999.9999', fraction: '0.999', units: '-9999' });
+        assert.deepEqual(await items.findOne({ _id: negative }), { _id: negative, price: null, fraction: null, units: null });
+        assert.equal(await items.findOne({ _id: first, price: '12.3401' }), null);
+        for (const fields of [{ price: '12.34567' }, { price: '10000000000000000' }, { price: '1e3' }, { price: 12.34 },
+            { fraction: '1.001' }, { units: '1.001' }, { _id: { ...adjacent, id: 2, native_key: adjacent.native_key + '5' } },
+            { _id: { ...first, id: 2, whole_key: '1' + '0'.repeat(65) } }]) {
+            await assert.rejects(items.insertOne({ _id: { id: 2, native_key: '1', whole_key: '1' }, ...fields }), error => error.code === 'VALUE_ENCODE_FAILED'
+                && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        }
+        assert.deepEqual((await oracle.query(`SELECT id FROM ${table} WHERE id=2`))[0], []);
+        await assert.rejects(items.findOne({ price: '12.34567' }), error => error.code === 'VALUE_ENCODE_FAILED'
+            && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        await oracle.query(`ALTER TABLE ${table} MODIFY price DECIMAL(21,4) DEFAULT NULL`);
+        await assert.rejects(items.findOne({ _id: first }), error => error.code === 'MAPPING_STALE'
+            && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        const refreshed = f.root({ mappings: { '["app","items"]': mapping } });
+        assert.equal((await (await refreshed.connect()).collection('items').findOne({ _id: first })).price, '12.34');
+    });
+
     test(format + ' MySQL table admission charges unmapped metadata rows and observes uniqueness settings', async t => {
         const f = await fixture(t, format, { empty: true }), table = quote(f.database) + '.budget_items';
         const columns = Array.from({ length: 40 }, (_, index) => `extra${index} int`).join(',');
