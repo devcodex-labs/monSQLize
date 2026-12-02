@@ -10,6 +10,7 @@ const { runtimeEntryBoundaries } = require('../../scripts/build-runtime-assets.c
 for (const format of ['cjs', 'esm']) for (const [backend, source] of [
     ['postgresql', 'src/adapters/postgresql/document-mapping.ts'],
     ['sqlite', 'src/adapters/sqlite/sql-plan.ts'],
+    ['mysql', 'src/adapters/mysql/document-mapping.ts'],
 ]) test(format + ' build rejects a direct private ' + backend + ' authority outside its adapter asset', async () => {
     const root = resolve(__dirname, '../..'), outfile = 'dist/' + format + '/forbidden-authority.' + (format === 'cjs' ? 'cjs' : 'mjs');
     await assert.rejects(build({ absWorkingDir: root, stdin: {

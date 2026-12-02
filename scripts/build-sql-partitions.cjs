@@ -4,6 +4,7 @@ const groups = Object.freeze({
     'sql-core': ['src/core/runtime/sql-source', 'src/core/runtime/sql-session', 'src/core/runtime/sql-port', 'src/core/runtime/sql-public-transactions'],
     'sqlite-runtime': ['src/entry/runtime-sqlite-public', 'src/entry/runtime-sqlite-slice'],
     'postgresql-runtime': ['src/entry/runtime-postgresql-public', 'src/adapters/postgresql/config', 'src/adapters/postgresql/installation-registry', 'src/entry/runtime-administration', 'src/adapters/postgresql/installation-manager'],
+    'mysql-runtime': ['src/entry/runtime-mysql-public', 'src/adapters/mysql/config'],
 });
 
 /** Only explicit authority boundaries are externalized. Backend-private
@@ -39,13 +40,12 @@ function assertSqlPartition(root, asset, metafile) {
     for (const file of inputs) {
         const name = relative(root, file).replace(/\\/g, '/');
         const backend = /^src\/adapters\/(sqlite|postgresql|mysql)\//.exec(name)?.[1];
-        // MySQL's pure normalizer is the only current cross-asset exception.
-        // The native/resource graph must join its own asset with the host.
-        if (backend && !(backend === 'mysql' && name === 'src/adapters/mysql/config.ts') && asset !== backend + '-runtime') {
+        if (backend && asset !== backend + '-runtime') {
             throw new Error(`${asset} duplicates ${backend}-runtime authority: ${name}`);
         }
         const entryOwner = /^src\/entry\/runtime-sqlite-/.test(name) ? 'sqlite-runtime'
-            : /^src\/entry\/runtime-postgresql-/.test(name) || name === 'src/entry/runtime-administration.ts' ? 'postgresql-runtime' : undefined;
+            : /^src\/entry\/runtime-postgresql-/.test(name) || name === 'src/entry/runtime-administration.ts' ? 'postgresql-runtime'
+            : /^src\/entry\/runtime-mysql-/.test(name) ? 'mysql-runtime' : undefined;
         if (entryOwner && asset !== entryOwner) throw new Error(`${asset} duplicates ${entryOwner} authority: ${name}`);
     }
     for (const [owner, sources] of Object.entries(groups)) {

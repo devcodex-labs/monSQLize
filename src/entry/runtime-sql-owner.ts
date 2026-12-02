@@ -11,13 +11,17 @@ export type { SqlPublicTransaction, SqlTransactionOptions } from '../core/runtim
 import type { TransactionStats } from '../../types/transaction';
 import type { SqlRootLifecycle } from '../types/internal/sql-root-lifecycle';
 export type SqlBackend = 'sqlite' | 'postgresql' | 'mysql';
-export interface SqlCollectionSlice {
+interface SqlScopedMethods {
+    /** Adapter methods outside the base slice receive the root generation fence. */
+    scopedMethods?(assertCurrent: () => void): Readonly<Record<string, (...args: never[]) => unknown>>;
+}
+export interface SqlCollectionSlice extends SqlScopedMethods {
     getNamespace(): { iid: string; type: SqlBackend; db: string; collection: string };
     insertOne(document: Record<string, unknown>, options?: InsertOneSimplifiedOptions): Promise<{ acknowledged: true; insertedId: unknown }>;
     findOne(query?: Readonly<Record<string, unknown>>, options?: unknown): Promise<Record<string, unknown> | null>;
     raw(): unknown;
 }
-export interface SqlDatabaseSlice {
+export interface SqlDatabaseSlice extends SqlScopedMethods {
     readonly name: string;
     collection(name: string): SqlCollectionSlice;
     raw(): unknown;
@@ -134,12 +138,15 @@ export class RuntimeSqlOwner<TRuntime extends object> {
                 backend: owner.backend, phase: 'validate', outcome: 'not-started', operationId: randomUUID(),
             });
         };
-        return Object.freeze({ name: database.name,
+        return Object.freeze({
+            ...database.scopedMethods?.(liveSql),
+            name: database.name,
             ...(sql ? { sql: async (...args: unknown[]) => { liveSql(); return sql.sql(...args); },
                 prepare: async (...args: unknown[]) => { liveSql(); return sql.prepare(...args); } } : {}),
             collection: (collectionName: string) => {
                 live(); const collection = database.collection(collectionName);
                 return Object.freeze({
+                    ...collection.scopedMethods?.(liveSql),
                     getNamespace: () => { live(); return collection.getNamespace(); },
                     raw: () => { live(); return collection.raw(); },
                     insertOne: (document: Record<string, unknown>, options?: InsertOneSimplifiedOptions) => { live(); return collection.insertOne(document, options); },

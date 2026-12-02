@@ -1,7 +1,7 @@
 # MySQL mechanism tests
 
-These tests cover internal adapter components. Passing them does not qualify
-the default public MySQL host or the complete four-backend feature.
+These suites cover internal adapter components and registered documents through
+the default SDK root. The scope of each result is listed below.
 
 Use a dedicated Windows-local MySQL 8.4.13 fixture with the exact reviewed
 server/PDB and guard build. The fixture must own its data directory, use an
@@ -24,6 +24,7 @@ with `node --test --test-concurrency=1 <test-file>`. For example:
 
 | Test file | Scope |
 |---|---|
+| `public-root.test.cjs` | Published CJS and ESM roots, registered document insert/read, startup mapping validation, same-lease policy and closing/reopening |
 | `directory-native.test.cjs` | Four fixed TABLE/VIEW names, current THD, name locks, schema existence and native refusal paths |
 | `.generated/test-dist/test/integration/mysql/catalog-authority.test.js` | Positive ordinary directory admission, source isolation, hidden legacy, actual permissions and SDK error mapping |
 | `.generated/test-dist/test/integration/mysql/manifest-catalog.test.js` | Existing manifest/counter transactions and side-effect protection |
@@ -60,5 +61,10 @@ permissions or strengthen connection-local identity. Runtime
 proof and remain implementation work. Complete native resource budgets,
 installation/recovery and public-host acceptance remain open.
 
-`npm run test:mysql:real` currently runs an earlier subset. It must not be
-reported as having run every mechanism suite listed here.
+`npm run test:mysql:public` builds both package formats and exercises the
+default root against the owned fixture. The suite creates an already-registered
+catalog independently of the SDK and verifies its effects through a separate
+SQL connection. For a read or write on a fresh empty catalog, the operation
+reports `SQL_POLICY_UNRESOLVED` while automatic initialization is pending.
+
+`npm run test:mysql:real` runs a subset of the internal mechanisms.

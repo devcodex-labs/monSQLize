@@ -1,7 +1,7 @@
 {
-  "comment": "Root, CLI, error and coordination ceilings are unchanged. SQL source/session authority now has one sql-core asset per format; SQLite and PostgreSQL business/administration graphs import it. Per-backend private receipts stay together. Optional drivers remain external. This is a private packaging boundary, not a new public entry or product readiness claim.",
+  "comment": "Each SQL backend imports one shared source/session authority per format. MySQL keeps its public composition and private receipts in one asset. Optional database drivers stay external.",
   "historicalSqlReturnRestorationRationale": "The former monolithic SQL limit520000 covered authenticated return hooks and cleanup contexts. Before partition it measured CJS519134/ESM514359. Its former budget failures remain in task evidence.",
-  "sqlPartitionRationale": "The factory ceiling is reduced from520000 to40000. Each new private asset and their sum are bounded. Initial partition totals CJS585344/ESM573304 versus former519134/514359, increases66210/58945 caused by repeated pure configuration/codecs and boundary glue, not a total size reduction. Source/session WeakMaps and Symbols are never duplicated; actual build metafiles enforce authority ownership. Future MySQL host code remains separate unfinished work.",
+  "sqlPartitionRationale": "The factory ceiling remains 40000. The original SQLite/PostgreSQL budget remains in force. Separate MySQL and all-SQL limits cover the private MySQL graph, measured near 289 KB CJS and 285 KB ESM. Build metafiles enforce the owner of source/session authorities.",
   "artifacts": {
     "dist/cjs/index.cjs": 900000,
     "dist/esm/index.mjs": 897000,
@@ -14,6 +14,8 @@
     "dist/esm/adapters/sqlite-runtime.mjs": 235000,
     "dist/cjs/adapters/postgresql-runtime.cjs": 305000,
     "dist/esm/adapters/postgresql-runtime.mjs": 300000,
+    "dist/cjs/adapters/mysql-runtime.cjs": 300000,
+    "dist/esm/adapters/mysql-runtime.mjs": 295000,
     "dist/shared/administrative-settlement.cjs": 6000,
     "dist/shared/mysql-native-gate.cjs": 1000,
     "dist/cjs/administration.cjs": 2500,
@@ -31,6 +33,14 @@
     "sql-esm": {
       "maximumBytes": 625000,
       "files": ["dist/esm/adapters/sql-runtime.mjs", "dist/esm/adapters/sql-core.mjs", "dist/esm/adapters/sqlite-runtime.mjs", "dist/esm/adapters/postgresql-runtime.mjs"]
+    },
+    "sql-all-cjs": {
+      "maximumBytes": 935000,
+      "files": ["dist/cjs/adapters/sql-runtime.cjs", "dist/cjs/adapters/sql-core.cjs", "dist/cjs/adapters/sqlite-runtime.cjs", "dist/cjs/adapters/postgresql-runtime.cjs", "dist/cjs/adapters/mysql-runtime.cjs"]
+    },
+    "sql-all-esm": {
+      "maximumBytes": 920000,
+      "files": ["dist/esm/adapters/sql-runtime.mjs", "dist/esm/adapters/sql-core.mjs", "dist/esm/adapters/sqlite-runtime.mjs", "dist/esm/adapters/postgresql-runtime.mjs", "dist/esm/adapters/mysql-runtime.mjs"]
     }
   }
 }

@@ -65,6 +65,8 @@ try {
         'dist/esm/adapters/sqlite-runtime.mjs',
         'dist/cjs/adapters/postgresql-runtime.cjs',
         'dist/esm/adapters/postgresql-runtime.mjs',
+        'dist/cjs/adapters/mysql-runtime.cjs',
+        'dist/esm/adapters/mysql-runtime.mjs',
         'dist/cjs/runtime-configuration.cjs',
         'dist/esm/runtime-configuration.mjs',
         'dist/cjs/core/errors.cjs',
@@ -107,6 +109,7 @@ try {
             ];
             for (const root of roots) assert(Object.isFrozen(root.getDefaults()));
             await assert.rejects(roots[0].connect(), { code: 'SQLITE_DRIVER_UNAVAILABLE' });
+            await assert.rejects(roots[2].connect(), { code: 'MYSQL_DRIVER_UNAVAILABLE' });
             await Promise.all(roots.map(root => root.close()));
         })().catch(error => { console.error(error); process.exitCode = 1; });
     `;

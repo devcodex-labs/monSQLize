@@ -7,6 +7,7 @@ import { SQLitePublicRootHost } from './runtime-sqlite-public';
 import type { Logger } from '../core/logger';
 import { normalizePostgreSQLConfig } from '../adapters/postgresql/config';
 import { normalizeMySQLConfig } from '../adapters/mysql/config';
+import { MySQLPublicRootHost } from './runtime-mysql-public';
 import { createPostgreSQLHostFactory } from './runtime-postgresql-public';
 import { PostgreSQLInstallationRegistry } from '../adapters/postgresql/installation-registry';
 import { registerPostgreSQLAdministrativeTarget } from './runtime-administration';
@@ -65,11 +66,9 @@ export function createRuntimeSqlOwner<TRuntime extends { emit(event: string, pay
     }
     if (isMySQL(options)) {
         const normalized: MySQLOptions = Object.freeze({ ...options, config: normalizeMySQLConfig(options.config, options.database ?? options.databaseName) });
-        const selected = additional.mysql;
-        return new RuntimeSqlOwner(runtime, generation => {
-            if (!selected) throw createError('INVALID_OPERATION', 'MySQL root host must be registered by the entry composition');
-            return selected(normalized, identity(), generation, context);
-        }, onState);
+        const selected = additional.mysql ?? ((config: MySQLOptions, id: string, generation: number) =>
+            new MySQLPublicRootHost(config, id, generation, context));
+        return new RuntimeSqlOwner(runtime, generation => selected(normalized, identity(), generation, context), onState);
     }
     throw createError('INVALID_CONFIG', 'Explicit SQL type requires its matching configuration');
 }

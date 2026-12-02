@@ -34,7 +34,7 @@ test('npm pack --dry-run includes dist publish artifacts', () => {
     for (const format of ['cjs', 'esm']) {
         const extension = format === 'cjs' ? 'cjs' : 'mjs';
         assert.ok(files.includes('dist/' + format + '/adapters/sql-runtime.' + extension));
-        for (const asset of ['sql-core', 'sqlite-runtime', 'postgresql-runtime']) {
+        for (const asset of ['sql-core', 'sqlite-runtime', 'postgresql-runtime', 'mysql-runtime']) {
             assert.ok(files.includes('dist/' + format + '/adapters/' + asset + '.' + extension));
         }
         assert.ok(files.includes('dist/' + format + '/runtime-configuration.' + extension));

@@ -115,6 +115,7 @@ async function buildRuntimeAssets(root, format, sourcemap) {
         ['src/entry/runtime-sql-core.ts', 'adapters/sql-core'],
         ['src/entry/runtime-sqlite-asset.ts', 'adapters/sqlite-runtime'],
         ['src/entry/runtime-postgresql-asset.ts', 'adapters/postgresql-runtime'],
+        ['src/entry/runtime-mysql-asset.ts', 'adapters/mysql-runtime'],
         ['src/entry/runtime-sql-host-factory.ts', 'adapters/sql-runtime'],
         ['src/entry/runtime-configuration.ts', 'runtime-configuration'],
     ]) {

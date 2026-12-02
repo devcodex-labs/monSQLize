@@ -40,7 +40,8 @@ export class MySQLRegisteredDocumentStore {
     readonly #unitPins=new WeakMap<SqlUnitOfWork,Pin>();#pinned?:Pin;#invalid=false;
     readonly #observedUnits=new WeakSet<SqlUnitOfWork>();
     constructor(private readonly owner:MySQLResourceOwner,private readonly source:SqlSourcePort,private readonly authority:MySQLCatalogAuthority,private readonly scope:Scope,limits:MySQLManifestLimits,
-        private readonly authorize?:(aliases:readonly LogicalAlias[],table:string,write:boolean)=>void,mapping?:MySQLDocumentMapping,metadataLimits:MySQLManifestLimits=limits){
+        private readonly authorize?:(aliases:readonly LogicalAlias[],table:string,write:boolean)=>void,mapping?:MySQLDocumentMapping,metadataLimits:MySQLManifestLimits=limits,
+        private readonly configuredAliases?:()=>ReadonlyArray<{alias:LogicalAlias;table:string}>){
         assertMySQLSource(owner,source);this.#table=scope.table??scope.collection;quoteIdentifier(this.#table);if(/^__msq_/i.test(this.#table))throw createError('MAPPING_INVALID','A document cannot use a reserved physical name');
         this.#alias=Object.freeze({context:scope.mappingContext,database:scope.database,collection:scope.collection});validateLogicalAlias(this.#alias);
         if(!Number.isSafeInteger(limits.maxBytes)||limits.maxBytes<1||!Number.isSafeInteger(limits.maxRows)||limits.maxRows<1)throw createError('INVALID_ARGUMENT','MySQL document allowances must be positive integers');this.#limits=Object.freeze({...limits});
@@ -60,7 +61,17 @@ export class MySQLRegisteredDocumentStore {
         for(const entry of manifest.objects){const name=await canonicalMySQLPhysicalName(this.owner,this.source,context,unit,entry.physicalName,budget);if(seen.has(name))throw createError('MAPPING_INVALID','MySQL catalog names overlap after actual server folding');seen.add(name);if(name!==actual&&entry.aliases.some(alias=>logicalAliasKey(alias)===logicalAliasKey(this.#alias)))throw createError('MAPPING_INVALID','MySQL logical alias already belongs to another physical object');if(name===actual)object=entry;}
         const prior=this.#pinned??this.#unitPins.get(unit);
         if(!object)throw createError(prior?'MAPPING_STALE':'MAPPING_INVALID','MySQL document registration is missing');
-        this.authorize?.([this.#alias,...object.aliases],actual,write);
+        const aliases = [this.#alias, ...object.aliases];
+        if (write && this.configuredAliases) {
+            for (const mapping of this.configuredAliases()) {
+                if (mapping.table === this.#table || mapping.table === actual ||
+                    await canonicalMySQLPhysicalName(this.owner, this.source, context, unit, mapping.table, budget) === actual) {
+                    aliases.push(mapping.alias);
+                }
+            }
+        }
+        try { this.authorize?.(aliases,actual,write); }
+        catch (error) { throw error instanceof Error ? this.validation(context,error) : error; }
         if(!object.aliases.some(alias=>logicalAliasKey(alias)===logicalAliasKey(this.#alias))&&(write||!this.#mappedRead))throw createError('MAPPING_INVALID','MySQL document alias is not registered');
         if(prior&&(prior.generation!==object.generation||prior.actual!==actual))throw createError('MAPPING_STALE','MySQL document generation changed');
         let witness=prior?.witness;
