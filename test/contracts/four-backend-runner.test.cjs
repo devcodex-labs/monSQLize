@@ -30,8 +30,9 @@ test('all batches select every frozen A04 ID once per section', () => {
         ids.add(id);
     }
     for (const [section, count] of Object.entries(result.index.counts)) assert.equal(bySection.get(section).size, count);
-    assert.equal(result.summary.selected, 4200);
-    assert.equal(result.summary.resolved, 4200);
+    assert.equal(bySection.get('probe').size, 16);
+    assert.equal(result.summary.selected, 4212);
+    assert.equal(result.summary.resolved, 4212);
     assert.equal(result.summary.passed, 0);
 });
 
@@ -80,6 +81,19 @@ test('missing dedicated server fixtures do not produce successful acceptance', (
     const result = run(['--backends=mysql,postgresql', '--case=public.document-roundtrip'], 1);
     assert.deepEqual(result.summary, { selected: 2, resolved: 2, passed: 0, failed: 0, blocked: 2 });
     assert(result.results.every(row => row.reason === 'Fixture environment missing'));
+});
+
+test('transaction cases are selected independently with the same four document backends', () => {
+    const ids = ['public.transaction-abort', 'public.transaction-commit', 'public.with-transaction'];
+    const result = run(['--batch=B02', ...ids.map(id => '--case=' + id), '--selection'], 0);
+    assert.deepEqual(result.summary, { selected: 12, resolved: 12, passed: 0, failed: 0, blocked: 0 });
+    for (const id of ids) {
+        assert.deepEqual(result.results.filter(row => row.id === id).map(row => row.backend).sort(), ['mongodb', 'mysql', 'postgresql', 'sqlite']);
+    }
+    const missing = run(['--backends=mysql', '--case=public.transaction-commit'], 1);
+    assert.equal(missing.results.length, 1);
+    assert.equal(missing.results[0].id, 'public.transaction-commit');
+    assert.equal(missing.results[0].reason, 'Fixture environment missing');
 });
 
 test('invalid fixture input retains bounded failure evidence without environment values', () => {

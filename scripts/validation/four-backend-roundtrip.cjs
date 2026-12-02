@@ -8,9 +8,7 @@ const { pathToFileURL } = require('node:url');
 const { digest } = require('./generate-four-backend-index.cjs');
 
 const root = resolve(__dirname, '../..');
-const id = 'public.document-roundtrip';
-// Include the file result so a failure before tests register is observable.
-const casePattern = '(entry: public[.]document-roundtrip|public-root[.]test[.](cjs|js))$';
+const publicCases = ['public.document-roundtrip', 'public.transaction-abort', 'public.transaction-commit', 'public.with-transaction'];
 const fixtures = {
     mongodb: { label: 'MongoDB', deployment: 'managed-local', file: '.generated/test-dist/test/integration/mongodb/public-root.test.js' },
     sqlite: { label: 'SQLite', deployment: 'named-memory', file: '.generated/test-dist/test/integration/sqlite/public-root.test.js' },
@@ -22,9 +20,9 @@ const fixtures = {
         environment: ['MONSQLIZE_TEST_MYSQL_CONFIG'] },
 };
 
-const cases = Object.entries(fixtures).map(([backend, fixture]) => ({
+const cases = Object.entries(fixtures).flatMap(([backend, fixture]) => publicCases.map(id => ({
     id, backend, batches: ['B02'], layers: ['integration'], profile: 'document', deployment: fixture.deployment,
-}));
+})));
 
 function checkGenerated(backend, inputFingerprints) {
     const contractPath = resolve(root, '.generated/test-dist/test/contracts');
@@ -50,7 +48,7 @@ function packageFingerprint(directory) {
     return digest(JSON.stringify(entries));
 }
 
-function runRoundtrip(backend) {
+function runPublicCase(backend, id) {
     const fixture = fixtures[backend];
     const missing = (fixture.environment ?? []).filter(name => !process.env[name]);
     if (missing.length) return { status: 'blocked', reason: 'Fixture environment missing', missing };
@@ -103,6 +101,8 @@ function runRoundtrip(backend) {
     const env = { ...process.env };
     // The launched runner is a new root, even when invoked by a test worker.
     delete env.NODE_TEST_CONTEXT;
+    // Include the file result so a failure before tests register is observable.
+    const casePattern = '(entry: ' + id.replaceAll('.', '[.]') + '|public-root[.]test[.](cjs|js))$';
     const result = spawnSync(process.execPath, [
         '--test', '--test-name-pattern=' + casePattern, '--test-reporter', pathToFileURL(inputs.reporter).href, file,
     ], { cwd: root, env, encoding: 'utf8', windowsHide: true, timeout: 120_000, maxBuffer: 1024 * 1024 });
@@ -140,4 +140,4 @@ function runRoundtrip(backend) {
     return { ...execution, status: 'passed', tests: expected };
 }
 
-module.exports = { cases, runRoundtrip };
+module.exports = { cases, runPublicCase };

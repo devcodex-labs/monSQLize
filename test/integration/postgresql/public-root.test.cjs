@@ -15,19 +15,57 @@ const url = new URL(address);
 const role = 'b02_sdk_' + randomUUID().replaceAll('-', '');
 const oracle = new pg.Client({ connectionString: address, ssl: false });
 oracle.on('error', () => {});
+const schemas = [];
+let roleCreated = false;
+let priorPublicExecute;
+
+async function publicControlExecute() {
+    const { rows } = await oracle.query(`SELECT a.grantor::text AS grantor, a.grantor = p.proowner AS owner_grant, a.is_grantable
+        FROM pg_catalog.pg_proc p CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
+        WHERE p.oid = 'pg_catalog.pg_control_system()'::regprocedure AND a.grantee = 0 AND a.privilege_type = 'EXECUTE'`);
+    return rows;
+}
+
 before(async () => {
     await oracle.connect();
     assert.equal((await oracle.query("SELECT current_setting('monsqlize.b02_nonce') AS n")).rows[0].n,
         process.env.MONSQLIZE_TEST_PG_NONCE, 'Fixture identity changed');
     await oracle.query('CREATE ROLE ' + role + ' LOGIN');
+    roleCreated = true;
     await require('./fixture-guard.cjs').prepareGuardRole(oracle,role);
-    await oracle.query('REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC');
+    const acl = await publicControlExecute();
+    if (acl.length) {
+        assert.equal(acl.length, 1);
+        assert.equal(acl[0].owner_grant, true);
+        assert.equal(acl[0].is_grantable, false);
+        priorPublicExecute = acl;
+        await oracle.query('REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC');
+    }
 });
-after(() => oracle.end());
+after(async () => {
+    const failures = [];
+    const settle = async action => { try { await action(); } catch (error) { failures.push(error); } };
+    for (const schema of schemas) await settle(() => oracle.query('DROP SCHEMA ' + schema + ' CASCADE'));
+    if (schemas.length) await settle(async () => {
+        assert.deepEqual((await oracle.query('SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname=ANY($1::text[])', [schemas])).rows, []);
+    });
+    if (roleCreated) await settle(async () => {
+        await oracle.query('DROP OWNED BY ' + role);
+        await oracle.query('DROP ROLE ' + role);
+        assert.deepEqual((await oracle.query('SELECT rolname FROM pg_catalog.pg_roles WHERE rolname=$1', [role])).rows, []);
+    });
+    if (priorPublicExecute) await settle(async () => {
+        await oracle.query('GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO PUBLIC');
+        assert.deepEqual(await publicControlExecute(), priorPublicExecute);
+    });
+    await settle(() => oracle.end());
+    if (failures.length) throw new AggregateError(failures, 'PostgreSQL public fixture cleanup failed');
+});
 
 async function fixture(t, format) {
     const schema = 'b02_' + randomUUID().replaceAll('-', '');
     await oracle.query('CREATE SCHEMA ' + schema);
+    schemas.push(schema);
     await oracle.query('GRANT USAGE,CREATE ON SCHEMA ' + schema + ' TO ' + role);
     const api = format === 'cjs' ? require('../../../dist/cjs/index.cjs')
         : (await import(pathToFileURL(resolve(__dirname, '../../../dist/esm/index.mjs')).href)).default;

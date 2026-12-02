@@ -6,7 +6,7 @@ const { readFileSync } = require('node:fs');
 const { resolve } = require('node:path');
 const { parseArgs } = require('node:util');
 const { digest, expectedCounts } = require('./generate-four-backend-index.cjs');
-const { cases, runRoundtrip } = require('./four-backend-roundtrip.cjs');
+const { cases, runPublicCase } = require('./four-backend-roundtrip.cjs');
 
 const backends = ['mongodb', 'sqlite', 'postgresql', 'mysql'];
 const layers = ['contract', 'integration', 'fault'];
@@ -84,7 +84,7 @@ function select(entry, filters) {
 function evaluate(entry, selectionOnly) {
     if (entry.unresolvedFilters) return { ...entry, status: 'blocked', reason: 'Filter metadata is unavailable' };
     if (selectionOnly) return { ...entry, status: 'selected' };
-    if (entry.kind === 'probe') return { ...entry, ...runRoundtrip(entry.backend) };
+    if (entry.kind === 'probe') return { ...entry, ...runPublicCase(entry.backend, entry.id) };
     return { ...entry, status: 'blocked', reason: 'No executable evidence bound to this A04 item' };
 }
 

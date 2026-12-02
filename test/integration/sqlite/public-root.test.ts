@@ -12,22 +12,29 @@ const cjs: typeof MonSQLize = require('../../../dist/cjs/index.cjs');
 const { runPublicBusiness } = require('../../contracts/public-business.cjs');
 
 for (const format of ['cjs', 'esm'] as const) {
-    test(format + ' default SQLite entry: public.document-roundtrip', options, async t => {
-        const native: { open(options: object): Promise<NativeConnection> } = require('@monsqlize/sqlite-native');
-        const memory = { name: randomUUID() };
-        const oracle = await native.open({ memory });
-        t.after(() => oracle.close());
-        const Constructor: typeof MonSQLize = format === 'cjs' ? cjs
-            : (await import(pathToFileURL(resolve(__dirname, '../../../dist/esm/index.mjs')).href)).default;
-        const result = await runPublicBusiness({ Constructor, caseId: 'public.document-roundtrip',
-            config: { type: 'sqlite', databaseName: 'app', config: { source: { memory }, capture: { mode: 'off' } } } });
-        assert.equal(result.namespace.db, 'app');
-        const { rows } = await oracle.execute('SELECT doc FROM main.w10_public_items');
-        assert.equal(rows.length, 1);
-        const encoded = rows[0]![0];
-        assert.ok(typeof encoded === 'string');
-        assert.deepEqual(JSON.parse(encoded), result.document);
-    });
+    for (const caseId of ['public.document-roundtrip', 'public.transaction-abort', 'public.transaction-commit', 'public.with-transaction']) {
+        test(format + ' default SQLite entry: ' + caseId, options, async t => {
+            const native: { open(options: object): Promise<NativeConnection> } = require('@monsqlize/sqlite-native');
+            const memory = { name: randomUUID() };
+            const oracle = await native.open({ memory });
+            t.after(() => oracle.close());
+            const Constructor: typeof MonSQLize = format === 'cjs' ? cjs
+                : (await import(pathToFileURL(resolve(__dirname, '../../../dist/esm/index.mjs')).href)).default;
+            const result = await runPublicBusiness({ Constructor, caseId,
+                config: { type: 'sqlite', databaseName: 'app', config: { source: { memory }, capture: { mode: 'off' } } } });
+            assert.equal(result.namespace.db, 'app');
+            if (caseId === 'public.transaction-abort') {
+                const tables = await oracle.execute("SELECT name FROM sqlite_schema WHERE name = 'w10_public_items' AND type = 'table'");
+                if (tables.rows.length) assert.deepEqual((await oracle.execute('SELECT doc FROM main.w10_public_items')).rows, []);
+                return;
+            }
+            const { rows } = await oracle.execute('SELECT doc FROM main.w10_public_items');
+            assert.equal(rows.length, 1);
+            const encoded = rows[0]![0];
+            assert.ok(typeof encoded === 'string');
+            assert.deepEqual(JSON.parse(encoded), result.document);
+        });
+    }
 
     test('published ' + format + ' SQLite root uses the unified methods and isolates aliases', options, async t => {
         const Constructor: typeof MonSQLize = format === 'cjs' ? cjs
