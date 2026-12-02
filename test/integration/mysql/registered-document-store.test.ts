@@ -69,7 +69,61 @@ test('two catalog spellings for the same physical object are refused',async t=>{
 });
 
 test('readonly mapping receipt permits an unclaimed alias without writing the directory',async t=>{
-    const f=await fixture(t),r=await f.open();await r.store().insertOne(r.context(),{_id:1});const [[before]]=await admin.query('SELECT manifest FROM '+q(f.database)+'.__msq_scope_catalog');const alias={...f.alias,collection:'reader'};await assert.rejects(r.store(f.table,{alias}).findEqual(r.context(true),{_id:1}),{code:'MAPPING_INVALID'});const store=r.store(f.table,{alias,mapping:true});assert.deepEqual(await store.findEqual(r.context(true),{_id:1}),{_id:1});await assert.rejects(store.insertOne(r.context(),{_id:2}),{code:'MAPPING_INVALID'});const [[after]]=await admin.query('SELECT manifest FROM '+q(f.database)+'.__msq_scope_catalog');assert.deepEqual(after.manifest,before.manifest);
+    const f=await fixture(t),r=await f.open();await r.store().insertOne(r.context(),{_id:1});const [[before]]=await admin.query('SELECT manifest FROM '+q(f.database)+'.__msq_scope_catalog');const alias={...f.alias,collection:'reader'};await assert.rejects(r.store(f.table,{alias}).findEqual(r.context(true),{_id:1}),{code:'MAPPING_INVALID'});const store=r.store(f.table,{alias,mapping:true});assert.deepEqual(await store.findEqual(r.context(true),{_id:1}),{_id:1});await assert.rejects(r.store(f.table,{alias}).insertOne(r.context(),{_id:2}),{code:'MAPPING_INVALID'});const [[after]]=await admin.query('SELECT manifest FROM '+q(f.database)+'.__msq_scope_catalog');assert.deepEqual(after.manifest,before.manifest);
+});
+
+test('alias insertion rolls back with its operation and enclosing transaction', async t => {
+    const f = await fixture(t), r = await f.open(), sessions = f.session(), base = r.context();
+    const session = sessions.create(r.scope.source, base);
+    const alias = { ...f.alias, collection: 'writer' };
+    const store = r.store(f.table, { alias, mapping: true });
+    const readManifest = async () => (await admin.query('SELECT manifest FROM ' + q(f.database) + '.__msq_scope_catalog'))[0][0].manifest;
+    const original = await readManifest();
+    await sessions.start(session);
+    await sessions.run(session, base, async (_unit, context) => {
+        await r.store().insertOne(context, { _id: 1 });
+        await assert.rejects(store.insertOne(context, { _id: 1 }), { code: 'DUPLICATE_KEY' });
+        await assert.rejects(r.store(f.table, { alias }).findEqual(context, { _id: 1 }), { code: 'MAPPING_INVALID' });
+        assert.deepEqual(await r.store().findEqual(context, { _id: 1 }), { _id: 1 });
+        await store.insertOne(context, { _id: 2 });
+        assert.deepEqual(await r.store(f.table, { alias }).findEqual(context, { _id: 2 }), { _id: 2 });
+    });
+    assert.deepEqual(await readManifest(), original);
+    assert.equal((await f.rows()).length, 0);
+    await sessions.abort(session);
+    assert.deepEqual(await readManifest(), original);
+    assert.equal((await f.rows()).length, 0);
+    assert.equal(await f.next(), '1');
+});
+
+test('two alias writers retry safely after a catalog reader releases its lock', async t => {
+    const f = await fixture(t), left = await f.open(), right = await f.open();
+    const alias = { ...f.alias, collection: 'writer' };
+    const first = left.store(f.table, { alias, mapping: true });
+    const second = right.store(f.table, { alias, mapping: true });
+    const blocker = await mysql.createConnection({ ...input.endpoint, database: f.database });
+    try {
+        await blocker.beginTransaction();
+        await blocker.query('SELECT format FROM __msq_scope_catalog WHERE format=1 FOR SHARE');
+        const conflict = (error: any) => error.code === 'WRITE_CONFLICT' && error.context?.nativeCode === 3572 && error.context?.outcome === 'not-started';
+        await Promise.allSettled([
+            assert.rejects(first.insertOne(left.context(), { _id: 1 }), conflict),
+            assert.rejects(second.insertOne(right.context(), { _id: 2 }), conflict),
+        ]).then(results => {
+            for (const result of results) if (result.status === 'rejected') throw result.reason;
+        });
+        assert.equal((await f.rows()).length, 0);
+        assert.equal(await f.next(), '1');
+    } finally {
+        await blocker.rollback();
+        await blocker.end();
+    }
+    await first.insertOne(left.context(), { _id: 1 });
+    await second.insertOne(right.context(), { _id: 2 });
+    const [[row]] = await admin.query('SELECT manifest FROM ' + q(f.database) + '.__msq_scope_catalog');
+    assert.deepEqual(JSON.parse(row.manifest.toString()).objects[0].aliases, [f.alias, alias]);
+    assert.equal((await f.rows()).length, 2);
+    assert.equal(await f.next(), '3');
 });
 
 test('a mapping receipt cannot redirect an alias already owned by a different registered object',async t=>{
@@ -113,6 +167,13 @@ test('hidden trigger is refused before any irreversible audit effect or counter 
     // Trigger DDL invalidates the old object witness; the same least-privilege
     // principal establishes a fresh source rather than rebaselining it.
     const recovered=await f.open(user);await recovered.store().insertOne(recovered.context(),{_id:1});assert.equal((await f.rows()).length,1);assert.equal(await f.next(),'2');
+    const alias={...f.alias,collection:'unregistered'};
+    const selected=recovered.store(f.table,{alias,mapping:true});
+    await assert.rejects(selected.insertOne(recovered.context(),{_id:2}),(error:any)=>error.context?.nativeCode===1142);
+    const [[row]]=await admin.query('SELECT manifest FROM '+q(f.database)+'.__msq_scope_catalog');
+    assert.deepEqual(JSON.parse(row.manifest.toString()),f.manifest);
+    assert.equal((await f.rows()).length,1);
+    assert.equal(await f.next(),'2');
 });
 
 test('missing document module refuses before a same-name stored function can execute',async t=>{
@@ -138,7 +199,14 @@ for(const rowKey of ['0','-1'])test('invalid physical row key '+rowKey+' is obse
 });
 
 test('foreign context and forged mapping receipt do not authorize document access',async t=>{
-    const f=await fixture(t),left=await f.open(),right=await f.open();await assert.rejects(left.store().findEqual(right.context(true),{}),{code:'TRANSACTION_SCOPE_MISMATCH'});assert.throws(()=>new api.MySQLRegisteredDocumentStore(left.scope.owner,left.scope.source,left.scope.authority,{mappingContext:f.alias.context,database:'app',collection:'orders',table:f.table},limits,undefined,{} as any),{code:'MAPPING_INVALID'});assert.equal((await f.rows()).length,0);assert.equal(await f.next(),'1');
+    const f=await fixture(t),left=await f.open(),right=await f.open();
+    await assert.rejects(left.store().findEqual(right.context(true),{}),{code:'TRANSACTION_SCOPE_MISMATCH'});
+    const scope={mappingContext:f.alias.context,database:'app',collection:'writer',table:f.table};
+    for(const receipt of [{},null,false]){
+        assert.throws(()=>new api.MySQLRegisteredDocumentStore(left.scope.owner,left.scope.source,left.scope.authority,scope,limits,undefined,receipt as any),{code:'MAPPING_INVALID'});
+    }
+    assert.equal((await f.rows()).length,0);
+    assert.equal(await f.next(),'1');
 });
 
 test('directory folding does not require SELECT on a different registered document table',async t=>{

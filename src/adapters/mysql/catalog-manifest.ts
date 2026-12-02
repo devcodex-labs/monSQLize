@@ -116,6 +116,16 @@ export function decodeMySQLCatalogManifest(bytes: unknown, scope: MySQLManifestS
     return validate(value, scope, allowance);
 }
 
+export function appendMySQLCatalogAlias(manifest: MySQLCatalogManifest, object: MySQLCatalogObject,
+    alias: LogicalAlias, allowance: MySQLManifestLimits): MySQLCatalogManifest {
+    limits(allowance);
+    if (!authentic.has(manifest) || !manifest.objects.includes(object)) {
+        throw createError('INVALID_OPERATION', 'MySQL alias registration requires the current catalog object');
+    }
+    return validate({ ...manifest, objects: manifest.objects.map(entry => entry === object
+        ? { ...entry, aliases: [...entry.aliases, alias] } : entry) }, manifest, allowance);
+}
+
 /** Only the detached, validated manifest can be serialized for persistence. */
 export function encodeMySQLCatalogManifest(value: MySQLCatalogManifest, allowance: MySQLManifestLimits): Uint8Array {
     limits(allowance);

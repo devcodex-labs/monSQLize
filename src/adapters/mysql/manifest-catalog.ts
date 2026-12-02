@@ -1,14 +1,17 @@
 import {createError} from '../../core/errors';
+import {attachFailureContext} from '../../core/errors/cleanup';
 import type {SqlExecutionContext,SqlSourcePort,SqlUnitOfWork} from '../../core/runtime/sql-port';
 import {executeSqlUnit,beforeSqlUnitReturn} from '../../core/runtime/sql-source';
+import {logicalAliasKey,type LogicalAlias} from '../../core/runtime/logical-alias';
 import {lexSql} from '../../core/query/sql-lex';
 import {assertMySQLSource,metadataExecution} from './physical';
 import type {MySQLResourceOwner} from './owner';
 import type {MySQLLease} from './gate-lazy';
 import {quoteIdentifier} from './compiler';
-import {decodeMySQLCatalogManifest,encodeMySQLCatalogManifest,type MySQLCatalogManifest,type MySQLManifestLimits} from './catalog-manifest';
+import {appendMySQLCatalogAlias,decodeMySQLCatalogManifest,encodeMySQLCatalogManifest,type MySQLCatalogManifest,type MySQLCatalogObject,type MySQLManifestLimits} from './catalog-manifest';
 import {MySQLObjectWitnesses,type MySQLObjectWitness} from './object-witness';
 import {onMySQLOperationRollback} from './operation';
+import {stampMySQLPreDispatch} from './operation-evidence';
 import {withMySQLMetadataBudget,type MySQLMetadataBudget} from './metadata-budget';
 import {assertMySQLCurrentMetadataEffects} from './current-effects';
 
@@ -78,14 +81,26 @@ export class MySQLManifestCatalog {
     async verifyStorage(context:SqlExecutionContext,unit:SqlUnitOfWork):Promise<void>{await this.pin(context,unit);await this.pin(context,unit,true);}
     /** The same current read holds the one authority row through unit end.
      * RC and RR use identical S/X barriers, including READ ONLY readers. */
-    read(context:SqlExecutionContext,unit:SqlUnitOfWork,write=false):Promise<MySQLCatalogManifest|undefined>{
+    read(context:SqlExecutionContext,unit:SqlUnitOfWork,write:boolean|'nowait'=false):Promise<MySQLCatalogManifest|undefined>{
         return withMySQLMetadataBudget(this.owner,context,this.#limits,async budget=>{
             if(this.#stale)throw createError('MAPPING_STALE','MySQL manifest authority is stale');
             if(write&&context.readOnly)throw createError('INVALID_OPERATION','Readonly MySQL metadata cannot be modified');
             try{
                 if(!await this.existing(context,unit,budget))return undefined;
                 await this.pin(context,unit);const allowance=budget.blobAllowance(),target=quoteIdentifier(this.#database)+'.'+quoteIdentifier(catalogName);
-                const result=await this.native(context,unit,async lease=>rows(await lease.query('SELECT OCTET_LENGTH(manifest) AS bytes,CASE WHEN OCTET_LENGTH(manifest)<=? THEN manifest END AS body FROM '+target+' WHERE format=1 FOR '+(write?'UPDATE':'SHARE'),[allowance],layout(1))));
+                const lock=write==='nowait'?'UPDATE NOWAIT':write?'UPDATE':'SHARE';
+                const result=await this.native(context,unit,async lease=>{
+                    try {
+                        return rows(await lease.query('SELECT OCTET_LENGTH(manifest) AS bytes,CASE WHEN OCTET_LENGTH(manifest)<=? THEN manifest END AS body FROM '+target+' WHERE format=1 FOR '+lock,[allowance],layout(1)));
+                    } catch (error) {
+                        if (write!=='nowait'||!(error instanceof Error)||(error as {errno?:number}).errno!==3572) throw error;
+                        const conflict=attachFailureContext(createError('WRITE_CONFLICT','MySQL alias registration could not lock the catalog',undefined,error),{
+                            backend:'mysql',phase:'validate',outcome:'not-started',operationId:context.operationId,nativeCode:3572,
+                            ...(context.transactionId===undefined?{}:{transactionId:context.transactionId}),
+                        });
+                        throw stampMySQLPreDispatch(context,conflict);
+                    }
+                });
                 if(result.length!==1)throw createError('MAPPING_STALE','MySQL manifest authority row is missing');
                 const length=exactLength(result[0]!.bytes);
                 budget.blob(length);const manifest=decodeMySQLCatalogManifest(result[0]!.body,{database:this.#database,serverUUID:this.#serverUUID},this.#limits);
@@ -110,11 +125,32 @@ export class MySQLManifestCatalog {
             // required for an unchanged directory, regardless of FOUND_ROWS.
             const previous=encodeMySQLCatalogManifest(current,this.#limits);budget.blob(previous.byteLength);
             if(Buffer.from(bytes).equals(Buffer.from(previous)))return;
-            await assertMySQLCurrentMetadataEffects(this.owner,this.source,context,unit,this.#database,catalogName,budget);
-            await this.native(context,unit,async lease=>{
-                const [result]=await lease.query('UPDATE '+quoteIdentifier(this.#database)+'.'+quoteIdentifier(catalogName)+' SET manifest=? WHERE format=1',[bytes],layout(1));
-                if(result.affectedRows!==1)throw createError('MAPPING_STALE','MySQL manifest replacement did not match its authority row');
-            });
+            await this.update(context,unit,bytes,budget);
+        });
+    }
+    registerAlias(context:SqlExecutionContext,unit:SqlUnitOfWork,object:MySQLCatalogObject,alias:LogicalAlias):Promise<void>{
+        return withMySQLMetadataBudget(this.owner,context,this.#limits,async budget=>{
+            // The caller verified the object while holding the shared manifest
+            // lock. Avoid waiting for a lock upgrade against another reader.
+            const manifest=await this.read(context,unit,'nowait');
+            const current=manifest?.objects.find(entry=>entry.generation===object.generation);
+            if(!manifest||!current||current.physicalName!==object.physicalName)throw createError('MAPPING_STALE','MySQL alias target registration changed');
+            const key=logicalAliasKey(alias);
+            const assigned=manifest.objects.find(entry=>entry.aliases.some(candidate=>logicalAliasKey(candidate)===key));
+            if(assigned===current)return;
+            if(assigned)throw createError('MAPPING_INVALID','MySQL alias belongs to another registered object');
+            budget.rows(1);
+            const next=appendMySQLCatalogAlias(manifest,current,alias,this.#limits);
+            const bytes=encodeMySQLCatalogManifest(next,this.#limits);
+            budget.blob(bytes.byteLength);
+            await this.update(context,unit,bytes,budget);
+        });
+    }
+    private async update(context:SqlExecutionContext,unit:SqlUnitOfWork,bytes:Uint8Array,budget:MySQLMetadataBudget):Promise<void>{
+        await assertMySQLCurrentMetadataEffects(this.owner,this.source,context,unit,this.#database,catalogName,budget);
+        await this.native(context,unit,async lease=>{
+            const [result]=await lease.query('UPDATE '+quoteIdentifier(this.#database)+'.'+quoteIdentifier(catalogName)+' SET manifest=? WHERE format=1',[bytes],layout(1));
+            if(result.affectedRows!==1)throw createError('MAPPING_STALE','MySQL manifest replacement did not match its authority row');
         });
     }
     /** The counter has its own transaction row; digest buckets never generate

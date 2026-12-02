@@ -110,6 +110,10 @@ async function fixture(t, format, options = {}) {
             return native;
         },
         async rows() { return (await oracle.query('SELECT document_payload FROM ' + quote(database) + '.' + quote(table)))[0]; },
+        async manifest() {
+            const [[row]] = await oracle.query('SELECT manifest FROM ' + quote(database) + '.__msq_scope_catalog');
+            return JSON.parse(row.manifest.toString());
+        },
         async tableNames() {
             return (await oracle.query('SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA=?', [database]))[0].map(row => row.name);
         },
@@ -173,9 +177,35 @@ for (const format of formats) {
         assert.deepEqual((await f.tableNames()).sort(), ['__msq_row_counters', '__msq_scope_catalog', 'physical_items']);
     });
 
+    test(format + ' first write registers a configured alias for an existing document table', async t => {
+        const mappings = { '["app","items"]': { mode: 'document', table: 'physical_items' },
+            '["app","orders"]': { mode: 'document', table: 'physical_items' } };
+        const f = await fixture(t, format, { table: 'physical_items', mappings });
+        const original = await f.manifest();
+        const root = f.root();
+        const access = await root.connect();
+        const explicit = access.collection('orders');
+        const implicit = access.collection('physical_items');
+        assert.equal(await explicit.findOne({ _id: 1 }), null);
+        assert.deepEqual(await f.manifest(), original);
+        await assert.rejects(implicit.insertOne({ _id: 2 }), { code: 'MAPPING_INVALID' });
+        assert.deepEqual(await f.manifest(), original);
+        await explicit.insertOne({ _id: 1 });
+        const current = await f.manifest();
+        assert.equal(current.generation, original.generation);
+        assert.equal(current.objects[0].generation, original.objects[0].generation);
+        assert.deepEqual(current.objects[0].aliases, [...original.objects[0].aliases, logicalAlias(f.database, 'app', 'orders', mappings)]);
+        assert.equal(await f.counter(), '2');
+        await root.close();
+        const reopened = await root.connect();
+        assert.deepEqual(await reopened.collection('orders').findOne({ _id: 1 }), { _id: 1 });
+        await assert.rejects(reopened.collection('physical_items').findOne({ _id: 1 }), { code: 'MAPPING_INVALID' });
+    });
+
     test(format + ' matching mappings on the same borrowed lease enforce the most restrictive write policy', async t => {
         const mappings = {
             '["app","items"]': { mode: 'document', table: 'items' },
+            '["app","orders"]': { mode: 'document', table: 'items' },
             '["alias","restricted"]': { mode: 'document', table: 'ITEMS' },
         };
         const f = await fixture(t, format, { mappings });
@@ -192,11 +222,15 @@ for (const format of formats) {
             writePathPolicy: { namespaces: { 'alias.restricted': 'model-only' } },
         });
         const access = await runtime.connect();
+        const original = await f.manifest();
         assert.equal(await runtime.db('alias').collection('restricted').findOne({ _id: 1 }), null);
         await assert.rejects(access.collection('items').insertOne({ _id: 1 }), error =>
             error.code === 'INVALID_OPERATION' && error.context?.phase === 'validate');
+        await assert.rejects(access.collection('orders').insertOne({ _id: 1 }), error =>
+            error.code === 'INVALID_OPERATION' && error.context?.phase === 'validate');
         assert.equal((await f.rows()).length, 0);
         assert.equal(await f.counter(), '1');
+        assert.deepEqual(await f.manifest(), original);
         await runtime.close();
         assert.equal((await native.query('SELECT 1 AS alive'))[0][0].alive, 1);
     });
