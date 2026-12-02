@@ -14,5 +14,5 @@ export function hasPostgreSQLBusinessDispatch(context: SqlExecutionContext): boo
  * work in its enclosing session is preserved by the operation savepoint. */
 export function isPostgreSQLPreDispatchRejection(context: SqlExecutionContext, error: unknown): boolean {
     const evidence = operations.get(context);
-    return evidence?.dispatched === false && error instanceof Error && ['MAPPING_INVALID','MAPPING_STALE','SQL_POLICY_UNRESOLVED','EXTENSION_UNAVAILABLE'].includes((error as MonSQLizeError).code);
+    return evidence?.dispatched === false && error instanceof Error && ['MAPPING_INVALID','MAPPING_STALE','SQL_POLICY_UNRESOLVED','EXTENSION_UNAVAILABLE','VALUE_ENCODE_FAILED'].includes((error as MonSQLizeError).code);
 }

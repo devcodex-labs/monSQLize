@@ -41,7 +41,7 @@ async function fixture(t,{preload=true,grant=true}={}){
  if(preload)await admin.query('ALTER ROLE '+q(role)+" SET session_preload_libraries='monsqlize_guard'");
  await client.connect();connected=true;
  const oid=(await admin.query('SELECT oid::text FROM pg_catalog.pg_namespace WHERE nspname=$1',[schema])).rows[0].oid;
- const request=(opcode,extra={})=>({protocol:'monsqlize-pg-guard/1',opcode,nonce:randomUUID(),schema,schemaOid:oid,access:'read',table:null,key:null,maxRows:'100000',maxBytes:'67108864',build:'metadata-3',...extra});
+ const request=(opcode,extra={})=>({protocol:'monsqlize-pg-guard/1',opcode,nonce:randomUUID(),schema,schemaOid:oid,access:'read',table:null,key:null,maxRows:'100000',maxBytes:'67108864',build:'metadata-4',...extra});
  const rpc=async(opcode,extra={})=>{
   const input=request(opcode,extra);
   const row=(await client.query("WITH request AS MATERIALIZED (SELECT pg_catalog.set_config('monsqlize_guard.request',$1,true) AS value) SELECT pg_catalog.current_setting('monsqlize_guard.reply') AS reply FROM request WHERE request.value IS NOT NULL",[JSON.stringify(input)])).rows[0];

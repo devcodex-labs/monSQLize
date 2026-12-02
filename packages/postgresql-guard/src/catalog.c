@@ -71,7 +71,7 @@ MsqRows *msq_dispatch(MsqRequest *request)
         return result;
     }
     if(strcmp(request->opcode,"ddl_guard")==0){msq_ddl_guard(request);return empty_rows(request);}
-    if(strcmp(request->opcode,"relation_metadata")==0){
+    if(strcmp(request->opcode,"relation_metadata")==0 || strcmp(request->opcode,"table-metadata")==0){
         if(request->table==NULL)goto invalid;
         return msq_metadata(request,request->table,false);
     }
@@ -101,6 +101,17 @@ MsqRows *msq_dispatch(MsqRequest *request)
         return msq_select(request,strcmp(request->opcode,"source-read")==0 ?
             psprintf("SELECT format::pg_catalog.text,system_identifier,database_oid::pg_catalog.text,schema_oid::pg_catalog.text,installation_anchor,source_generation::pg_catalog.text FROM %s",qualified):
             psprintf("SELECT format::pg_catalog.text,database_oid::pg_catalog.text,schema_oid::pg_catalog.text,source_generation::pg_catalog.text FROM %s",qualified),0,NULL,NULL,NULL);
+    }
+    if(strcmp(request->opcode,"registry-owner")==0){
+        const char *name=request->table, *oid=request->key;
+        if(name==NULL || oid==NULL || !oid[0] || strlen(oid)>10 || strspn(oid,"0123456789")!=strlen(oid))goto invalid;
+        if(msq_metadata(request,"__msq_catalog",true)->count!=1)goto invalid;
+        qualified=quote_qualified_identifier(request->schema,"__msq_catalog");
+        msq_charge(request,0,strlen(name)+strlen(oid)+VARHDRSZ*2);
+        values[0]=CStringGetTextDatum(name);
+        values[1]=CStringGetTextDatum(oid);
+        return msq_select(request,psprintf("SELECT physical_name FROM %s WHERE physical_name OPERATOR(pg_catalog.=) $1 "
+            "OR object_oid OPERATOR(pg_catalog.=) $2::pg_catalog.oid",qualified),2,types,values,NULL);
     }
     if(strcmp(request->opcode,"registry-find")==0 || strcmp(request->opcode,"registry-alias-page")==0){
         MsqRows *metadata=msq_metadata(request,"__msq_catalog",true);

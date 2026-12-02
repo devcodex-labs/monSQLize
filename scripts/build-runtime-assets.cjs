@@ -127,6 +127,7 @@ async function buildRuntimeAssets(root, format, sourcemap) {
             outfile,
             bundle: true, packages: 'external', platform: 'node', format,
             target: 'node18', sourcemap, metafile: true,
+            minifySyntax: asset === 'postgresql-runtime',
             plugins: destination === 'core/errors' ? [] : [sqlPartitionBoundary(root, format, outfile, asset), errorAssetBoundary(root, format, outfile), administrativeSettlementBoundary(root, outfile), mysqlNativeGateBoundary(root, outfile)],
             define: { MONSQLIZE_IMPORT_META_URL: format === 'cjs' ? 'undefined' : 'import.meta.url' },
             logLevel: 'info',

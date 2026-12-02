@@ -3,6 +3,7 @@
 #include "catalog/pg_class_d.h"
 #include "catalog/pg_namespace_d.h"
 #include "catalog/pg_type_d.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/primnodes.h"
@@ -104,6 +105,7 @@ MsqRows *msq_metadata(MsqRequest *request, const char *table, bool validate)
     const char **names = document_names, **types = document_types;
     int expected_columns = 6, expected_constraints = 1;
     bool control = strncmp(table, "__msq_", 6) == 0;
+    bool table_profile = same_text(request->opcode, "table-metadata");
     Oid oid, parameter_type = OIDOID;
     Datum parameter;
     MsqRows *base, *attributes, *constraints, *indexes, *keys, *result;
@@ -132,11 +134,13 @@ MsqRows *msq_metadata(MsqRequest *request, const char *table, bool validate)
         "a.attidentity,a.atttypmod,a.attcollation,a.attinhcount,a.atthasmissing,a.attislocal "
         "FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) $1 AND a.attnum OPERATOR(pg_catalog.>) 0",
         1, &parameter_type, &parameter, NULL);
+    Oid constraint_types[2] = {OIDOID, BOOLOID};
+    Datum constraint_parameters[2] = {parameter, BoolGetDatum(table_profile)};
     constraints = msq_select(request,
         "SELECT k.contype,k.conkey::pg_catalog.text,k.convalidated,k.condeferrable,k.condeferred,k.conenforced,k.conislocal,k.coninhcount,"
         "CASE WHEN pg_catalog.octet_length(k.conbin::pg_catalog.text) OPERATOR(pg_catalog.>) 8192 THEN NULL ELSE k.conbin::pg_catalog.text END,k.conkey::pg_catalog.text "
-        "FROM pg_catalog.pg_constraint k WHERE k.conrelid OPERATOR(pg_catalog.=) $1 AND k.contype OPERATOR(pg_catalog.<>) 'n'",
-        1, &parameter_type, &parameter, NULL);
+        "FROM pg_catalog.pg_constraint k WHERE k.conrelid OPERATOR(pg_catalog.=) $1 AND ($2 OR k.contype OPERATOR(pg_catalog.<>) 'n')",
+        2, constraint_types, constraint_parameters, NULL);
     indexes = msq_select(request,
         "SELECT i.indexrelid,c.relam,i.indisvalid,i.indisready,i.indislive,i.indisunique,i.indisprimary,"
         "i.indexprs IS NULL,i.indpred IS NULL,i.indisexclusion,i.indimmediate,i.indnatts,i.indnkeyatts,i.indkey::pg_catalog.text,"
@@ -205,7 +209,14 @@ MsqRows *msq_metadata(MsqRequest *request, const char *table, bool validate)
     msq_json_append(request,&details,",\"attributes\":");msq_json_rows(request,&details,attributes);
     msq_json_append(request,&details,",\"constraints\":");msq_json_rows(request,&details,constraints);
     msq_json_append(request,&details,",\"indexes\":");msq_json_rows(request,&details,indexes);
-    msq_json_append(request,&details,",\"opclasses\":");msq_json_rows(request,&details,keys);msq_json_char(request,&details,'}');
+    msq_json_append(request,&details,",\"opclasses\":");msq_json_rows(request,&details,keys);
+    if (table_profile) {
+        bool insert = pg_class_aclcheck(oid, GetUserId(), ACL_INSERT) == ACLCHECK_OK;
+        msq_json_append(request,&details,insert ? ",\"insertAllowed\":true" : ",\"insertAllowed\":false");
+        msq_json_append(request,&details,GetDatabaseEncoding() == PG_UTF8 && pg_get_client_encoding() == PG_UTF8
+            ? ",\"utf8\":true" : ",\"utf8\":false");
+    }
+    msq_json_char(request,&details,'}');
     msq_charge(request,0,sizeof(MsqRows)+sizeof(char*)*18+sizeof(char**)+9*7);
     result=palloc0(sizeof(MsqRows));result->count=1;result->columns=9;result->names=palloc(sizeof(char*)*9);result->values=palloc(sizeof(char**));result->values[0]=palloc(sizeof(char*)*9);
     for(int index=0;index<9;index++){char name[7];snprintf(name,sizeof(name),"meta_%d",index);result->names[index]=pstrdup(name);}

@@ -7,7 +7,7 @@ import type {SessionSnapshot} from '../../../src/adapters/postgresql/snapshot';
 import {issuePostgreSQLReadyReceipt,consumePostgreSQLReadyReceipt,issuePostgreSQLReadyFailure,consumePostgreSQLReadyFailure,forwardPostgreSQLReadyFailure} from '../../../src/adapters/postgresql/ready-receipt';
 import type {NativeClient} from '../../../src/adapters/postgresql/driver-protocol';
 
-const baseline:SessionSnapshot={database:'db',schema:'public',databaseOid:'1',schemaOid:'2',backendPid:'3',effectiveUser:'u',sessionUser:'u',settingsHash:'h'};
+const baseline:SessionSnapshot={database:'db',schema:'public',databaseOid:'1',schemaOid:'2',backendPid:'3',effectiveUser:'u',sessionUser:'u',roleOid:'4',settingsHash:'h'};
 const operation={opcode:'status',schema:'public',table:null,key:null,access:'read' as const};
 function result(rows:unknown[][]):PgResult{return{rows,fields:[],command:'SELECT',rowCount:rows.length};}
 function wireGate(usage:{rows:string;bytes:string},mutate?:(value:Record<string,unknown>)=>void){

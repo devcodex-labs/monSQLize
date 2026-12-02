@@ -59,6 +59,11 @@ above. SDK operation accounting additionally bounds decoded wire and cumulative
 metadata work independently of the public business-result row limit. These are
 allocation and work allowances, not a whole PostgreSQL backend RSS guarantee.
 
+The `metadata-4` build adds protected ordinary-table proof. It includes actual
+not-null constraint validity, the effective role's insert privilege and the
+server/client UTF-8 check. It can also check document-directory ownership by
+physical name and OID. It keeps the marker schema introduced by `metadata-2`.
+
 No production readiness or complete four-backend acceptance is claimed here.
 User documentation in both languages is pending the adapter integration and
 actual public-root acceptance; this development README is not a support matrix.

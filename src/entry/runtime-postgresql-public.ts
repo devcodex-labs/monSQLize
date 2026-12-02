@@ -18,6 +18,7 @@ import { normalizePostgreSQLConfig } from '../adapters/postgresql/config';
 import { PostgreSQLSourceRegistry, type PostgreSQLDatabaseScope, type RegistryHooks } from '../adapters/postgresql/source-registry';
 import { PostgreSQLInstallationRegistry } from '../adapters/postgresql/installation-registry';
 import { inspectPostgreSQLPolicyAliases, PostgreSQLDocumentStore } from '../adapters/postgresql/document-store';
+import { PostgreSQLTableStore } from '../adapters/postgresql/table-store';
 import { grantDocumentMapping } from '../adapters/postgresql/document-mapping';
 import { bindSqlServerTransaction, sqlServerTransactionOptions } from '../core/runtime/sql-server-transaction-options';
 import { isRetryablePostgreSQLFailure } from '../adapters/postgresql/resources';
@@ -39,7 +40,7 @@ export class PostgreSQLPublicRootHost implements SqlRootHost<'postgresql'> {
     readonly backend='postgresql' as const;
     readonly #registry:PostgreSQLSourceRegistry;readonly #sessions=new SqlSessionOwner();readonly #transactions:SqlPublicTransactions<SqlTransactionOptions,SqlPublicTransactionFacade>;
     readonly #policy;readonly #options:PostgreSQLOptions;readonly #defaults:NonNullable<PostgreSQLOptions['transaction']>;readonly #hooks:PublicHooks;
-    readonly #collections=new Map<string,PostgreSQLDocumentStore>();readonly #aliases=new Map<string,LogicalAlias>();readonly #work=new Set<Promise<unknown>>();readonly #controls=new Set<AbortController>();
+    readonly #collections=new Map<string,PostgreSQLDocumentStore|PostgreSQLTableStore>();readonly #aliases=new Map<string,LogicalAlias>();readonly #work=new Set<Promise<unknown>>();readonly #controls=new Set<AbortController>();
     readonly #rawPolicyAliases = new Map<PostgreSQLDatabaseScope, ReadonlySet<string>>();
     #stopped=false;#closing?:Promise<void>;#transactionsUsed=false;
     constructor(options:PostgreSQLOptions,private readonly runtimeId:string,private readonly generation:number,approvals=new PostgreSQLInstallationRegistry(),hooks:PublicHooks={}){
@@ -104,19 +105,50 @@ export class PostgreSQLPublicRootHost implements SqlRootHost<'postgresql'> {
         return scope.source.raw(scope.database);
     }
     private same(scope:PostgreSQLDatabaseScope,other:PostgreSQLDatabaseScope):boolean{return scope.source===other.source||scope.source.source.proof==='verified'&&other.source.source.proof==='verified'&&scope.source.source.physicalSourceId===other.source.source.physicalSourceId&&scope.source.source.generation===other.source.source.generation&&scope.source.source.namespace===other.source.source.namespace;}
-    private authorize(scope:PostgreSQLDatabaseScope,aliases:readonly LogicalAlias[],table:string,write:boolean):void{
+    private authorize(scope:PostgreSQLDatabaseScope,aliases:readonly LogicalAlias[],table:string,write:boolean,tableMapping=false):void{
         if(!write)return;const all=new Map<string,LogicalAlias>();const include=(alias:LogicalAlias)=>all.set(JSON.stringify([alias.context,alias.database,alias.collection]),alias);for(const alias of aliases){const other=this.#registry.scopes().find(value=>value.database===alias.database);if(other&&other.mappingContext===alias.context&&this.same(scope,other))include(alias);}
-        for(const [key,mapping]of Object.entries(this.#options.config.mappings??{})){const [database,collection]=JSON.parse(key) as [string,string];const other=this.#registry.scopes().find(value=>value.database===database);if(other&&this.same(scope,other)&&(mapping.table??collection)===table)include({context:other.mappingContext,database,collection});}
+        for (const [key, mapping] of Object.entries(this.#options.config.mappings ?? {})) {
+            const [database, collection] = JSON.parse(key) as [string, string];
+            const other = this.#registry.scopes().find(value => value.database === database);
+            if (!other || (mapping.table ?? collection) !== table) continue;
+            const left = scope.resource.info, right = other.resource.info;
+            // If the deployment is unattested, matching names and OIDs leave
+            // physical equivalence unresolved. Apply restrictive policy here.
+            const unresolved = tableMapping && (!scope.physicalDatabaseId || !other.physicalDatabaseId)
+                && left.database === right.database && left.schema === right.schema
+                && left.databaseOid === right.databaseOid && left.schemaOid === right.schemaOid;
+            if (this.same(scope, other) || unresolved) include({ context: other.mappingContext, database, collection });
+        }
         for(const alias of this.#aliases.values()){const other=this.#registry.scopes().find(value=>value.database===alias.database);if(other&&this.same(scope,other)&&(other.mapping(alias.collection).table??alias.collection)===table)include(alias);}
         for(const alias of all.values())this.assertPolicy(alias.database,alias.collection,'write','insertOne');
     }
-    private store(scope:PostgreSQLDatabaseScope,name:string):PostgreSQLDocumentStore{
+    private store(scope:PostgreSQLDatabaseScope,name:string):PostgreSQLDocumentStore|PostgreSQLTableStore{
         const key=JSON.stringify([scope.database,name]);let store=this.#collections.get(key);if(store)return store;const mapping=scope.mapping(name);
-        if(mapping.mode!=='document')throw createError('SQL_POLICY_UNRESOLVED','PostgreSQL physical table key/codec producer is pending');
         const alias=Object.freeze({context:scope.mappingContext,database:scope.database,collection:name});this.#aliases.set(key,alias);const table=mapping.table??name;
-        store=new PostgreSQLDocumentStore(scope.resource,scope.source,scope.authority,{mappingContext:scope.mappingContext,logicalDatabase:scope.database,collection:name,table},scope.limits,(aliases,target,write)=>this.authorize(scope,aliases,target,write),grantDocumentMapping(scope.source,alias,table,scope.resource.info.database));this.#collections.set(key,store);return store;
+        store=mapping.mode==='table'
+            ? new PostgreSQLTableStore(scope.resource,scope.source,scope.authority,scope.readonly?{...mapping,writable:false}:mapping,scope.limits,()=>this.authorize(scope,[alias],table,true,true))
+            : new PostgreSQLDocumentStore(scope.resource,scope.source,scope.authority,{mappingContext:scope.mappingContext,logicalDatabase:scope.database,collection:name,table},scope.limits,(aliases,target,write)=>this.authorize(scope,aliases,target,write),grantDocumentMapping(scope.source,alias,table,scope.resource.info.database));
+        this.#collections.set(key,store);return store;
     }
-    async connect():Promise<void>{await this.#registry.connect();this.live();for(const key of Object.keys(this.#options.config.mappings??{})){const [database,collection]=JSON.parse(key) as [string,string];const scope=this.#registry.scope(database);await this.store(scope,collection).inspectMapping(Object.freeze({...this.context(scope,true,false),deadlineMs:this.#registry.admissionDeadline,signal:this.#registry.admissionSignal}));this.live();}await this.inspectRawPolicyAliases();this.#registry.commitAdmission();}
+    async connect():Promise<void>{
+        await this.#registry.connect();
+        this.live();
+        const tables: Array<{ scope: PostgreSQLDatabaseScope; oid: string; key: string }> = [];
+        for (const key of Object.keys(this.#options.config.mappings ?? {})) {
+            const [database, collection] = JSON.parse(key) as [string, string];
+            const scope = this.#registry.scope(database);
+            const table = await this.store(scope, collection).inspectMapping(Object.freeze({ ...this.context(scope, true, false),
+                deadlineMs: this.#registry.admissionDeadline, signal: this.#registry.admissionSignal }));
+            this.live();
+            if (!table) continue;
+            if (tables.some(prior => prior.oid === table.oid && this.same(scope, prior.scope) && prior.key !== table.key)) {
+                throw createError('MAPPING_INVALID', 'PostgreSQL aliases declare different identities for the same physical table');
+            }
+            tables.push({ scope, ...table });
+        }
+        await this.inspectRawPolicyAliases();
+        this.#registry.commitAdmission();
+    }
     private validation(error:unknown):Error{if(error instanceof Error){if(Object.getOwnPropertyDescriptor(error,'context')?.value)return error;return attachFailureContext(error,{backend:'postgresql',phase:'validate',outcome:'not-started',operationId:randomUUID()})}return createError('INVALID_ARGUMENT','Invalid PostgreSQL public request');}
     private validated<T>(action:()=>T):T{try{return action()}catch(error){throw this.validation(error)}}
     private crudInput(input:unknown):CrudSettings{

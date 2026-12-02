@@ -7,7 +7,7 @@ import type { SessionSnapshot } from './snapshot';
 import { singleResult } from './snapshot';
 import { PostgreSQLMetadataBudget,queryPostgreSQLMetadata } from './metadata-budget';
 
-const protocol = 'monsqlize-pg-guard/1', version = '0.1.0-pg180007', build = 'metadata-3';
+const protocol = 'monsqlize-pg-guard/1', version = '0.1.0-pg180007', build = 'metadata-4';
 export const postgreSQLGuardIdentity=Object.freeze({protocol,version,build,postgresVersion:180007});
 const channel = "WITH request AS MATERIALIZED (SELECT pg_catalog.set_config('monsqlize_guard.request',$1,true) AS value) SELECT pg_catalog.current_setting('monsqlize_guard.reply') AS reply FROM request WHERE request.value IS NOT NULL";
 function unavailable(reason: string): Error { return createError('EXTENSION_UNAVAILABLE', 'PostgreSQL metadata guard is unavailable', { reason }); }
@@ -42,12 +42,12 @@ async function execute(gate:PostgreSQLGate,baseline:SessionSnapshot,operation:Po
     if (!record(response) || !exact(response,['protocol','opcode','nonce','module','scope','columns','rows','usage']) || response.protocol !== protocol || response.opcode !== operation.opcode || response.nonce !== nonce
         || !record(response.module) || !exact(response.module,['version','build','postgresVersion']) || response.module.version !== version || response.module.build !== build || response.module.postgresVersion !== 180007
         || !record(response.scope) || !exact(response.scope,['backendPid','databaseOid','schemaOid','roleOid','virtualTransaction']) || response.scope.backendPid !== Number(baseline.backendPid) || response.scope.databaseOid !== baseline.databaseOid
-        || response.scope.schemaOid !== baseline.schemaOid || !integer(response.scope.roleOid) || Number(response.scope.roleOid)<1 || Number(response.scope.roleOid)>4294967295 || typeof response.scope.virtualTransaction !== 'string'
+        || response.scope.schemaOid !== baseline.schemaOid || response.scope.roleOid !== baseline.roleOid || typeof response.scope.virtualTransaction !== 'string'
         || !/^[0-9]{1,10}\/[0-9]{1,10}$/.test(response.scope.virtualTransaction) || !record(response.usage) || !exact(response.usage,['rows','bytes']) || !integer(response.usage.rows) || !integer(response.usage.bytes)
         || Number(response.usage.rows) > maxRows || Number(response.usage.bytes) > maxBytes || Number(response.usage.bytes)<Buffer.byteLength(result.rows[0][0],'utf8')
         || !Array.isArray(response.columns) || response.columns.some(column => typeof column !== 'string') || !Array.isArray(response.rows) || response.rows.length>Number(response.usage.rows)
         || response.rows.some(row => !Array.isArray(row) || row.length !== (response.columns as unknown[]).length || row.some(cell => cell !== null && typeof cell !== 'string'))) invalid();
-    const widths: Readonly<Record<string, number>> = { relation_metadata: 9, objects: 2, 'object-exists': 1, 'function-meta': 5, 'source-read': 6, 'scope-source-read': 4, 'registry-find': 5, 'registry-alias-page': 2, 'installed-attestation': 2, status: 0, ddl_guard: 0 };
+    const widths: Readonly<Record<string, number>> = { relation_metadata: 9, 'table-metadata': 9, objects: 2, 'object-exists': 1, 'function-meta': 5, 'source-read': 6, 'scope-source-read': 4, 'registry-find': 5, 'registry-owner': 1, 'registry-alias-page': 2, 'installed-attestation': 2, status: 0, ddl_guard: 0 };
     if (response.columns.length !== widths[operation.opcode]) invalid();
     budget.charge(Number(response.usage.rows),Number(response.usage.bytes));
     return { columns: response.columns.map(name => ({ name: name as string })), rows: response.rows as (string | null)[][], changes: 0n, lastInsertId: null,

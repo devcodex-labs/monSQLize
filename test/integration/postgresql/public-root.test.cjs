@@ -90,6 +90,196 @@ async function fixture(t, format) {
 }
 
 for (const format of ['cjs', 'esm']) {
+    test(format + ' existing PostgreSQL table keeps exact bound values and same-lease settlement', async t => {
+        const f = await fixture(t, format);
+        const table = `${f.schema}."Physical Inventory"`;
+        await oracle.query(`CREATE TABLE ${table} (tenant text COLLATE pg_catalog."C" NOT NULL, sku varchar(16) NOT NULL,
+            qty bigint NOT NULL, price numeric(20,4) NOT NULL, note text, ok boolean, bytes bytea, PRIMARY KEY(tenant,sku))`);
+        await oracle.query(`GRANT SELECT,INSERT ON ${table} TO ${role}`);
+        const mapping = { mode: 'table', table: 'Physical Inventory', key: { columns: ['tenant', 'sku'], kind: 'compound', codecs: ['string', 'string'] }, fields: {
+            quantity: { column: 'qty', type: 'bigint', nullable: false }, price: { column: 'price', type: 'decimal-string' },
+            note: { column: 'note', type: 'string', nullable: true }, enabled: { column: 'ok', type: 'boolean' }, blob: { column: 'bytes', type: 'binary' },
+        } };
+        const native = await f.native();
+        const root = f.root({ source: { connection: native, ownership: 'borrowed' }, databases: { other: { source: { connection: native }, schema: f.schema } }, mappings: {
+            '["shop","stock"]': mapping, '["other","stock"]': mapping,
+        } });
+        const access = await root.connect(), stock = access.collection('stock'), alias = access.db('other').collection('stock');
+        await f.absent('__msq_catalog');
+        const _id = { sku: 'x01', tenant: "O'Connor" }, blob = Buffer.from([0, 255, 61]);
+        const item = { _id, quantity: 9007199254740993n, price: '12.3400', enabled: true, blob };
+        const tx = await root.startSession();
+        try {
+            await tx.start();
+            assert.deepEqual(await stock.insertOne(item, { session: tx.session }), { acknowledged: true, insertedId: { tenant: _id.tenant, sku: _id.sku } });
+            assert.deepEqual(await alias.findOne({ _id, price: '12.3400' }, { session: tx.session }), { ...item, price: '12.34', note: null });
+            const held = await oracle.query('SELECT mode FROM pg_catalog.pg_locks WHERE pid=$1 AND relation=to_regclass($2) AND granted', [native.processID, table]);
+            assert(held.rows.some(row => row.mode === 'AccessExclusiveLock'));
+            await tx.abort();
+        } finally { await tx.end(); }
+        assert.deepEqual((await oracle.query(`SELECT * FROM ${table}`)).rows, []);
+
+        await root.withTransaction(async tx => { await alias.insertOne(item, { session: tx.session }); });
+        const nativeResult = await oracle.query(`SELECT tenant,sku,qty::text,price::text,note,ok,bytes FROM ${table}`);
+        assert.deepEqual(nativeResult.rows, [{ tenant: _id.tenant, sku: _id.sku, qty: '9007199254740993', price: '12.3400', note: null, ok: true, bytes: blob }]);
+        await oracle.query(`INSERT INTO ${table} (tenant,sku,qty,price,note) VALUES ($1,$2,$3,$4,$5)`, ['native', 'x02', '-9223372036854775808', '0.1250', 'native row']);
+        assert.deepEqual(await stock.findOne({ '_id.tenant': 'native', price: '0.125' }), {
+            _id: { tenant: 'native', sku: 'x02' }, quantity: -9223372036854775808n, price: '0.125', note: 'native row', enabled: null, blob: null,
+        });
+        const rejected = error => error.code === 'VALUE_ENCODE_FAILED' && error.context.phase === 'validate' && error.context.outcome === 'not-started';
+        await assert.rejects(stock.insertOne({ ...item, _id: { tenant: 'invalid', sku: 'x03' }, price: '12.34567' }), rejected);
+        await assert.rejects(stock.insertOne({ ...item, _id: { tenant: 'missing' } }), rejected);
+        await assert.rejects(stock.insertOne({ ...item, _id: { tenant: 'invalid', sku: 'x03' }, quantity: null }), rejected);
+        assert.equal((await oracle.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0].n, 2);
+
+        await oracle.query(`ALTER TABLE ${table} RENAME TO original_inventory`);
+        await oracle.query(`CREATE TABLE ${table} (LIKE ${f.schema}.original_inventory INCLUDING ALL)`);
+        await oracle.query(`GRANT SELECT,INSERT ON ${table} TO ${role}`);
+        const stale = error => error.code === 'MAPPING_STALE' && error.context.phase === 'validate' && error.context.outcome === 'not-started';
+        await assert.rejects(stock.findOne({ _id }), stale);
+        await assert.rejects(alias.insertOne(item), stale);
+        await root.close(); await f.absent('__msq_catalog');
+        assert.deepEqual((await oracle.query(`SELECT * FROM ${table}`)).rows, []);
+        assert.equal((await oracle.query(`SELECT count(*)::int AS n FROM ${f.schema}.original_inventory`)).rows[0].n, 2);
+        assert.equal((await native.query('SELECT 41::int AS n')).rows[0].n, 41);
+    });
+
+    test(format + ' PostgreSQL table admission rejects unproved keys and prevents opaque default effects', async t => {
+        const f = await fixture(t, format), table = `${f.schema}.plain_items`, sequence = `${f.schema}.outside_counter`;
+        await oracle.query(`CREATE SEQUENCE ${sequence}`);
+        await oracle.query(`CREATE TABLE ${table} (id integer PRIMARY KEY, value integer DEFAULT nextval('${sequence}'))`);
+        await oracle.query(`GRANT SELECT,INSERT ON ${table} TO ${role}`);
+        await oracle.query(`GRANT USAGE ON SEQUENCE ${sequence} TO ${role}`);
+        const mapping = { mode: 'table', table: 'plain_items', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] } };
+        const settings = declaration => ({ mappings: { '["shop","items"]': declaration } });
+        const invalid = f.root(settings({ ...mapping, key: { ...mapping.key, columns: ['value'] } }));
+        await assert.rejects(invalid.connect(), { code: 'MAPPING_INVALID' });
+        const root = f.root(settings(mapping)), items = (await root.connect()).collection('items');
+        await assert.rejects(items.insertOne({ _id: 7 }), error => error.code === 'VALUE_ENCODE_FAILED' && error.context.outcome === 'not-started');
+        assert.equal((await oracle.query(`SELECT is_called FROM ${sequence}`)).rows[0].is_called, false);
+        assert.deepEqual(await items.insertOne({ _id: 7, value: null }), { acknowledged: true, insertedId: 7 });
+        await root.close();
+        const readonly = f.root(settings({ ...mapping, writable: false }));
+        const read = (await readonly.connect()).collection('items');
+        assert.deepEqual(await read.findOne({ value: null }), { _id: 7, value: null });
+        await assert.rejects(read.insertOne({ _id: 8, value: 1 }), { code: 'INVALID_OPERATION' });
+        assert.deepEqual((await oracle.query(`SELECT * FROM ${table}`)).rows, [{ id: 7, value: null }]);
+        assert.equal((await oracle.query(`SELECT is_called FROM ${sequence}`)).rows[0].is_called, false);
+    });
+
+    test(format + ' existing PostgreSQL table verifies non-null keys and native write permission before dispatch', async t => {
+        const f = await fixture(t, format), table = `${f.schema}.permission_items`;
+        await oracle.query(`CREATE TABLE ${table} (id integer UNIQUE, label text NOT NULL)`);
+        await oracle.query(`INSERT INTO ${table} (label) VALUES ('historic null')`);
+        await oracle.query(`ALTER TABLE ${table} ADD CONSTRAINT valid_id NOT NULL id NOT VALID`);
+        await oracle.query(`GRANT SELECT,INSERT ON ${table} TO ${role}`);
+        const mapping = { mode: 'table', table: 'permission_items', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] } };
+        const settings = declaration => ({ mappings: { '["shop","items"]': declaration } });
+        const historical = await oracle.query(`SELECT id,label FROM ${table}`);
+        assert.deepEqual(historical.rows, [{ id: null, label: 'historic null' }]);
+        await assert.rejects(f.root(settings(mapping)).connect(), error => error.code === 'MAPPING_INVALID' && error.details.reason === 'TABLE_NATIVE_CONSTRAINT');
+        await oracle.query(`UPDATE ${table} SET id=1`);
+        await oracle.query(`ALTER TABLE ${table} VALIDATE CONSTRAINT valid_id`);
+        await oracle.query(`REVOKE INSERT ON ${table} FROM ${role}`);
+        await assert.rejects(f.root(settings(mapping)).connect(), error => error.code === 'MAPPING_INVALID' && error.details.reason === 'TABLE_INSERT_PERMISSION');
+        const readonly = f.root(settings({ ...mapping, writable: false }));
+        assert.deepEqual(await (await readonly.connect()).collection('items').findOne({ _id: 1 }), { _id: 1, label: 'historic null' });
+        await readonly.close();
+        await oracle.query(`GRANT INSERT ON ${table} TO ${role}`);
+        const root = f.root(settings(mapping)), mapped = (await root.connect()).collection('items');
+        await oracle.query(`REVOKE INSERT ON ${table} FROM ${role}`);
+        await assert.rejects(mapped.insertOne({ _id: 2, label: 'denied' }), error => error.code === 'MAPPING_STALE'
+            && error.details.reason === 'TABLE_INSERT_PERMISSION' && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        assert.deepEqual((await oracle.query(`SELECT id,label FROM ${table}`)).rows, [{ id: 1, label: 'historic null' }]);
+    });
+
+    test(format + ' PostgreSQL table aliases share a proved key and enforce the strictest policy', async t => {
+        const f = await fixture(t, format), table = `${f.schema}.alias_items`, native = await f.native();
+        await oracle.query(`CREATE TABLE ${table} (id integer PRIMARY KEY, alt integer NOT NULL UNIQUE, label text)`);
+        await oracle.query(`GRANT SELECT,INSERT ON ${table} TO ${role}`);
+        const options = connection => ({ source: { connection }, databases: { other: { source: { connection }, schema: f.schema } } });
+        const mapping = { mode: 'table', table: 'alias_items', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] } };
+        const incompatible = f.root({ ...options(native), mappings: {
+            '["shop","items"]': mapping, '["other","strict"]': { ...mapping, key: { ...mapping.key, columns: ['alt'] } },
+        } });
+        await assert.rejects(incompatible.connect(), { code: 'MAPPING_INVALID', message: 'PostgreSQL aliases declare different identities for the same physical table' });
+        await incompatible.close();
+        const strict = f.root({ ...options(await f.native()), mappings: { '["shop","items"]': mapping, '["other","strict"]': mapping } }, {
+            writePathPolicy: { namespaces: { 'other.strict': 'model-only' } },
+        });
+        const items = (await strict.connect()).collection('items');
+        await assert.rejects(items.insertOne({ _id: 1, alt: 2 }), error => error.code === 'INVALID_OPERATION'
+            && error.details[0].reason === 'WRITE_PATH_POLICY' && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+        assert.deepEqual((await oracle.query(`SELECT * FROM ${table}`)).rows, []);
+        await f.absent('__msq_catalog');
+    });
+
+    test(format + ' PostgreSQL table binds a standalone write profile and canonical binary output', async t => {
+        const f = await fixture(t, format), table = `${f.schema}.binary_items`, db = f.endpoint.database;
+        await oracle.query(`CREATE TABLE ${table} (id integer PRIMARY KEY, blob bytea NOT NULL)`);
+        await oracle.query(`GRANT SELECT,INSERT ON ${table} TO ${role}`);
+        await oracle.query(`ALTER ROLE ${role} IN DATABASE ${db} SET default_transaction_read_only=on`);
+        await oracle.query(`ALTER ROLE ${role} IN DATABASE ${db} SET bytea_output=escape`);
+        const mapping = { mode: 'table', table: 'binary_items', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] } };
+        try {
+            const observer = await f.native();
+            assert.deepEqual((await observer.query('SHOW transaction_read_only')).rows, [{ transaction_read_only: 'on' }]);
+            assert.deepEqual((await observer.query('SHOW bytea_output')).rows, [{ bytea_output: 'escape' }]);
+            const native = await f.native();
+            const root = f.root({ source: { connection: native }, mappings: { '["shop","items"]': mapping } });
+            const items = (await root.connect()).collection('items'), blob = Buffer.from([92, 0, 255]);
+            assert.deepEqual(await items.insertOne({ _id: 1, blob }), { acknowledged: true, insertedId: 1 });
+            assert.deepEqual(await items.findOne({ _id: 1 }), { _id: 1, blob });
+            assert.deepEqual((await oracle.query(`SELECT id,blob FROM ${table}`)).rows, [{ id: 1, blob }]);
+            await root.close();
+            assert.deepEqual((await native.query('SHOW transaction_read_only')).rows, [{ transaction_read_only: 'on' }]);
+            assert.deepEqual((await native.query('SHOW bytea_output')).rows, [{ bytea_output: 'escape' }]);
+        } finally {
+            await oracle.query(`ALTER ROLE ${role} IN DATABASE ${db} RESET default_transaction_read_only`);
+            await oracle.query(`ALTER ROLE ${role} IN DATABASE ${db} RESET bytea_output`);
+        }
+    });
+
+    test(format + ' PostgreSQL ordinary mapping refuses the native OID of a renamed managed object', async t => {
+        const f = await fixture(t, format), original = f.root();
+        await (await original.connect()).collection('document_items').insertOne({ _id: 'managed' });
+        await original.close();
+        await oracle.query(`ALTER TABLE ${f.schema}.document_items RENAME TO renamed_items`);
+        const registration = await oracle.query(`SELECT physical_name,object_oid=to_regclass($1)::oid AS same_object FROM ${f.schema}.__msq_catalog`, [`${f.schema}.renamed_items`]);
+        assert.deepEqual(registration.rows, [{ physical_name: 'document_items', same_object: true }]);
+        const ordinary = f.root({ mappings: { '["shop","rows"]': { mode: 'table', table: 'renamed_items',
+            key: { columns: ['row_key'], kind: 'scalar', codecs: ['bigint'] } } } });
+        await assert.rejects(ordinary.connect(), error => error.code === 'MAPPING_INVALID' && /managed document directory/.test(error.message));
+        assert.equal((await oracle.query(`SELECT count(*)::int AS n FROM ${f.schema}.renamed_items`)).rows[0].n, 1);
+    });
+
+    test(format + ' PostgreSQL table admission verifies the database encoding', async t => {
+        const f = await fixture(t, format), database = 'b02_ascii_' + randomUUID().replaceAll('-', '');
+        await oracle.query(`CREATE DATABASE ${database} TEMPLATE template0 ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'`);
+        const address = new URL(url);
+        address.pathname = '/' + database;
+        const admin = new pg.Client({ connectionString: address.href, ssl: false });
+        admin.on('error', () => {});
+        const endpoint = { ...f.endpoint, database };
+        const root = f.root({ schema: 'public', source: { endpoint }, mappings: { '["shop","rows"]': {
+            mode: 'table', table: 'encoded_items', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] },
+        } } });
+        try {
+            await admin.connect();
+            assert.deepEqual((await admin.query('SHOW server_encoding')).rows, [{ server_encoding: 'SQL_ASCII' }]);
+            await require('./fixture-guard.cjs').prepareGuardRole(admin,role);
+            await admin.query(`CREATE TABLE public.encoded_items (id integer PRIMARY KEY, label text)`);
+            await admin.query(`GRANT SELECT,INSERT ON public.encoded_items TO ${role}`);
+            await assert.rejects(root.connect(), error => error.code === 'MAPPING_INVALID' && error.details.reason === 'TABLE_ENCODING_UNQUALIFIED');
+            assert.deepEqual((await admin.query('SELECT * FROM public.encoded_items')).rows, []);
+        } finally {
+            await root.close();
+            await admin.end();
+            await oracle.query(`DROP DATABASE ${database}`);
+        }
+        assert.deepEqual((await oracle.query('SELECT datname FROM pg_catalog.pg_database WHERE datname=$1', [database])).rows, []);
+    });
+
     for (const caseId of ['public.document-roundtrip', 'public.transaction-abort', 'public.transaction-commit', 'public.with-transaction', 'public.transaction-opaque']) {
         test(format + ' default PostgreSQL entry: ' + caseId, async t => {
             const f = await fixture(t, format);

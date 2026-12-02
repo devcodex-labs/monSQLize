@@ -5,7 +5,7 @@
 #include "utils/jsonb.h"
 #define MSQ_GUARD_PROTOCOL "monsqlize-pg-guard/1"
 #define MSQ_GUARD_VERSION "0.1.0-pg180007"
-#define MSQ_GUARD_BUILD "metadata-3"
+#define MSQ_GUARD_BUILD "metadata-4"
 typedef struct MsqRows {
     int count;
     int columns;
