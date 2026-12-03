@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createError } from '../../core/errors';
-import { attachFailureContext, combineCleanupFailure } from '../../core/errors/cleanup';
+import { attachFailureContext, combineCleanupFailure, copyFailureContext } from '../../core/errors/cleanup';
 import { observeSqlCancellation, scheduleSqlDeadline } from '../../core/runtime/cancellation';
 import type { DatabaseErrorContext, MonSQLizeError } from '../../../types/base';
 import type { SqlExecutionContext, SqlDriverResult, SqlSourcePort, SqlUnitOfWork } from '../../core/runtime/sql-port';
@@ -108,27 +108,60 @@ export class SQLiteManagedSql {
         const results: SQLiteSqlResult[] = []; let index = 0;
         if (!settings.atomic) {
             const control=this.scope(settings);
+            let sessionAdmitted = false;
+            let current: SQLiteSqlResult | undefined;
             try {
                 if(settings.session)await this.sessions.run(settings.session,control.context,async(unit,context)=>{
+                    sessionAdmitted = true;
                     for(;index<items.length;index++)results.push((await this.savepoint(unit,context,(actual,transaction)=>this.perform(actual,transaction,items[index],settings))).result);
                 }, settings.signal);
-                else for (;index<items.length;index++) results.push((await this.executeCaptured(items[index],settings,undefined,undefined,undefined,control)).result);
+                else for (; index < items.length; index++) {
+                    current = undefined;
+                    const capture: ConsumeResult = async result => { current = result; };
+                    results.push((await this.executeCaptured(items[index], settings, undefined, capture, undefined, control)).result);
+                }
             }
-            catch (error) { const failure = error as MonSQLizeError; const original = failure.context;
-                throw attachFailureContext(failure, { ...original, backend:'sqlite', phase:original?.phase ?? 'execute',
-                    outcome:settings.session&&this.sessions.transactionState(settings.session)==='idle'&&original?.outcome==='rolled-back'?'rolled-back':results.length ? 'partial' : original?.outcome ?? 'not-started', statementIndex:index, partialResult:Object.freeze([...results]),
-                    ...(settings.session === undefined ? {} : {transactionId:settings.session.id}) }); }
+            catch (error) {
+                const failure = error as MonSQLizeError;
+                const original = failure.context;
+                const transaction = settings.session;
+                const state = sessionAdmitted && transaction ? this.sessions.transactionState(transaction) : undefined;
+                const outcome = state === 'unknown' ? 'unknown' : original?.outcome ?? 'not-started';
+                const statementCommitted = outcome === 'committed';
+                if (statementCommitted && current) results.push(current);
+                const settled = outcome === 'unknown' || outcome === 'rolled-back' && state === 'idle'
+                    || statementCommitted && results.length === items.length;
+                const scriptOutcome = settled || results.length === 0 ? outcome : 'partial';
+                const context = { ...original, backend: 'sqlite', phase: original?.phase ?? 'execute',
+                    outcome: scriptOutcome,
+                    statementIndex: index, partialResult: Object.freeze([...results]),
+                    ...(transaction === undefined ? {} : { transactionId: transaction.id }) } satisfies DatabaseErrorContext;
+                // Keep the statement receipt when later statements never ran.
+                if (statementCommitted && scriptOutcome === 'partial') throw copyFailureContext(failure, context);
+                throw attachFailureContext(failure, context);
+            }
             finally{control.stop();}
         } else {
             const control = this.scope(settings);
+            let sessionAdmitted = false;
             try {
                 await this.protected(settings,control,async (unit,context) => {
+                    sessionAdmitted = settings.session !== undefined;
                     await this.policy.atomicPreflight(unit,context,items,settings);
                     for (;index<items.length;index++) results.push((await this.perform(unit,context,items[index],settings)).result);
                 });
-            } catch (error) { const failure=error as MonSQLizeError; const original=failure.context;
-                throw attachFailureContext(failure,{...original,backend:'sqlite',phase:original?.phase ?? 'validate',outcome:original?.outcome ?? 'rolled-back',statementIndex:original?.statementIndex??index,partialResult:[],
-                    ...(settings.session===undefined?{}:{transactionId:settings.session.id})}); }
+            } catch (error) {
+                const failure = error as MonSQLizeError;
+                const original = failure.context;
+                const transaction = settings.session;
+                const state = sessionAdmitted && transaction ? this.sessions.transactionState(transaction) : undefined;
+                const outcome = state === 'unknown' ? 'unknown' : original?.outcome ?? 'rolled-back';
+                const failedIndex = original?.statementIndex ?? (index < items.length ? index : undefined);
+                throw attachFailureContext(failure, { ...original, backend: 'sqlite', phase: original?.phase ?? 'validate', outcome,
+                    ...(failedIndex === undefined ? {} : { statementIndex: failedIndex }),
+                    partialResult: Object.freeze(outcome === 'committed' ? [...results] : []),
+                    ...(transaction === undefined ? {} : { transactionId: transaction.id }) });
+            }
             finally { control.stop(); }
         }
         return { results:Object.freeze(results),outcome:settings.session?'pending':'committed' };

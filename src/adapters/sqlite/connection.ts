@@ -36,7 +36,8 @@ function publicCode(error: NativeFailure): string {
 function failedOperation(error: unknown, context: ExecutionContext, phase: DatabaseErrorContext['phase'],
     outcome: DatabaseErrorContext['outcome'] = 'unknown', previousState?: NativeState) {
     const native: NativeFailure = error instanceof Error ? error : new Error('SQLite operation failed');
-    const failure = createError(publicCode(native), 'SQLite operation failed', undefined, native);
+    const code = phase === 'commit' && outcome === 'unknown' ? 'COMMIT_OUTCOME_UNKNOWN' : publicCode(native);
+    const failure = createError(code, 'SQLite operation failed', undefined, native);
     const state = native.beforeDispatch ? previousState : native.nativeState;
     failure.context = {
         backend: 'sqlite', phase, outcome, operationId: context.operationId,

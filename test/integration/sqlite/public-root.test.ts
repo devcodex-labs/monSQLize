@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import type MonSQLize from '../../../types/monsqlize';
 import type { MonSQLizeError } from '../../../types/base';
-import type { NativeConnection } from '../../../src/adapters/sqlite/native';
+import type { NativeConnection, NativeLease } from '../../../src/adapters/sqlite/native';
 
 const installed = (() => { try { require.resolve('@monsqlize/sqlite-native'); return true; } catch { return false; } })();
 const options = { skip: !installed };
@@ -108,6 +108,109 @@ for (const format of ['cjs', 'esm'] as const) {
         const committedDocs = (await oracle.execute('SELECT doc FROM orders_documents ORDER BY doc')).rows;
         assert.deepEqual(committedDocs.map(([doc]) => JSON.parse(doc as string)), [{ _id: 20, a: 1 }, { _id: 21, b: null }]);
     });
+
+    for (const sample of [
+        { fault: 'commit-lost', atomic: false, session: false, committed: false, writes: 2, known: [1n], outcome: 'unknown', index: 1 },
+        { fault: 'commit-confirmed', atomic: false, session: false, committed: true, writes: 2, known: [1n, 2n], outcome: 'partial', index: 1 },
+        { fault: 'last-commit-confirmed', atomic: false, session: false, committed: true, writes: 2, known: [1n, 2n], outcome: 'committed', index: 1 },
+        { fault: 'session-inspect', atomic: false, session: true, committed: false, writes: 1, known: [1n], outcome: 'unknown', index: 1 },
+        { fault: 'atomic-commit-lost', atomic: true, session: false, committed: false, writes: 3, known: [], outcome: 'unknown', index: undefined },
+        { fault: 'atomic-commit-confirmed', atomic: true, session: false, committed: true, writes: 3, known: [1n, 2n, 3n], outcome: 'committed', index: undefined },
+        { fault: 'atomic-session-inspect', atomic: true, session: true, committed: false, writes: 0, known: [], outcome: 'unknown', index: 1 },
+    ]) {
+        test(format + ' SQLite script reports the native settlement boundary: ' + sample.fault, options, async t => {
+            const native: {
+                open(options: object): Promise<NativeConnection>;
+                runtime: { claimConnection(connection: NativeConnection, options: object): Promise<NativeLease> };
+            } = require('@monsqlize/sqlite-native');
+            const memory = { name: randomUUID() };
+            const oracle = await native.open({ memory });
+            t.after(() => oracle.close());
+            await oracle.execute('CREATE TABLE script_items(id INTEGER PRIMARY KEY)');
+            const Constructor: typeof MonSQLize = format === 'cjs' ? cjs
+                : (await import(pathToFileURL(resolve(__dirname, '../../../dist/esm/index.mjs')).href)).default;
+            const root = new Constructor({ type: 'sqlite', databaseName: 'app', config: {
+                source: { memory }, capture: { mode: 'off' },
+                mappings: { '["app","items"]': { mode: 'table', table: 'script_items',
+                    key: { kind: 'scalar', columns: ['id'], codecs: ['number'] } } },
+            } });
+            t.after(() => root.close());
+            const ids = sample.fault === 'last-commit-confirmed' ? [1, 2] : [1, 2, 3];
+            const sql = ids.map(id => ({ text: 'INSERT INTO script_items VALUES (' + id + ')' }));
+            const expectedCommits = sample.session ? 0 : sample.atomic ? 1 : 2;
+            let writes = 0, commits = 0, armed = false;
+            const ioError = Object.assign(new Error('Injected failure at the SQLite native return boundary'), {
+                code: 10,
+            });
+            const knownCommitError = Object.assign(new Error('Injected post-commit delivery failure'), {
+                code: 'DATABASE_ERROR', nativeState: { autocommit: true, transactionState: 0, succeeded: true },
+            });
+            const original = native.runtime;
+            native.runtime = { ...original, async claimConnection(connection, settings) {
+                const lease = await original.claimConnection(connection, settings);
+                return {
+                    ...lease,
+                    async execute(...args) {
+                        const result = await lease.execute(...args);
+                        if (armed && sql.some(item => item.text === args[0])) writes++;
+                        return result;
+                    },
+                    async inspectSql(...args) {
+                        const result = await lease.inspectSql(...args);
+                        if (armed && sample.session && args[0] === sql[1].text) throw ioError;
+                        return result;
+                    },
+                    async commitBefore(...args) {
+                        await lease.commitBefore(...args);
+                        if (armed && ++commits === expectedCommits) throw sample.committed ? knownCommitError : ioError;
+                    },
+                };
+            } };
+            try { await root.connect(); } finally { native.runtime = original; }
+            const db = root.db();
+            const tx = sample.session ? await root.startSession() : undefined;
+            if (tx) {
+                await tx.start();
+                await db.sql('INSERT INTO script_items VALUES (99)', [], { session: tx.session });
+            }
+            armed = true;
+            try {
+                const error = await db.sql(sql, { atomic: sample.atomic, session: tx?.session }).then(
+                    () => assert.fail('Faulted SQLite script returned success'),
+                    (failure: MonSQLizeError) => failure,
+                );
+                assert.equal(writes, sample.writes);
+                assert.equal(commits, expectedCommits);
+                assert.equal(error.code, !tx && !sample.committed ? 'COMMIT_OUTCOME_UNKNOWN' : 'DATABASE_ERROR');
+                assert.equal(error.context?.backend, 'sqlite');
+                assert.equal(error.context?.phase, tx ? 'validate' : sample.committed ? 'post' : 'commit');
+                assert.equal(error.context?.outcome, sample.outcome);
+                assert.equal(error.context?.statementIndex, sample.index);
+                assert.equal(error.context?.transactionId, tx?.id);
+                assert.equal(error.context?.nativeCode, sample.committed ? 'DATABASE_ERROR' : 10);
+                const results = error.context?.partialResult as Array<{ lastInsertRowid: bigint; changes: bigint }>;
+                assert.deepEqual(results.map(result => [result.lastInsertRowid, result.changes]),
+                    sample.known.map(id => [id, 1n]));
+                if (sample.outcome === 'partial') {
+                    const statement = error.cause as MonSQLizeError;
+                    assert.equal(statement.context?.outcome, 'committed');
+                    assert.equal(statement.context?.phase, 'post');
+                    assert.strictEqual(statement.cause, knownCommitError);
+                }
+                if (!sample.session && sample.outcome !== 'partial') {
+                    assert.strictEqual(error.cause, sample.committed ? knownCommitError : ioError);
+                }
+                if (tx) await assert.rejects(db.sql('SELECT id FROM script_items', [], { session: tx.session }), {
+                    code: 'INVALID_OPERATION', message: /transaction has stopped accepting operations/,
+                });
+            } finally {
+                armed = false;
+                await tx?.end();
+            }
+            assert.deepEqual((await oracle.execute('SELECT id FROM script_items ORDER BY id')).rows,
+                tx ? [] : ids.slice(0, sample.writes).map(id => [BigInt(id)]));
+        });
+    }
 
     test('published ' + format + ' SQLite prepared cancellation releases the active session', options, async t => {
         const native: { open(options: object): Promise<NativeConnection> } = require('@monsqlize/sqlite-native');
