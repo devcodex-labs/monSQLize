@@ -15,7 +15,10 @@ const layerFromEntry = { E02: 'contract', E03: 'integration', E04: 'fault' };
 const mongoSqlDetails = new Set([
     'R13-B-SQL01-mongodb', 'R13-B-SQL02-mongodb', 'R13-B-SQL03-mongodb', 'R13-B-SQL04-mongodb',
 ]);
-const sqliteScalar = 'R13-B-SQL01-sqlite';
+const sqliteFileSqlCases = new Map([
+    ['R13-B-SQL01-sqlite', 'sqlite-native-sql-scalar'],
+    ['R13-B-SQL02-sqlite', 'sqlite-native-sql-result'],
+]);
 const frozenSha256 = '3f57923f55ecc9c935ae4f7f31893400cb55cea2a02a0c32ce389163047f04ed';
 const usage = 'Usage: node scripts/validation/run-four-backend-contracts.cjs [--batch=B02|all] [--backends=mongodb,sqlite,postgresql,mysql] [--layer=contract,integration,fault] [--case=ID] [--source=BACKEND] [--target=BACKEND] [--profile=NAME] [--deployment=NAME] [--selection]';
 
@@ -55,13 +58,13 @@ function options() {
 function frozenEntries(index) {
     return Object.entries(index.sections).flatMap(([kind, rows]) => rows.map(row => {
         const nativeMongoBoundary = kind === 'details' && mongoSqlDetails.has(row.id);
-        const nativeSQLiteScalar = kind === 'details' && row.id === sqliteScalar;
+        const nativeSQLiteFile = kind === 'details' && sqliteFileSqlCases.has(row.id);
         return {
             ...row, kind, backend: row.backend?.toLowerCase(),
             batches: [...new Set(row.workItems.map(id => index.workItems[id]))].sort(),
-            layers: nativeMongoBoundary || nativeSQLiteScalar ? ['integration'] : row.entries?.map(id => layerFromEntry[id]).filter(Boolean),
+            layers: nativeMongoBoundary || nativeSQLiteFile ? ['integration'] : row.entries?.map(id => layerFromEntry[id]).filter(Boolean),
             ...(nativeMongoBoundary ? { profile: 'document', deployment: 'managed-local' } : {}),
-            ...(nativeSQLiteScalar ? { profile: 'table', deployment: 'file' } : {}),
+            ...(nativeSQLiteFile ? { profile: 'table', deployment: 'file' } : {}),
         };
     }));
 }
@@ -98,8 +101,8 @@ function evaluate(entry, selectionOnly) {
     if (entry.kind === 'details' && mongoSqlDetails.has(entry.id)) {
         return { ...entry, ...runPublicCase(entry.backend, 'mongodb-native-sql-boundary') };
     }
-    if (entry.kind === 'details' && entry.id === sqliteScalar) {
-        return { ...entry, ...runPublicCase(entry.backend, 'sqlite-native-sql-scalar') };
+    if (entry.kind === 'details' && sqliteFileSqlCases.has(entry.id)) {
+        return { ...entry, ...runPublicCase(entry.backend, sqliteFileSqlCases.get(entry.id)) };
     }
     return { ...entry, status: 'blocked', reason: 'No executable evidence bound to this A04 item' };
 }

@@ -70,7 +70,7 @@ function runPublicCase(backend, id) {
         reporter: resolve(__dirname, 'four-backend-test-reporter.cjs'),
     };
     const mongoNativeSql = backend === 'mongodb' && id === 'mongodb-native-sql-boundary';
-    const sqliteNativeSql = backend === 'sqlite' && id === 'sqlite-native-sql-scalar';
+    const sqliteNativeSql = backend === 'sqlite' && ['sqlite-native-sql-scalar', 'sqlite-native-sql-result'].includes(id);
     const nativeEvent = mongoNativeSql ? 'native:mongo' : sqliteNativeSql ? 'native:sqlite' : undefined;
     if (mongoNativeSql) {
         inputs.mongoDriver = require.resolve('mongodb/package.json');
@@ -189,7 +189,8 @@ function runPublicCase(backend, id) {
                 && actual.wrapperHash === inputFingerprints.sqliteDriver && actual.bindingHash === inputFingerprints.sqliteEngine
                 && actual.engineHash === build.engineBuildHash;
         });
-        if (!verified || build.artifacts?.binding !== inputFingerprints.sqliteEngine) {
+        if (!verified || build.artifacts?.binding !== inputFingerprints.sqliteEngine
+            || build.sourceInputs?.wrapper !== inputFingerprints.sqliteDriver) {
             return { ...execution, status: 'failed', reason: 'SQLite fixture runtime evidence did not match', native };
         }
         return { ...execution, status: 'passed', tests: expected, native };

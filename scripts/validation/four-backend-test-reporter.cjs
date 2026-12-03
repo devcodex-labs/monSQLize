@@ -19,10 +19,10 @@ module.exports = async function* reportTests(events) {
                 yield JSON.stringify({ name: format + ' default MongoDB entry: mongodb-native-sql-boundary',
                     type: 'native:mongo', server, driver, pid: Number(pid), port: Number(port) }) + '\n';
             }
-            const sqlite = /^monsqlize-native-sqlite (cjs|esm) (\d+\.\d+\.\d+) ([1-9]\d{0,5}) ([a-f0-9]{64}) ([a-f0-9]{64}) ([a-f0-9]{64})$/.exec(data.message);
+            const sqlite = /^monsqlize-native-sqlite(?: (result))? (cjs|esm) (\d+\.\d+\.\d+) ([1-9]\d{0,5}) ([a-f0-9]{64}) ([a-f0-9]{64}) ([a-f0-9]{64})$/.exec(data.message);
             if (sqlite) {
-                const [, format, version, abi, wrapperHash, bindingHash, engineHash] = sqlite;
-                yield JSON.stringify({ name: format + ' default SQLite entry: sqlite-native-sql-scalar',
+                const [, variant, format, version, abi, wrapperHash, bindingHash, engineHash] = sqlite;
+                yield JSON.stringify({ name: format + ' default SQLite entry: sqlite-native-sql-' + (variant ?? 'scalar'),
                     type: 'native:sqlite', version, abi: Number(abi), wrapperHash, bindingHash, engineHash }) + '\n';
             }
         }

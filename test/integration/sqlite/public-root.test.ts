@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import type MonSQLize from '../../../types/monsqlize';
 import type { MonSQLizeError } from '../../../types/base';
-import type { NativeConnection, NativeLease, NativeSnapshot } from '../../../src/adapters/sqlite/native';
+import type { NativeConnection, NativeLease, NativeResult, NativeSnapshot } from '../../../src/adapters/sqlite/native';
 import type { SQLBindings } from '../../../src/adapters/sqlite/sql-api';
 
 const installed = (() => { try { require.resolve('@monsqlize/sqlite-native'); return true; } catch { return false; } })();
@@ -268,6 +268,203 @@ for (const format of ['cjs', 'esm'] as const) {
         const hash = async (file: string) => createHash('sha256').update(await readFile(file)).digest('hex');
         t.diagnostic('monsqlize-native-sqlite ' + [format, version, native.runtime.bridgeAbi,
             await hash(entry), await hash(binding), leases.find(item => item.file === physical)?.lease.info.engineBuildHash].join(' '));
+    });
+
+    test(format + ' default SQLite entry: sqlite-native-sql-result', options, async t => {
+        const native: {
+            open(options: object): Promise<NativeConnection>;
+            runtime: {
+                bridgeAbi: number;
+                claimConnection(connection: NativeConnection, options: object): Promise<NativeLease>;
+                openReservedConnection(options: object, verify: (snapshot: NativeSnapshot) => void):
+                    Promise<{ connection: NativeConnection; info: NativeSnapshot }>;
+            };
+        } = require('@monsqlize/sqlite-native');
+        const scratch = await mkdtemp(resolve(await realpath(tmpdir()), 'msq-sql-result-'));
+        const filename = resolve(scratch, 'results.sqlite');
+        const Constructor: typeof MonSQLize = format === 'cjs' ? cjs
+            : (await import(pathToFileURL(resolve(__dirname, '../../../dist/esm/index.mjs')).href)).default;
+        const root = new Constructor({ type: 'sqlite', databaseName: 'app', config: {
+            source: { filename }, journalMode: 'wal', capture: { mode: 'off' },
+            mappings: { '["app","items"]': { mode: 'table', table: 'result_items',
+                key: { kind: 'scalar', columns: ['id'], codecs: ['number'] },
+                fields: { exact: { column: 'exact', type: 'string' }, amount: { column: 'amount', type: 'number' },
+                    bytes: { column: 'bytes', type: 'binary' } } } },
+        } });
+        let oracle: NativeConnection | undefined;
+        t.after(async () => {
+            try {
+                const closed = await Promise.allSettled([root.close(), oracle?.close()]);
+                const failures = closed.filter(result => result.status === 'rejected').map(result => result.reason);
+                if (failures.length) throw new AggregateError(failures, 'SQLite result fixture cleanup failed');
+            } finally { await rm(scratch, { recursive: true, force: true }); }
+        });
+        const independent = oracle = await native.open({ filename, create: true });
+        await independent.execute('CREATE TABLE result_items(id INTEGER PRIMARY KEY,exact TEXT,amount REAL,bytes BLOB)');
+        await independent.execute('CREATE TABLE result_effects(value INTEGER)');
+        await independent.execute('CREATE TABLE result_keys(id TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID');
+        const large = 9007199254740993n, bytes = new Uint8Array([0, 127, 255]);
+        await independent.execute('INSERT INTO result_items VALUES (?,?,?,?),(?,?,?,?)',
+            [1n, '0.1000', 0.25, bytes, large, '12.3400', 1.25, bytes]);
+        await independent.execute('CREATE TRIGGER result_effect AFTER UPDATE ON result_items BEGIN INSERT INTO result_effects VALUES (NEW.id); END');
+
+        const tracked = new Set<string>();
+        const attempts: string[] = [], prepared: string[] = [];
+        const acknowledged: { text: string; result: NativeResult }[] = [];
+        const allExecutions: { channel: 'business' | 'raw'; text: string; bindings?: readonly unknown[] }[] = [];
+        let observeAll = false;
+        const monitor = <T extends NativeConnection | NativeLease>(captured: T, channel: 'business' | 'raw'): T => ({
+            ...captured,
+            get closed() { return captured.closed; },
+            async inspectSql(text: string, settings?: Parameters<NativeConnection['inspectSql']>[1]) {
+                if (tracked.has(text)) prepared.push(text);
+                return captured.inspectSql(text, settings);
+            },
+            async execute(text: string, bindings?: readonly unknown[], options?: Parameters<NativeConnection['execute']>[2]) {
+                if (observeAll) allExecutions.push({ channel, text, bindings });
+                if (tracked.has(text)) attempts.push(text);
+                const result = await captured.execute(text, bindings, options);
+                if (tracked.has(text)) acknowledged.push({ text, result });
+                return result;
+            },
+        });
+        let lease: NativeLease | undefined;
+        let rawHandle: NativeConnection | undefined;
+        const original = native.runtime;
+        native.runtime = { ...original,
+            async claimConnection(connection, settings) {
+                lease = await original.claimConnection(connection, settings);
+                return monitor(lease, 'business');
+            },
+            async openReservedConnection(settings, verify) {
+                const reserved = await original.openReservedConnection(settings, verify);
+                rawHandle = reserved.connection;
+                return { ...reserved, connection: monitor(rawHandle, 'raw') };
+            },
+        };
+        try { await root.connect(); } finally { native.runtime = original; }
+        const db = root.db();
+        const nativeRows = () => independent.execute('SELECT id,exact,amount,bytes FROM result_items ORDER BY id');
+        const physical = await realpath(filename);
+        const { rows: databases } = await independent.execute('PRAGMA main.database_list');
+        assert.equal(await realpath(String(databases.find(row => row[1] === 'main')?.[2])), physical);
+        assert.equal(await realpath(lease!.info.filename), physical);
+        assert.deepEqual((await independent.execute('PRAGMA main.table_xinfo(result_items)')).rows,
+            [[0n, 'id', 'INTEGER', 0n, null, 1n, 0n], [1n, 'exact', 'TEXT', 0n, null, 0n, 0n],
+                [2n, 'amount', 'REAL', 0n, null, 0n, 0n], [3n, 'bytes', 'BLOB', 0n, null, 0n, 0n]]);
+        const catalog = (await independent.execute('SELECT name,type FROM main.sqlite_schema ORDER BY name')).rows;
+        assert.deepEqual(catalog, [['__msq_meta', 'table'], ['result_effect', 'trigger'], ['result_effects', 'table'],
+            ['result_items', 'table'], ['result_keys', 'table']]);
+        const pairs = 'SELECT id AS x,exact AS x,amount AS r,bytes AS b FROM result_items WHERE id>=?2 ORDER BY id';
+        const array = await db.sql(pairs, [null, large], { rowMode: 'array', integers: 'bigint' });
+        assert.deepEqual(array, { columns: ['x', 'x', 'r', 'b'], rows: [[large, '12.3400', 1.25, bytes]], changes: 0n, lastInsertRowid: null });
+        const independentPair = await independent.execute(pairs, [null, large]);
+        assert.deepEqual(independentPair.columns, array.columns);
+        assert.deepEqual(independentPair.rows, [[large, '12.3400', 1.25, Buffer.from(bytes)]]);
+        const noRows = await db.sql(pairs, [null, large + 1n], { rowMode: 'array', integers: 'bigint' });
+        assert.deepEqual(noRows, { columns: array.columns, rows: [], changes: 0n, lastInsertRowid: null });
+        const named = 'SELECT id,exact FROM result_items WHERE exact=:text AND id>=@low AND id<=$high';
+        assert.deepEqual((await db.sql(named, { '$high': large, '@low': 0, ':text': '0.1000' })).rows, [{ id: 1, exact: '0.1000' }]);
+        for (const invalid of [false, new Date(0), {}, 2n ** 63n]) {
+            await assert.rejects(db.sql(pairs, [null, invalid] as never, { rowMode: 'array' }), { code: 'SQL_BINDING_INVALID' });
+        }
+
+        const duplicate = "UPDATE result_items SET exact='would-write' WHERE id=1 RETURNING id AS same,exact AS same";
+        const badDecode = "UPDATE result_items SET exact='would-rollback' RETURNING id,exact";
+        const wideRead = 'SELECT id FROM result_items ORDER BY id';
+        await assert.rejects(db.sql(pairs, [null, large]), { code: 'SQL_RESULT_AMBIGUOUS' });
+        for (const sql of [duplicate, badDecode, wideRead]) tracked.add(sql);
+        const checkFailure = (code: string, phase: string, outcome: string) => (error: MonSQLizeError) => {
+            assert.equal(error.code, code);
+            assert.equal(error.context?.phase, phase);
+            assert.equal(error.context?.outcome, outcome);
+            assert.equal(error.context?.partialResult, undefined);
+            return true;
+        };
+        const before = await nativeRows();
+        await assert.rejects(db.sql(duplicate), checkFailure('SQL_RESULT_AMBIGUOUS', 'validate', 'not-started'));
+        assert.deepEqual(prepared, [duplicate]);
+        assert.deepEqual(attempts, []);
+        for (const rowMode of [null, 'invalid']) {
+            await assert.rejects(db.sql(duplicate, [], { rowMode } as never), checkFailure('INVALID_ARGUMENT', 'validate', 'not-started'));
+        }
+        assert.deepEqual(prepared, [duplicate]);
+        assert.deepEqual(attempts, []);
+        await assert.rejects(db.sql(wideRead), checkFailure('VALUE_DECODE_FAILED', 'execute', 'rolled-back'));
+        assert.deepEqual(acknowledged[acknowledged.length - 1]?.result.rows, [[1n], [large]]);
+        await assert.rejects(db.sql(badDecode), checkFailure('VALUE_DECODE_FAILED', 'execute', 'rolled-back'));
+        assert.deepEqual(attempts, [wideRead, badDecode]);
+        const mutation = acknowledged[acknowledged.length - 1];
+        assert.equal(mutation?.text, badDecode);
+        assert.equal(mutation?.result.changes, 2n);
+        assert.deepEqual(mutation?.result.rows, [[1n, 'would-rollback'], [large, 'would-rollback']]);
+        assert.deepEqual((await nativeRows()).rows, before.rows);
+        assert.deepEqual((await independent.execute('SELECT value FROM result_effects')).rows, []);
+
+        const inserted = await db.sql('INSERT INTO result_items(exact,amount,bytes) VALUES (?,?,?) RETURNING id', ['fresh', 2.5, bytes], { integers: 'bigint' });
+        assert.equal(inserted.changes, 1n);
+        const id = inserted.lastInsertRowid;
+        assert.equal(id, large + 1n);
+        assert.deepEqual(inserted.rows, [{ id }]);
+        assert.deepEqual((await independent.execute('SELECT id,exact,bytes FROM result_items WHERE id=?', [id])).rows, [[id, 'fresh', Buffer.from(bytes)]]);
+        const unchanged = await db.sql('UPDATE result_items SET exact=exact WHERE id=?', [id]);
+        assert.deepEqual(unchanged, { columns: [], rows: [], changes: 1n, lastInsertRowid: null });
+        assert.deepEqual((await independent.execute('SELECT value FROM result_effects')).rows, [[id]]);
+        const other = await db.sql("INSERT INTO result_keys VALUES ('key','no rowid')");
+        assert.deepEqual(other, { columns: [], rows: [], changes: 1n, lastInsertRowid: null });
+        assert.deepEqual((await independent.execute('SELECT id,value FROM result_keys')).rows, [['key', 'no rowid']]);
+        const readAgain = await db.sql('SELECT id FROM result_items WHERE id=?', [id], { integers: 'bigint' });
+        assert.deepEqual(readAgain, { columns: ['id'], rows: [{ id }], changes: 0n, lastInsertRowid: null });
+        const removed = await db.sql('DELETE FROM result_items WHERE id=?', [id]);
+        assert.deepEqual(removed, { columns: [], rows: [], changes: 1n, lastInsertRowid: null });
+        assert.deepEqual((await nativeRows()).rows, before.rows);
+        await independent.execute('CREATE TABLE unprotected_effect(id INTEGER PRIMARY KEY, note TEXT)');
+        await independent.execute('CREATE VIEW unprotected_result AS SELECT id,note FROM unprotected_effect');
+        await independent.execute('CREATE TRIGGER unprotected_insert INSTEAD OF INSERT ON unprotected_result '
+            + 'BEGIN INSERT INTO unprotected_effect VALUES(NEW.id,NEW.note); END');
+        const unproved = 'INSERT INTO unprotected_result VALUES (?,?) RETURNING id,note';
+        const payload = [1n, 'native first'] as const;
+        await independent.execute('BEGIN IMMEDIATE');
+        try {
+            assert.deepEqual((await independent.execute(unproved, payload)).rows, [[1n, 'native first']]);
+            assert.deepEqual((await independent.execute('SELECT id,note FROM unprotected_effect')).rows, [[1n, 'native first']]);
+        } finally { await independent.execute('ROLLBACK'); }
+        const nativeObject = (await independent.execute('SELECT id,note FROM unprotected_effect')).rows;
+        const nativeView = (await independent.execute('SELECT id,note FROM unprotected_result')).rows;
+        assert.deepEqual(nativeObject, []);
+        assert.deepEqual(nativeView, []);
+        const allowed = new Set([
+            'BEGIN IMMEDIATE', 'BEGIN', 'ROLLBACK',
+            'SELECT name,type,rootpage,sql,tbl_name FROM main.sqlite_schema ORDER BY name', 'PRAGMA main.table_list',
+        ]);
+        tracked.add(unproved);
+        observeAll = true;
+        try {
+            await assert.rejects(db.sql(unproved, payload), checkFailure('SQL_POLICY_UNRESOLVED', 'validate', 'not-started'));
+        } finally { observeAll = false; }
+        assert.equal(attempts.length, 2);
+        for (const call of allExecutions) {
+            assert.equal(call.channel, 'business');
+            assert(allowed.has(call.text), call.text);
+            assert.deepEqual(call.bindings ?? [], [], call.text);
+        }
+        assert.deepEqual((await independent.execute('SELECT id,note FROM unprotected_effect')).rows, nativeObject);
+        assert.deepEqual((await independent.execute('SELECT id,note FROM unprotected_result')).rows, nativeView);
+        assert.deepEqual((await nativeRows()).rows, before.rows);
+        await independent.execute('BEGIN IMMEDIATE');
+        await independent.execute('ROLLBACK');
+        await root.close();
+        assert.equal(lease?.closed, true);
+        assert.equal(rawHandle?.closed, true);
+        await independent.execute('BEGIN IMMEDIATE');
+        await independent.execute('ROLLBACK');
+        const version = (await independent.execute('SELECT sqlite_version()')).rows[0]?.[0];
+        const entry = require.resolve('@monsqlize/sqlite-native');
+        const binding = require.resolve(resolve(dirname(entry), 'prebuild', process.platform + '-' + process.arch, 'binding.node'));
+        assert(require.cache[entry]?.loaded && require.cache[binding]?.loaded);
+        const hash = async (file: string) => createHash('sha256').update(await readFile(file)).digest('hex');
+        t.diagnostic('monsqlize-native-sqlite result ' + [format, version, native.runtime.bridgeAbi,
+            await hash(entry), await hash(binding), lease?.info.engineBuildHash].join(' '));
     });
 
     test(format + ' default SQLite entry: public.sqlite-mapping-sql-session', options, async t => {
