@@ -69,6 +69,14 @@ function runPublicCase(backend, id) {
         runner: __filename,
         reporter: resolve(__dirname, 'four-backend-test-reporter.cjs'),
     };
+    const mongoNativeSql = backend === 'mongodb' && id === 'mongodb-native-sql-boundary';
+    if (mongoNativeSql) {
+        inputs.mongoDriver = require.resolve('mongodb/package.json');
+        inputs.mongoDriverWire = require.resolve('mongodb/lib/cmap/connection.js');
+        inputs.mongoFixtureResolver = resolve(root, '.generated/test-dist/test/bootstrap/memory-server-policy.js');
+        inputs.mongoFixturePolicy = resolve(root, '.generated/test-dist/config/mongodb-memory-server.json');
+        if (process.env.MONGOMS_SYSTEM_BINARY) inputs.mongoServer = resolve(process.env.MONGOMS_SYSTEM_BINARY);
+    }
     if (fixture.support) inputs.fixture = resolve(root, fixture.support);
     if (generated) inputs.testSource = resolve(root, 'test/integration', backend, 'public-root.test.ts');
     if (backend !== 'mongodb') {
@@ -81,6 +89,10 @@ function runPublicCase(backend, id) {
     if (backend === 'mysql') inputs.mysqlGate = resolve(root, distRoot, 'shared/mysql-native-gate.cjs');
     const absent = Object.values(inputs).filter(path => !existsSync(path));
     if (absent.length) return { status: 'blocked', reason: 'Build or test input missing', missing: absent };
+    const requestedMongo = mongoNativeSql ? require(inputs.mongoFixtureResolver).resolveMemoryServerBinaryVersion() : undefined;
+    if (mongoNativeSql && !/^\d+\.\d+\.\d+$/.test(requestedMongo)) {
+        return { status: 'blocked', reason: 'Invalid pinned MongoDB fixture version' };
+    }
     const inputFingerprints = Object.fromEntries(Object.entries(inputs).map(([name, path]) => [name, digest(readFileSync(path))]));
     try {
         inputFingerprints.package = packageFingerprint(resolve(root, distRoot));
@@ -123,23 +135,36 @@ function runPublicCase(backend, id) {
     let reported;
     try {
         reported = result.stdout.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
-        if (!reported.every(event => typeof event?.name === 'string' && ['test:pass', 'test:fail'].includes(event.type))) {
+        if (!reported.every(event => typeof event?.name === 'string'
+            && (['test:pass', 'test:fail'].includes(event.type) || mongoNativeSql && event.type === 'native:mongo'))) {
             throw new Error('Invalid test event');
         }
     } catch {
         return { ...started, status: 'failed', reason: 'Invalid test reporter output' };
     }
     const expected = ['cjs', 'esm'].map(format => format + ' default ' + fixture.label + ' entry: ' + id);
-    const execution = { ...started, events: reported.filter(event => expected.includes(event.name)),
+    const execution = { ...started, events: reported.filter(event => event.type !== 'native:mongo' && expected.includes(event.name)),
         otherFailures: reported.filter(event => event.type === 'test:fail' && !expected.includes(event.name))
             .map(event => event.failure ?? {}),
     };
     if (result.status !== 0) return { ...execution, status: 'failed', reason: 'Test process exited unsuccessfully' };
     for (const name of expected) {
-        const matches = reported.filter(event => event.name === name);
+        const matches = reported.filter(event => event.name === name && event.type !== 'native:mongo');
         if (matches.length !== 1 || matches[0].type !== 'test:pass' || matches[0].skip || matches[0].todo) {
             return { ...execution, status: 'failed', reason: 'Required test did not pass', caseName: name };
         }
+    }
+    if (mongoNativeSql) {
+        const version = require(inputs.mongoDriver).version;
+        const observed = reported.filter(event => event.type === 'native:mongo');
+        const verified = observed.length === expected.length && expected.every(name => {
+            const matches = observed.filter(event => event.name === name);
+            return matches.length === 1 && matches[0].server === requestedMongo
+                && matches[0].driver === version && matches[0].port <= 65535;
+        });
+        const facts = { native: observed, expectedMongoVersion: requestedMongo };
+        if (!verified) return { ...execution, ...facts, status: 'failed', reason: 'MongoDB fixture runtime evidence did not match' };
+        return { ...execution, ...facts, status: 'passed', tests: expected };
     }
     return { ...execution, status: 'passed', tests: expected };
 }

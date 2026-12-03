@@ -12,5 +12,13 @@ module.exports = async function* reportTests(events) {
                 failure: error && { type: identifier(error.failureType), code: identifier(error.code), cause: identifier(error.cause?.code) },
             }) + '\n';
         }
+        if (type === 'test:diagnostic') {
+            const actual = /^monsqlize-native-mongo (cjs|esm) (\d+\.\d+\.\d+) (\d+\.\d+\.\d+) ([1-9]\d{0,9}) ([1-9]\d{0,4})$/.exec(data.message);
+            if (actual) {
+                const [, format, server, driver, pid, port] = actual;
+                yield JSON.stringify({ name: format + ' default MongoDB entry: mongodb-native-sql-boundary',
+                    type: 'native:mongo', server, driver, pid: Number(pid), port: Number(port) }) + '\n';
+            }
+        }
     }
 };
