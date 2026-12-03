@@ -86,8 +86,8 @@ async function withTemporaryDatabase(run) {
     }
 }
 
-for (const format of ['cjs', 'esm']) {
-    test(`${format} SQLite failed raw reservation leaves no startup registration and can retry`, requiresNative, async () => {
+function verifyStartupRetry(format, step) {
+    test(`${format} SQLite ${step} failure leaves no startup registration and can retry`, requiresNative, async () => {
         await withTemporaryDatabase(primaryFile => withTemporaryDatabase(async archiveFile => {
             const native = require('@monsqlize/sqlite-native');
             const host = await native.open({ filename: primaryFile, create: true, busyTimeoutMS: 5000 });
@@ -101,16 +101,29 @@ for (const format of ['cjs', 'esm']) {
                     journalMode: 'delete',
                 });
                 const original = native.runtime;
-                const failure = new Error('Second SQLite raw reservation failed');
+                const failure = new Error(`Second SQLite ${step} failed`);
                 const reserved = [];
-                let attempts = 0;
+                let rawAttempts = 0;
+                let catalogAttempts = 0;
                 native.runtime = {
                     ...original,
                     async openReservedConnection(options, verify) {
-                        if (++attempts === 2) throw failure;
+                        if (++rawAttempts === 2 && step === 'raw reservation') throw failure;
                         const result = await original.openReservedConnection(options, verify);
                         reserved.push(result.connection);
                         return result;
+                    },
+                    async claimConnection(connection, options) {
+                        const lease = await original.claimConnection(connection, options);
+                        return {
+                            ...lease,
+                            get closed() { return lease.closed; },
+                            execute(text, ...args) {
+                                if (text.startsWith('CREATE TABLE main.__msq_meta(')
+                                    && ++catalogAttempts === 2 && step === 'catalog creation') return Promise.reject(failure);
+                                return lease.execute(text, ...args);
+                            },
+                        };
                     },
                 };
                 try {
@@ -120,9 +133,10 @@ for (const format of ['cjs', 'esm']) {
                     await assert.rejects(connecting, error => error === failure);
                 } finally { native.runtime = original; }
 
-                assert.equal(attempts, 2);
-                assert.equal(reserved.length, 1);
-                assert.equal(reserved[0].closed, true);
+                assert.equal(rawAttempts, 2);
+                assert.equal(catalogAttempts, step === 'catalog creation' ? 2 : 0);
+                assert.equal(reserved.length, step === 'catalog creation' ? 2 : 1);
+                assert.ok(reserved.every(connection => connection.closed));
                 assert.equal(host.closed, false);
                 assert.throws(() => root.db(), { code: 'NOT_CONNECTED' });
                 for (const filename of [primaryFile, archiveFile]) {
@@ -154,6 +168,9 @@ for (const format of ['cjs', 'esm']) {
 }
 
 for (const format of ['cjs', 'esm']) {
+    verifyStartupRetry(format, 'raw reservation');
+    verifyStartupRetry(format, 'catalog creation');
+
     test(`${format} SQLite readonly file session rejects a write and returns the existing row`, requiresNative, () => withTemporaryDatabase(async filename => {
         const native = require('@monsqlize/sqlite-native');
         const Constructor = await facade(format);

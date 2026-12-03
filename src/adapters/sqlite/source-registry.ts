@@ -3,6 +3,7 @@ import type { SQLiteConnectConfig, SQLiteMapping, SQLiteSource } from '../../../
 import type { SQLiteNativeConnection } from '../../../types/sqlite-native';
 import { createError } from '../../core/errors';
 import { combineCleanupFailure } from '../../core/errors/cleanup';
+import type { SourceBinding } from '../../core/runtime/ports';
 import type { SqlSourcePort } from '../../core/runtime/sql-port';
 import { initializeSQLiteCatalog, inspectSQLiteDirectory, inspectSQLiteDocument, inspectSQLiteRegistration, rollbackSQLiteStartup } from './catalog';
 import { normalizeSQLiteConfig } from './config';
@@ -159,9 +160,13 @@ export class SQLiteSourceRegistry {
                 await this.preflight(group);
             }
             // All declared physical mappings have been proved before the first metadata write.
+            const prepared: Array<{ group: SourceGroup; binding: SourceBinding }> = [];
             for (const group of orderedGroups) {
                 this.assertStarting();
-                const binding = await initializeSQLiteCatalog(group.resources, { transaction: 'existing' });
+                prepared.push({ group, binding: await initializeSQLiteCatalog(group.resources, { transaction: 'existing' }) });
+            }
+            // Finish fallible preparation everywhere before committing each local transaction.
+            for (const { group, binding } of prepared) {
                 this.assertStarting();
                 await group.resources.business.execute('COMMIT');
                 transactions.delete(group.resources);
