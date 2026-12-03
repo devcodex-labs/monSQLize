@@ -41,7 +41,7 @@ function record(value: unknown, label: string): Record<string, unknown> {
 export class SQLitePublicRootHost implements SqlRootHost<'sqlite'> {
     readonly backend = 'sqlite' as const;
     readonly #options: SQLiteOptions; readonly #registry: SQLiteSourceRegistry;
-    readonly #sessions = new SqlSessionOwner(); readonly #sql = new Map<string,SQLiteManagedSql>();
+    readonly #sessions = new SqlSessionOwner('sqlite'); readonly #sql = new Map<string,SQLiteManagedSql>();
     readonly #scopes = new Map<string,SQLiteDatabaseScope>(); readonly #aliases = new Map<string,LogicalAlias>();
     readonly #policy; readonly #transactions: SQLitePublicTransactions;
     readonly #work=new Set<Promise<unknown>>();readonly #controls=new Set<AbortController>();
@@ -158,7 +158,7 @@ export class SQLitePublicRootHost implements SqlRootHost<'sqlite'> {
                 const controller=new AbortController(),stop=observeSqlCancellation(settings.signal,()=>controller.abort());
                 if(settings.signal?.aborted)controller.abort();this.#controls.add(controller);
                 const base={...this.context(scope,readOnly),deadlineMs:Date.now()+settings.maxTimeMS,signal:controller.signal};
-                const work=(settings.session?this.#sessions.run(settings.session,base,(_unit,transaction)=>action(transaction)):action(base))
+                const work=(settings.session?this.#sessions.run(settings.session,base,(_unit,transaction)=>action(transaction),settings.signal):action(base))
                     .finally(()=>{stop();this.#controls.delete(controller);this.#work.delete(work);});
                 this.#work.add(work);return work;
             };

@@ -77,7 +77,7 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
     readonly #policyFingerprint: string;
     readonly #stores = new Map<string, MySQLRegisteredDocumentStore | MySQLTableStore>();
     readonly #operations = new Map<AbortController, Promise<unknown>>();
-    readonly #sessions = new SqlSessionOwner();
+    readonly #sessions = new SqlSessionOwner('mysql');
     readonly #transactions: SqlPublicTransactions<SqlTransactionOptions, SqlPublicTransactionFacade>;
     #closed = false;
     #closing?: Promise<void>;
@@ -282,7 +282,7 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
             const result = await run(effective);
             this.#transactions.executed(effective, !readOnly);
             return result;
-        }) : run(context);
+        }, options.signal) : run(context);
         const operation = work.finally(() => {
             stop();
             this.#operations.delete(control);

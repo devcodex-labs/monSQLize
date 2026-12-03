@@ -712,6 +712,43 @@ for (const format of formats) {
         assert.deepEqual((await oracle.query(`SELECT id FROM ${table}`))[0], []);
     });
 
+    test(format + ' MySQL queued session writes settle before a blocked predecessor completes', async t => {
+        const f = await fixture(t, format, { empty: true }), table = quote(f.database) + '.queue_items';
+        await oracle.query(`CREATE TABLE ${table} (id INT PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+        const mapping = { mode: 'table', table: 'queue_items', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] } };
+        const root = f.root({ mappings: { '["app","items"]': mapping } });
+        const items = (await root.connect()).collection('items');
+        const tx = await root.startSession({ timeout: 10000 });
+        await tx.start();
+        const blocker = await mysql.createConnection(input.endpoint);
+        let first, observed, committed = false;
+        try {
+            await blocker.beginTransaction();
+            await blocker.query('INSERT INTO ' + table + '(id) VALUES(1)');
+            first = items.insertOne({ _id: 1 }, { session: tx.session, maxTimeMS: 5000 });
+            observed = first.catch(() => {});
+            try {
+                await f.waitForRowLock();
+                const check = (work, code) => assert.rejects(work, error => error.code === code && error.context?.backend === 'mysql'
+                    && error.context.phase === 'queue' && error.context.outcome === 'not-started' && error.context.transactionId === tx.session.id);
+                const controller = new globalThis.AbortController();
+                const cancelled = check(items.insertOne({ _id: 2 }, { session: tx.session, signal: controller.signal }), 'OPERATION_CANCELLED');
+                const expired = check(items.insertOne({ _id: 3 }, { session: tx.session, maxTimeMS: 50 }), 'QUERY_TIMEOUT');
+                controller.abort();
+                await Promise.race([Promise.all([cancelled, expired]), new Promise((_, reject) =>
+                    setTimeout(() => reject(new Error('Queued writes waited for the blocked native INSERT')), 700))]);
+            } finally { await blocker.rollback(); }
+            assert.deepEqual(await first, { acknowledged: true, insertedId: 1 });
+            assert.deepEqual(await items.insertOne({ _id: 4 }, { session: tx.session }), { acknowledged: true, insertedId: 4 });
+            await tx.commit();
+            committed = true;
+            assert.deepEqual((await oracle.query('SELECT id FROM ' + table + ' ORDER BY id'))[0], [{ id: 1 }, { id: 4 }]);
+        } finally {
+            try { await blocker.end(); }
+            finally { await observed; try { if (!committed) await tx.abort(); } finally { await tx.end(); } }
+        }
+    });
+
     test(format + ' default MySQL entry: public.document-roundtrip', async t => {
         const collection = 'w10_public_items';
         const f = await fixture(t, format, { collection });

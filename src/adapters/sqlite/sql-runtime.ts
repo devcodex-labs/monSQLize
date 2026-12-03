@@ -59,7 +59,7 @@ export class SQLiteManagedSql {
     }
     private async protected<T>(settings: Options, control: ScopeControl, action: (unit: SqlUnitOfWork, context: SqlExecutionContext) => Promise<T>): Promise<T> {
         if (!settings.session) return withSQLiteUnit(this.source, control.context, unit => action(unit, control.context));
-        return this.sessions.run(settings.session, control.context, (unit, context) => this.savepoint(unit, context, action));
+        return this.sessions.run(settings.session, control.context, (unit, context) => this.savepoint(unit, context, action), settings.signal);
     }
     private async savepoint<T>(unit:SqlUnitOfWork,context:SqlExecutionContext,action:(unit:SqlUnitOfWork,context:SqlExecutionContext)=>Promise<T>):Promise<T>{
             const savepoint = `"__msq_sql_${randomUUID().replace(/-/g,'')}"`;
@@ -111,7 +111,7 @@ export class SQLiteManagedSql {
             try {
                 if(settings.session)await this.sessions.run(settings.session,control.context,async(unit,context)=>{
                     for(;index<items.length;index++)results.push((await this.savepoint(unit,context,(actual,transaction)=>this.perform(actual,transaction,items[index],settings))).result);
-                });
+                }, settings.signal);
                 else for (;index<items.length;index++) results.push((await this.executeCaptured(items[index],settings,undefined,undefined,undefined,control)).result);
             }
             catch (error) { const failure = error as MonSQLizeError; const original = failure.context;

@@ -38,7 +38,7 @@ function policyInput(value:PostgreSQLOptions['writePathPolicy']):PostgreSQLOptio
  * source/context and registry never become properties of SDK accessors. */
 export class PostgreSQLPublicRootHost implements SqlRootHost<'postgresql'> {
     readonly backend='postgresql' as const;
-    readonly #registry:PostgreSQLSourceRegistry;readonly #sessions=new SqlSessionOwner();readonly #transactions:SqlPublicTransactions<SqlTransactionOptions,SqlPublicTransactionFacade>;
+    readonly #registry:PostgreSQLSourceRegistry;readonly #sessions=new SqlSessionOwner('postgresql');readonly #transactions:SqlPublicTransactions<SqlTransactionOptions,SqlPublicTransactionFacade>;
     readonly #policy;readonly #options:PostgreSQLOptions;readonly #defaults:NonNullable<PostgreSQLOptions['transaction']>;readonly #hooks:PublicHooks;
     readonly #collections=new Map<string,PostgreSQLDocumentStore|PostgreSQLTableStore>();readonly #aliases=new Map<string,LogicalAlias>();readonly #work=new Set<Promise<unknown>>();readonly #controls=new Set<AbortController>();
     readonly #rawPolicyAliases = new Map<PostgreSQLDatabaseScope, ReadonlySet<string>>();
@@ -164,7 +164,7 @@ export class PostgreSQLPublicRootHost implements SqlRootHost<'postgresql'> {
         const controller=new AbortController();const stop=observeSqlCancellation(settings.signal,()=>controller.abort());if(settings.signal?.aborted)controller.abort();this.#controls.add(controller);
         const context=Object.freeze({...this.context(scope,readOnly,false),deadlineMs:Date.now()+settings.maxTimeMS,signal:controller.signal});
         const run=async(effective:SqlExecutionContext):Promise<T>=>{const end=beginPostgreSQLMetadataOperation(scope.resource,effective.operationId,scope.limits);try{return await action(effective);}finally{end();}};
-        const work=(settings.session?this.#sessions.run(settings.session,context,(_unit,transaction)=>run(transaction)):run(context)).catch(error=>{throw this.validation(error);}).finally(()=>{stop();this.#controls.delete(controller);this.#work.delete(work);});this.#work.add(work);return work;
+        const work=(settings.session?this.#sessions.run(settings.session,context,(_unit,transaction)=>run(transaction),settings.signal):run(context)).catch(error=>{throw this.validation(error);}).finally(()=>{stop();this.#controls.delete(controller);this.#work.delete(work);});this.#work.add(work);return work;
     }
     db(database?:string):PostgreSQLPublicDatabase{
         this.live();const logicalDatabase=database??this.#registry.defaultDatabase;logicalName(logicalDatabase,'database',this.#registry.scopes().some(scope=>scope.database===logicalDatabase));const resolve=()=>this.#registry.scope(logicalDatabase);const live=()=>this.live();const pending=(kind:string,args:unknown[])=>{try{live();resolve();if(typeof args[0]!=='string'&&(kind==='prepare'||!Array.isArray(args[0])))throw createError('INVALID_ARGUMENT','SQL request requires text or a script');throw createError('SQL_POLICY_UNRESOLVED','PostgreSQL SQL policy and compilation producer is pending',{reason:'POSTGRESQL_SQL_PRODUCER_PENDING'});}catch(error){return Promise.reject(this.validation(error));}};

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { createError } from '../errors';
-import { combineCleanupFailure } from '../errors/cleanup';
-import { observeSqlCancellation } from './cancellation';
-import type { SqlExecutionContext, SqlSourcePort, SqlUnitOfWork } from './sql-port';
+import { attachFailureContext, combineCleanupFailure } from '../errors/cleanup';
+import { observeSqlCancellation, scheduleSqlDeadline } from './cancellation';
+import type { SqlCompilation, SqlExecutionContext, SqlSourcePort, SqlUnitOfWork } from './sql-port';
 
 export type SqlSessionState = 'pending' | 'starting' | 'active' | 'closing' | 'committed' | 'aborted' | 'failed' | 'ended';
 export interface SqlSessionHandle { readonly id: string; readonly state: SqlSessionState }
@@ -15,6 +15,12 @@ interface RecordState {
 }
 interface LogicalAction { readonly source: SqlSourcePort; readonly unit: SqlUnitOfWork; readonly record: RecordState; live: boolean }
 const logicalActions = new WeakMap<SqlExecutionContext, LogicalAction>();
+interface QueuedAction { start?: () => Promise<void> }
+
+function runWhenReady(waiting: QueuedAction): () => Promise<void> | undefined {
+    // The tail must retain only the slot, not the surrounding request.
+    return () => waiting.start?.();
+}
 
 /** Private borrowed-unit receipt, valid only inside its accepted logical action.
  * transactionId text alone never grants access to an already leased unit.
@@ -52,6 +58,8 @@ export class SqlSessionOwner {
     readonly #records = new WeakMap<object, RecordState>();
     readonly #live = new Set<RecordState>();
     #stopping = false;
+    constructor(private readonly backend?: SqlCompilation['backend']) {}
+
     create(source: SqlSourcePort, context: SqlExecutionContext): SqlSessionHandle {
         if (this.#stopping) throw createError('CONNECTION_CLOSED', 'SQL session owner is closing');
         const id = randomUUID();
@@ -65,9 +73,14 @@ export class SqlSessionOwner {
         if (!record) throw createError('TRANSACTION_SCOPE_MISMATCH', 'SQL session has no owner provenance');
         return record;
     }
-    private admission(context: SqlExecutionContext): void {
-        if (context.signal?.aborted) throw createError('OPERATION_CANCELLED', 'SQL logical session action was cancelled');
-        if (context.deadlineMs !== undefined && context.deadlineMs <= Date.now()) throw createError('QUERY_TIMEOUT', 'SQL logical session action deadline expired');
+    private unavailable(context: SqlExecutionContext, callerSignal?: AbortSignal): Error | undefined {
+        if (callerSignal?.aborted || context.signal?.aborted) return createError('OPERATION_CANCELLED', 'SQL logical session action was cancelled');
+        if (context.deadlineMs !== undefined && context.deadlineMs <= Date.now()) return createError('QUERY_TIMEOUT', 'SQL logical session action deadline expired');
+        return undefined;
+    }
+    private queueFailure(error: Error, operationId: string, transactionId: string | undefined): Error {
+        if (this.backend === undefined) return error;
+        return attachFailureContext(error, { backend: this.backend, phase: 'queue', outcome: 'not-started', operationId, transactionId });
     }
     isActive(handle: object): boolean { const record = this.#records.get(handle); return record?.state === 'active' && !record.closeRequested; }
     transactionState(handle: object): 'idle' | 'active' | 'unknown' { const record=this.record(handle);return record.unit?.transactionState ?? record.lastTransactionState; }
@@ -76,7 +89,8 @@ export class SqlSessionOwner {
         if (record.starting && !record.closeRequested && (record.state === 'starting' || record.state === 'active')) return record.starting;
         if (record.state !== 'pending' || record.closeRequested || this.#stopping) return Promise.reject(createError('INVALID_OPERATION', 'SQL session cannot start'));
         const startingContext = admission === undefined ? record.context : Object.freeze({ ...record.context, signal: admission.signal, deadlineMs: admission.deadlineMs });
-        try { this.admission(startingContext); } catch(error) { return Promise.reject(error); }
+        const unavailable = this.unavailable(startingContext);
+        if (unavailable) return Promise.reject(unavailable);
         record.workDeadlineMs = startingContext.deadlineMs;
         record.state = 'starting';
         const control = new AbortController();
@@ -99,29 +113,61 @@ export class SqlSessionOwner {
         })(); return record.starting;
     }
     /** Accepted callbacks remain valid after terminal admission closes. */
-    run<T>(handle: object, context: SqlExecutionContext, action: (unit: SqlUnitOfWork, transaction: SqlExecutionContext) => Promise<T>): Promise<T> {
+    run<T>(handle: object, context: SqlExecutionContext, action: (unit: SqlUnitOfWork, transaction: SqlExecutionContext) => Promise<T>,
+        callerSignal?: AbortSignal): Promise<T> {
         let record: RecordState; let effective = context;
         try {
             record = this.record(handle);
             if (record.state !== 'active' || record.closeRequested || this.#stopping) throw createError('INVALID_OPERATION', 'SQL session is not active');
             const expected = record.context;
             effective = record.workDeadlineMs === undefined ? context : Object.freeze({ ...context, deadlineMs: Math.min(context.deadlineMs ?? Infinity, record.workDeadlineMs) });
-            this.admission(effective);
             if (context.runtimeId !== expected.runtimeId || context.leaseId !== expected.leaseId || context.scopeGeneration !== expected.scopeGeneration
                 || context.source.physicalSourceId !== expected.source.physicalSourceId || context.source.generation !== expected.source.generation
                 || context.source.namespace !== expected.source.namespace) throw createError('TRANSACTION_SCOPE_MISMATCH', 'SQL session belongs to another scope');
         } catch (error) { return Promise.reject(error); }
-        const operation = record.tail.then(async () => {
-            this.admission(effective);
-            const unit = record.unit!;
-            if (unit.transactionState !== 'active') throw createError('INVALID_OPERATION', 'SQL session transaction is no longer active');
-            const transaction = Object.freeze({ ...effective, readOnly: record.context.readOnly === true || context.readOnly === true,
-                transactionId: record.context.transactionId });
-            const receipt: LogicalAction = { source: record.source, unit, record, live: true }; logicalActions.set(transaction, receipt);
-            try { return await action(unit, transaction); }
-            finally { receipt.live = false; if (unit.transactionState !== 'active' && record.state === 'active') record.state = 'failed'; }
+        const { transactionId } = record.context;
+        const rejectQueue = (error: Error) => this.queueFailure(error, effective.operationId, transactionId);
+        const unavailable = this.unavailable(effective, callerSignal);
+        if (unavailable) return Promise.reject(rejectQueue(unavailable));
+        return new Promise<T>((resolve, reject) => {
+            const waiting: QueuedAction = {};
+            const releaseWait = () => {
+                waiting.start = undefined;
+                stopObserving();
+                stopCaller();
+                stopDeadline();
+            };
+            const refuse = (error: Error) => {
+                if (!waiting.start) return;
+                releaseWait();
+                reject(rejectQueue(error));
+            };
+            const cancel = () => refuse(createError('OPERATION_CANCELLED', 'SQL logical session action was cancelled'));
+            const stopObserving = observeSqlCancellation(effective.signal, cancel);
+            const stopCaller = observeSqlCancellation(callerSignal === effective.signal ? undefined : callerSignal, cancel);
+            const stopDeadline = scheduleSqlDeadline(effective.deadlineMs,
+                () => refuse(createError('QUERY_TIMEOUT', 'SQL logical session action deadline expired')));
+            waiting.start = async () => {
+                releaseWait();
+                // Legacy Node polls the forwarded signal. Inspect the original
+                // caller signal before issuing a receipt, even in the same turn.
+                try {
+                    const unavailable = this.unavailable(effective, callerSignal);
+                    if (unavailable) throw rejectQueue(unavailable);
+                    const unit = record.unit!;
+                    if (unit.transactionState !== 'active') throw createError('INVALID_OPERATION', 'SQL session transaction is no longer active');
+                    const transaction = Object.freeze({ ...effective, readOnly: record.context.readOnly === true || context.readOnly === true, transactionId });
+                    const receipt: LogicalAction = { source: record.source, unit, record, live: true };
+                    logicalActions.set(transaction, receipt);
+                    try { resolve(await action(unit, transaction)); }
+                    finally { receipt.live = false; if (unit.transactionState !== 'active' && record.state === 'active') record.state = 'failed'; }
+                }
+                catch (error) { reject(error); }
+            };
+            // A cancelled action reports promptly and relinquishes its closure;
+            // terminal work still follows every previously accepted action.
+            record.tail = record.tail.then(runWhenReady(waiting));
         });
-        record.tail = operation.catch(() => {}); return operation;
     }
     reserveWriteIterator(handle: object): () => void {
         const record = this.record(handle);

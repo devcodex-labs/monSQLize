@@ -618,6 +618,48 @@ for (const format of ['cjs', 'esm']) {
             if(!committed)await tx.abort();await tx.end();
         }
     });
+    test(format + ' PostgreSQL queued session writes settle while the predecessor waits on a real lock', async t => {
+        const f = await fixture(t, format), native = await f.native();
+        const root = f.root({ source: { connection: native, ownership: 'borrowed' } });
+        const items = (await root.connect()).collection('items');
+        await items.insertOne({ _id: 'kept', value: 1 });
+        const tx = await root.startSession({ timeout: 10000 });
+        await tx.start();
+        let first, observed, locked = false, committed = false;
+        try {
+            await oracle.query('BEGIN');
+            locked = true;
+            await oracle.query('LOCK TABLE ' + f.schema + '.items IN ACCESS EXCLUSIVE MODE');
+            first = items.findOne({ _id: 'kept' }, { session: tx.session, maxTimeMS: 5000 });
+            observed = first.catch(() => {});
+            let waiting = false;
+            for (let attempt = 0; attempt < 100 && !waiting; attempt++) {
+                waiting = (await oracle.query(`SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks
+                    WHERE pid=$1 AND relation=$2::regclass AND NOT granted) AS waiting`, [native.processID, f.schema + '.items'])).rows[0].waiting;
+                if (!waiting) await new Promise(resolve => setTimeout(resolve, 20));
+            }
+            assert.equal(waiting, true, 'The fixture guard must be waiting on the native table lock');
+            const check = (work, code) => assert.rejects(work, error => error.code === code && error.context?.backend === 'postgresql'
+                && error.context.phase === 'queue' && error.context.outcome === 'not-started' && error.context.transactionId === tx.session.id);
+            const controller = new globalThis.AbortController();
+            const cancelled = check(items.insertOne({ _id: 'cancelled' }, { session: tx.session, signal: controller.signal }), 'OPERATION_CANCELLED');
+            const expired = check(items.insertOne({ _id: 'expired' }, { session: tx.session, maxTimeMS: 50 }), 'QUERY_TIMEOUT');
+            controller.abort();
+            await Promise.race([Promise.all([cancelled, expired]), new Promise((_, reject) =>
+                setTimeout(() => reject(new Error('Queued writes waited for the blocked native read')), 700))]);
+            await oracle.query('ROLLBACK');
+            locked = false;
+            assert.deepEqual(await first, { _id: 'kept', value: 1 });
+            await items.insertOne({ _id: 'after', value: 4 }, { session: tx.session });
+            await tx.commit();
+            committed = true;
+            assert.deepEqual((await oracle.query(`SELECT encode(document_payload,'escape') AS doc FROM ${f.schema}.items ORDER BY row_key`))
+                .rows.map(row => JSON.parse(row.doc)), [{ _id: 'kept', value: 1 }, { _id: 'after', value: 4 }]);
+        } finally {
+            try { if (locked) await oracle.query('ROLLBACK'); }
+            finally { await observed; try { if (!committed) await tx.abort(); } finally { await tx.end(); } }
+        }
+    });
     test(format+' catalog generation committed during guard wait invalidates the old runtime before business dispatch',async t=>{
         const f=await fixture(t,format),native=await f.native(),root=f.root({source:{connection:native,ownership:'borrowed'}}),db=await root.connect();
         const items=db.collection('items');await items.insertOne({_id:'kept',value:3});await items.findOne({_id:'kept'});
