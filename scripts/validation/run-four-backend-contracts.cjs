@@ -18,6 +18,7 @@ const mongoSqlDetails = new Set([
 const sqliteFileSqlCases = new Map([
     ['R13-B-SQL01-sqlite', 'sqlite-native-sql-scalar'],
     ['R13-B-SQL02-sqlite', 'sqlite-native-sql-result'],
+    ['R13-B-SQL03-sqlite', 'sqlite-native-sql-prepared-script'],
 ]);
 const frozenSha256 = '3f57923f55ecc9c935ae4f7f31893400cb55cea2a02a0c32ce389163047f04ed';
 const usage = 'Usage: node scripts/validation/run-four-backend-contracts.cjs [--batch=B02|all] [--backends=mongodb,sqlite,postgresql,mysql] [--layer=contract,integration,fault] [--case=ID] [--source=BACKEND] [--target=BACKEND] [--profile=NAME] [--deployment=NAME] [--selection]';

@@ -113,6 +113,18 @@ export class SQLitePublicRootHost implements SqlRootHost<'sqlite'> {
                     if(management)this.assertPolicy(alias.database,alias.collection,'management','sql');
                 }
             },
+            mappedColumns:(target,aliases)=>{
+                const columns=new Set<string>();
+                for(const alias of this.targets(scope,target,aliases)){
+                    const declaration=this.#options.config.mappings?.[JSON.stringify([alias.database,alias.collection])];
+                    if(declaration?.mode!=='table')continue;
+                    if(!declaration.fields)return undefined;
+                    for(const name of declaration.key.columns)columns.add(name);
+                    for(const field of Object.values(declaration.fields))columns.add(field.column);
+                    if(declaration.extra)columns.add(declaration.extra.column);
+                }
+                return [...columns];
+            },
         });
         runtime=new SQLiteManagedSql(scope.source,this.context(scope,scope.readonly,false),plan,this.#sessions,{maxTimeMS:this.#options.maxTimeMS},scope.limits,
             (context,proof)=>this.#transactions.executed(context,!proof.compilation.readonly));

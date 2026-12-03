@@ -467,6 +467,405 @@ for (const format of ['cjs', 'esm'] as const) {
             await hash(entry), await hash(binding), lease?.info.engineBuildHash].join(' '));
     });
 
+    test(format + ' default SQLite entry: sqlite-native-sql-prepared-script', options, async t => {
+        const native: {
+            open(options: object): Promise<NativeConnection>;
+            runtime: { bridgeAbi: number; claimConnection(connection: NativeConnection, options: object): Promise<NativeLease> };
+        } = require('@monsqlize/sqlite-native');
+        const scratch = await mkdtemp(resolve(await realpath(tmpdir()), 'monsqlize-script-contract-'));
+        const close: Array<() => Promise<void>> = [];
+        t.after(async () => {
+            try {
+                const results = await Promise.allSettled(close.map(action => action()));
+                const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
+                if (errors.length) throw new AggregateError(errors, 'SQLite prepared fixture cleanup failed');
+            } finally { await rm(scratch, { recursive: true, force: true }); }
+        });
+        const filename = resolve(scratch, 'script.sqlite');
+        const oracle = await native.open({ filename, create: true });
+        close.push(() => oracle.close());
+        const Constructor: typeof MonSQLize = format === 'cjs' ? cjs
+            : (await import(pathToFileURL(resolve(__dirname, '../../../dist/esm/index.mjs')).href)).default;
+        const root = new Constructor({ type: 'sqlite', databaseName: 'app', config: {
+            source: { filename }, journalMode: 'wal', capture: { mode: 'off' },
+            mappings: { '["app","items"]': { mode: 'table', table: 'script_items',
+                key: { kind: 'scalar', columns: ['id'], codecs: ['number'] },
+                fields: { value: { column: 'v', type: 'string' } } } },
+        } });
+        close.unshift(() => root.close());
+        await oracle.execute('CREATE TABLE script_items(id INTEGER PRIMARY KEY, v TEXT NOT NULL)');
+        await oracle.execute("INSERT INTO script_items VALUES (1,'native'),(2,'second')");
+        const business: string[] = [];
+        let nativePrepares = 0;
+        let tracing = false;
+        const metadata = new Set([
+            'BEGIN IMMEDIATE', 'BEGIN', 'COMMIT', 'ROLLBACK', 'SELECT 1',
+            'SELECT name,type,rootpage,sql,tbl_name FROM main.sqlite_schema ORDER BY name', 'PRAGMA main.table_list',
+            "SELECT type,sql FROM main.sqlite_schema WHERE name='__msq_catalog' COLLATE NOCASE LIMIT 2",
+        ]);
+        let businessLease: NativeLease | undefined;
+        const original = native.runtime;
+        native.runtime = { ...original, async claimConnection(connection, settings) {
+            const lease = await original.claimConnection(connection, settings);
+            businessLease = lease;
+            return {
+                ...lease,
+                get closed() { return lease.closed; },
+                async inspectSql(...args) {
+                    nativePrepares++;
+                    return lease.inspectSql(...args);
+                },
+                async execute(...args) {
+                    const [text, bindings] = args;
+                    if (tracing) {
+                        if (metadata.has(text) || /^(?:SAVEPOINT|ROLLBACK TO|RELEASE) "__msq_sql_[0-9a-f]{32}"$/.test(text)) {
+                            assert.deepEqual(bindings ?? [], [], text);
+                        } else business.push(text);
+                    }
+                    return lease.execute(...args);
+                },
+            };
+        } };
+        try { await root.connect(); } finally { native.runtime = original; }
+        const db = root.db();
+        const nativeRows = async () => (await oracle.execute('SELECT id,v FROM script_items ORDER BY id')).rows;
+        const lookup = await db.prepare('SELECT id,v FROM script_items WHERE id>=? ORDER BY id');
+        assert.deepEqual((await lookup.execute([2])).rows, [{ id: 2, v: 'second' }]);
+        const all = [];
+        for await (const row of lookup.iterate([1])) all.push(row);
+        assert.deepEqual(all, [{ id: 1, v: 'native' }, { id: 2, v: 'second' }]);
+        const read = lookup.iterate([1])[Symbol.asyncIterator]();
+        try {
+            assert.deepEqual(await read.next(), { done: false, value: { id: 1, v: 'native' } });
+            await assert.rejects(lookup.execute([2]), { code: 'STATEMENT_BUSY' });
+        } finally { await read.return!(); }
+        assert.deepEqual((await lookup.execute([1])).rows, [{ id: 1, v: 'native' }, { id: 2, v: 'second' }]);
+        const open = lookup.iterate([1])[Symbol.asyncIterator]();
+        assert.equal((await open.next()).done, false);
+        const finalized = lookup.finalize();
+        assert.equal(lookup.finalize(), finalized);
+        await finalized;
+        assert.equal(lookup.closed, true);
+        await assert.rejects(lookup.execute([1]), { code: 'STATEMENT_CLOSED' });
+
+        const update = await db.prepare('UPDATE script_items SET v=? RETURNING id');
+        const write = update.iterate(['discard'])[Symbol.asyncIterator]();
+        try { assert.equal((await write.next()).done, false); }
+        finally { await write.return!(); }
+        assert.deepEqual(await nativeRows(), [[1n, 'native'], [2n, 'second']]);
+        await update.finalize();
+
+        const named = await db.prepare('SELECT id,v FROM script_items WHERE id=:id AND v=$value AND id>=@min');
+        assert.deepEqual((await named.execute({ '$value': 'second', '@min': 1, ':id': 2 })).rows, [{ id: 2, v: 'second' }]);
+        await assert.rejects(named.execute({ id: 2, '$value': 'second', '@min': 1 } as never), { code: 'SQL_BINDING_INVALID' });
+        await named.finalize();
+        const numbered = await db.prepare('SELECT id FROM script_items WHERE id=?2');
+        assert.deepEqual((await numbered.execute([null, 2n])).rows, [{ id: 2 }]);
+        for (const value of [true, new Date(0), {}, 2n ** 63n]) {
+            await assert.rejects(numbered.execute([null, value] as never), { code: 'SQL_BINDING_INVALID' });
+        }
+        await numbered.finalize();
+        const { rows: databases } = await oracle.execute('PRAGMA main.database_list');
+        assert.equal(await realpath(String(databases.find(row => row[1] === 'main')?.[2])), await realpath(filename));
+        assert.deepEqual((await oracle.execute('PRAGMA main.table_xinfo(script_items)')).rows, [
+            [0n, 'id', 'INTEGER', 0n, null, 1n, 0n], [1n, 'v', 'TEXT', 1n, null, 0n, 0n],
+        ]);
+        assert.deepEqual((await oracle.execute('SELECT name,type FROM main.sqlite_schema ORDER BY name')).rows,
+            [['__msq_meta', 'table'], ['script_items', 'table']]);
+
+        tracing = true;
+        for (const atomic of [true, false]) {
+            const id = atomic ? 10 : 20;
+            const prefix = { text: `INSERT INTO script_items VALUES (${id},'prefix')` };
+            const conflict = { text: `INSERT INTO script_items VALUES (${id},'conflict')` };
+            const sentinel = { text: `INSERT INTO script_items VALUES (${id + 1},'sentinel')` };
+            const before = business.length;
+            await assert.rejects(db.sql([prefix, conflict, sentinel], { atomic }), (error: MonSQLizeError) => {
+                assert.equal(error.code, 'DUPLICATE_KEY');
+                assert.equal(error.context?.statementIndex, 1);
+                assert.equal(error.context?.outcome, atomic ? 'rolled-back' : 'partial');
+                assert.deepEqual(error.context?.partialResult, atomic ? [] : [
+                    { columns: [], rows: [], changes: 1n, lastInsertRowid: BigInt(id) },
+                ]);
+                return true;
+            });
+            assert.deepEqual(business.slice(before), [prefix.text, conflict.text]);
+            assert.deepEqual(await nativeRows(), atomic ? [[1n, 'native'], [2n, 'second']] : [[1n, 'native'], [2n, 'second'], [20n, 'prefix']]);
+        }
+        const unsupported = { text: "INSERT INTO script_items VALUES (30,'unsupported')" };
+        const before = business.length;
+        await assert.rejects(db.sql([unsupported, { text: 'PRAGMA user_version' }], { atomic: true }),
+            { code: 'SQL_POLICY_UNRESOLVED' });
+        assert.equal(business.length, before);
+        tracing = false;
+
+        for (const atomic of [true, false]) {
+            const tx = await root.startSession();
+            try {
+                await tx.start();
+                const session = tx.session;
+                const id = atomic ? 50 : 60;
+                const outer = id - 1;
+                await db.sql("INSERT INTO script_items VALUES (?,'outer')", [outer], { session });
+                const prefix = { text: `INSERT INTO script_items VALUES (${id},'prefix')` };
+                const conflict = { text: `INSERT INTO script_items VALUES (${id},'conflict')` };
+                const sentinel = { text: `INSERT INTO script_items VALUES (${id + 1},'sentinel')` };
+                const persisted = await nativeRows();
+                const from = business.length;
+                tracing = true;
+                try {
+                    await assert.rejects(db.sql([prefix, conflict, sentinel], { atomic, session }), (error: MonSQLizeError) => {
+                        assert.equal(error.code, 'DUPLICATE_KEY');
+                        assert.equal(error.context?.statementIndex, 1);
+                        assert.equal(error.context?.outcome, atomic ? 'rolled-back' : 'partial');
+                        assert.equal(error.context?.transactionId, session.id);
+                        assert.deepEqual(error.context?.partialResult, atomic ? [] : [
+                            { columns: [], rows: [], changes: 1n, lastInsertRowid: BigInt(id) },
+                        ]);
+                        return true;
+                    });
+                } finally { tracing = false; }
+                assert.deepEqual(business.slice(from), [prefix.text, conflict.text]);
+                const local = () => db.sql('SELECT id,v FROM script_items WHERE id>=? ORDER BY id', [outer], { session });
+                assert.deepEqual((await local()).rows, atomic ? [{ id: outer, v: 'outer' }]
+                    : [{ id: outer, v: 'outer' }, { id, v: 'prefix' }]);
+                assert.deepEqual(await nativeRows(), persisted);
+                const later = await db.sql([{ text: "INSERT INTO script_items VALUES (?,'later')", bindings: [id + 2] }], { session });
+                assert.equal(later.outcome, 'pending');
+                assert.deepEqual(later.results, [{ columns: [], rows: [], changes: 1n, lastInsertRowid: BigInt(id + 2) }]);
+                assert.deepEqual(await nativeRows(), persisted);
+                if (atomic) {
+                    await tx.commit();
+                    assert.deepEqual(await nativeRows(), [...persisted, [BigInt(outer), 'outer'], [BigInt(id + 2), 'later']]);
+                } else {
+                    await tx.abort();
+                    assert.deepEqual(await nativeRows(), persisted);
+                }
+            } finally { await tx.end(); }
+        }
+
+        const interrupted = await root.startSession();
+        try {
+            await interrupted.start();
+            const session = interrupted.session;
+            await db.sql("INSERT INTO script_items VALUES (69,'outer')", [], { session });
+            const prefix = { text: "INSERT INTO script_items VALUES (70,'prefix')" };
+            const conflict = { text: "INSERT OR ROLLBACK INTO script_items VALUES (70,'conflict')" };
+            const sentinel = { text: "INSERT INTO script_items VALUES (71,'sentinel')" };
+            const persisted = await nativeRows();
+            const from = business.length;
+            tracing = true;
+            try {
+                await assert.rejects(db.sql([prefix, conflict, sentinel], { session }), (error: MonSQLizeError) => {
+                    assert.equal(error.code, 'DUPLICATE_KEY');
+                    assert.equal(error.context?.statementIndex, 1);
+                    assert.equal(error.context?.outcome, 'rolled-back');
+                    assert.equal(error.context?.transactionId, session.id);
+                    assert.deepEqual(error.context?.partialResult, []);
+                    return true;
+                });
+            } finally { tracing = false; }
+            assert.deepEqual(business.slice(from), [prefix.text, conflict.text]);
+            assert.deepEqual(await nativeRows(), persisted);
+            await interrupted.abort();
+        } finally { await interrupted.end(); }
+
+        const tx = await root.startSession();
+        try {
+            await tx.start();
+            const result = await db.sql([{ text: "INSERT INTO script_items VALUES (40,'pending')" }], { atomic: true, session: tx.session });
+            assert.equal(result.outcome, 'pending');
+            assert.deepEqual(result.results, [{ columns: [], rows: [], changes: 1n, lastInsertRowid: 40n }]);
+            assert.deepEqual((await db.sql('SELECT id FROM script_items WHERE id=40', [], { session: tx.session })).rows, [{ id: 40 }]);
+            assert.deepEqual((await oracle.execute('SELECT id FROM script_items WHERE id=40')).rows, []);
+            await tx.abort();
+        } finally { await tx.end(); }
+        assert.deepEqual((await oracle.execute('SELECT id FROM script_items WHERE id=40')).rows, []);
+
+        const stable = await db.prepare('SELECT id FROM script_items WHERE v=?');
+        for (const ddl of [
+            'CREATE INDEX native_script_value ON script_items(v)',
+            'CREATE TABLE native_independent (key TEXT UNIQUE)',
+            'CREATE TABLE independent_fk (id INTEGER PRIMARY KEY, parent TEXT REFERENCES native_independent(key))',
+            'CREATE UNIQUE INDEX native_unrelated_index ON native_independent(key)',
+            'CREATE TRIGGER native_independent_trigger AFTER INSERT ON native_independent BEGIN SELECT 1; END',
+            'DROP TRIGGER native_independent_trigger',
+            'DROP INDEX native_script_value',
+            'DROP TABLE independent_fk',
+            'DROP TABLE native_independent',
+            'CREATE TABLE native_new_allocator (id INTEGER PRIMARY KEY AUTOINCREMENT)',
+        ]) {
+            await oracle.execute(ddl);
+            assert.deepEqual((await stable.execute(['native'])).rows, [{ id: 1 }], ddl);
+        }
+        const literal = await db.prepare("SELECT id FROM script_items WHERE v='marker'");
+        const projectionLiteral = await db.prepare("SELECT 'marker' AS label FROM script_items WHERE id=1");
+        const columnCollision = await db.prepare('SELECT v FROM script_items WHERE id=1');
+        const listLiteral = await db.prepare("SELECT id FROM script_items WHERE v IN ('marker')");
+        const writeColumn = await db.prepare('UPDATE script_items SET v=v WHERE id=?');
+        await oracle.execute('CREATE VIEW marker AS SELECT 1');
+        await oracle.execute('CREATE VIEW v AS SELECT 2');
+        assert.deepEqual((await literal.execute()).rows, []);
+        assert.deepEqual((await projectionLiteral.execute()).rows, [{ label: 'marker' }]);
+        assert.deepEqual((await columnCollision.execute()).rows, [{ v: 'native' }]);
+        assert.deepEqual((await listLiteral.execute()).rows, []);
+        assert.equal((await writeColumn.execute([1])).changes, 1n);
+        const viewAttempt = nativePrepares;
+        await assert.rejects(db.prepare("SELECT * FROM 'marker'"), { code: 'SQL_POLICY_UNRESOLVED' });
+        await assert.rejects(db.prepare("SELECT id FROM script_items WHERE id IN 'marker'"), { code: 'SQL_POLICY_UNRESOLVED' });
+        await assert.rejects(db.prepare("SELECT id FROM script_items WHERE id IN main.marker"), { code: 'SQL_POLICY_UNRESOLVED' });
+        // The genuine SQLite authorizer classifies ordinary view references.
+        assert.equal(nativePrepares, viewAttempt + 3);
+        await oracle.execute('DROP VIEW marker');
+        await oracle.execute('DROP VIEW v');
+        await literal.finalize();
+        await projectionLiteral.finalize();
+        await columnCollision.finalize();
+        await listLiteral.finalize();
+        await writeColumn.finalize();
+        const stale = await db.prepare('SELECT * FROM script_items ORDER BY id');
+        await oracle.execute('ALTER TABLE script_items ADD COLUMN added TEXT');
+        await assert.rejects(stale.execute(), { code: 'STATEMENT_STALE' });
+        await stale.finalize();
+        await stable.finalize();
+        const disappearing = await db.prepare('SELECT added FROM script_items WHERE id=?');
+        assert.deepEqual((await disappearing.execute([1])).rows, [{ added: null }]);
+        await oracle.execute('CREATE TABLE other_change (id INTEGER PRIMARY KEY, v TEXT)');
+        await oracle.execute('CREATE INDEX other_change_v ON other_change(v)');
+        await oracle.execute('ALTER TABLE script_items DROP COLUMN added');
+        await assert.rejects(disappearing.execute([1]), { code: 'STATEMENT_STALE' });
+        await disappearing.finalize();
+
+        const affected = await db.prepare('UPDATE script_items SET v=? WHERE id=?');
+        await oracle.execute('CREATE UNIQUE INDEX native_script_unique ON script_items(v)');
+        await assert.rejects(affected.execute(['no-dispatch', 1]), { code: 'MAPPING_STALE' });
+        assert.equal((await nativeRows())[0]?.[1], 'native');
+        await affected.finalize();
+
+        const witnessDdl = 'CREATE TABLE witness_swap(id INTEGER PRIMARY KEY, v TEXT)';
+        await oracle.execute(witnessDdl);
+        await oracle.execute("INSERT INTO witness_swap VALUES(1,'original')");
+        const identity = await db.prepare('UPDATE witness_swap SET v=? WHERE id=?');
+        const physicalDefinition = 'SELECT rootpage,sql FROM main.sqlite_schema WHERE name=\'witness_swap\'';
+        const previousDefinition = (await oracle.execute(physicalDefinition)).rows;
+        await oracle.execute('DROP TABLE witness_swap');
+        await oracle.execute(witnessDdl);
+        await oracle.execute("INSERT INTO witness_swap VALUES(1,'replacement')");
+        assert.deepEqual((await oracle.execute(physicalDefinition)).rows, previousDefinition);
+        await assert.rejects(identity.execute(['no-dispatch', 1]), { code: 'MAPPING_STALE' });
+        assert.deepEqual((await oracle.execute('SELECT id,v FROM witness_swap')).rows, [[1n, 'replacement']]);
+        await identity.finalize();
+        await oracle.execute('CREATE TABLE witness_secondary(id INTEGER PRIMARY KEY)');
+        const replacement = await db.prepare('SELECT a.* FROM witness_swap a JOIN witness_secondary b ON a.id=b.id');
+        const sibling = await db.prepare('SELECT id FROM witness_swap');
+        await oracle.execute('DROP TABLE witness_swap');
+        await oracle.execute('CREATE TABLE witness_swap(id INTEGER PRIMARY KEY, v TEXT, new_value TEXT)');
+        await oracle.execute("INSERT INTO witness_swap VALUES(1,'second replacement','row')");
+        const freshGeneration = await db.prepare('SELECT new_value FROM witness_swap WHERE id=?');
+        await oracle.execute('CREATE TABLE post_prepare_independent (id INTEGER PRIMARY KEY, other_id INTEGER REFERENCES witness_secondary(id))');
+        await assert.rejects(replacement.execute(), { code: 'MAPPING_STALE' });
+        assert.equal(sibling.closed, true);
+        assert.equal(freshGeneration.closed, false);
+        assert.deepEqual((await freshGeneration.execute([1])).rows, [{ new_value: 'row' }]);
+        await freshGeneration.finalize();
+        const preparesBefore = nativePrepares;
+        await assert.rejects(sibling.execute(), { code: 'MAPPING_STALE' });
+        assert.equal(nativePrepares, preparesBefore);
+        await replacement.finalize();
+        await sibling.finalize();
+        const removed = await db.prepare('SELECT id FROM witness_swap');
+        await oracle.execute('DROP TABLE witness_swap');
+        await assert.rejects(removed.execute(), { code: 'MAPPING_STALE' });
+        await removed.finalize();
+        await oracle.execute('CREATE TABLE to_view (id INTEGER PRIMARY KEY)');
+        const nowView = await db.prepare('SELECT id FROM to_view');
+        await oracle.execute('DROP TABLE to_view');
+        await oracle.execute('CREATE VIEW to_view AS SELECT 1 AS id');
+        await assert.rejects(nowView.execute(), { code: 'MAPPING_STALE' });
+        await nowView.finalize();
+
+        await oracle.execute('CREATE TABLE projection_a(id INTEGER PRIMARY KEY, note TEXT)');
+        await oracle.execute('CREATE TABLE projection_b(id INTEGER PRIMARY KEY, memo TEXT)');
+        const oldJoin = await db.prepare('SELECT a.note,b.memo FROM projection_a a JOIN projection_b b ON a.id=b.id');
+        const otherProjection = await db.prepare('SELECT id FROM projection_b');
+        await oracle.execute('ALTER TABLE projection_a DROP COLUMN note');
+        await oracle.execute('ALTER TABLE projection_b DROP COLUMN memo');
+        await assert.rejects(oldJoin.execute(), { code: 'STATEMENT_STALE' });
+        assert.equal(otherProjection.closed, false);
+        await oldJoin.finalize();
+        await otherProjection.finalize();
+
+        assert.deepEqual((await db.sql('SELECT id FROM script_items ORDER BY id')).rows, [{ id: 1 }, { id: 2 }, { id: 20 }, { id: 49 }, { id: 52 }]);
+        await db.collection('items').insertOne({ _id: 80, value: 'registered' });
+        const registration = (await oracle.execute("SELECT objectUUID,mappingFingerprint,captureFingerprint FROM main.__msq_catalog WHERE physicalName='script_items'")).rows;
+        assert.equal(registration.length, 1);
+        const [objectUUID, codec, capture] = registration[0]!;
+        assert(typeof objectUUID === 'string' && objectUUID.length > 0);
+        assert(typeof codec === 'string' && /^[a-f0-9]{64}$/.test(codec));
+        assert.equal(capture, null);
+        const registered = await db.prepare('SELECT id FROM script_items WHERE id=?');
+        await oracle.execute("INSERT INTO other_change VALUES (80,'other')");
+        const join = await db.prepare('SELECT script_items.id FROM script_items JOIN other_change ON other_change.id=script_items.id');
+        const independentHandle = await db.prepare('SELECT v FROM other_change WHERE id=?');
+        await oracle.execute('CREATE INDEX registered_value_index ON script_items(v)');
+        assert.deepEqual((await registered.execute([80])).rows, [{ id: 80 }]);
+        await oracle.execute('UPDATE main.__msq_catalog SET mappingFingerprint=? WHERE objectUUID=?', ['f'.repeat(64), objectUUID]);
+        await assert.rejects(join.execute(), { code: 'MAPPING_STALE' });
+        assert.equal(registered.closed, true);
+        assert.equal(independentHandle.closed, false);
+        assert.deepEqual((await independentHandle.execute([80])).rows, [{ v: 'other' }]);
+        await join.finalize();
+        await independentHandle.finalize();
+        await oracle.execute('UPDATE main.__msq_catalog SET mappingFingerprint=? WHERE objectUUID=?', [codec, objectUUID]);
+        await registered.finalize();
+        const joinedProjection = await db.prepare('SELECT * FROM script_items JOIN other_change ON other_change.id=script_items.id', { rowMode: 'array' });
+        const otherSide = await db.prepare('SELECT v FROM other_change WHERE id=?');
+        await oracle.execute('ALTER TABLE other_change ADD COLUMN debug_note TEXT');
+        await oracle.execute('UPDATE main.__msq_catalog SET mappingFingerprint=? WHERE objectUUID=?', ['a'.repeat(64), objectUUID]);
+        await assert.rejects(joinedProjection.execute(), { code: 'MAPPING_STALE' });
+        assert.equal(otherSide.closed, false);
+        await oracle.execute('UPDATE main.__msq_catalog SET mappingFingerprint=? WHERE objectUUID=?', [codec, objectUUID]);
+        await joinedProjection.finalize();
+        await otherSide.finalize();
+        const unchangedCookie = await db.prepare('SELECT id FROM script_items WHERE id=?');
+        const schemaCookie = (await oracle.execute('PRAGMA main.schema_version')).rows[0]?.[0];
+        assert(typeof schemaCookie === 'bigint');
+        await oracle.execute('CREATE TRIGGER related_script_trigger AFTER UPDATE ON script_items BEGIN SELECT 1; END');
+        await oracle.execute('PRAGMA main.schema_version=' + schemaCookie);
+        assert.deepEqual((await oracle.execute('PRAGMA main.schema_version')).rows, [[schemaCookie]]);
+        await assert.rejects(unchangedCookie.execute([80]), { code: 'MAPPING_STALE' });
+        await unchangedCookie.finalize();
+        await oracle.execute('DROP TRIGGER related_script_trigger');
+        const registeredProjection = await db.prepare('SELECT * FROM script_items WHERE id=?');
+        await oracle.execute('ALTER TABLE script_items ADD COLUMN note TEXT');
+        await assert.rejects(registeredProjection.execute([80]), { code: 'STATEMENT_STALE' });
+        await registeredProjection.finalize();
+        const boundRegisteredColumn = await db.prepare('SELECT note FROM script_items WHERE id=?');
+        assert.deepEqual((await boundRegisteredColumn.execute([80])).rows, [{ note: null }]);
+        await oracle.execute('ALTER TABLE script_items DROP COLUMN note');
+        await assert.rejects(boundRegisteredColumn.execute([80]), { code: 'STATEMENT_STALE' });
+        await boundRegisteredColumn.finalize();
+        assert.deepEqual((await oracle.execute("SELECT objectUUID,mappingFingerprint,captureFingerprint FROM main.__msq_catalog WHERE physicalName='script_items'")).rows, registration);
+        assert(businessLease);
+        assert.equal(await realpath(businessLease.info.filename), await realpath(filename));
+        const outstanding = await db.prepare('SELECT id FROM script_items WHERE id=?');
+        assert.deepEqual((await outstanding.execute([1])).rows, [{ id: 1 }]);
+        await root.close();
+        assert.equal(outstanding.closed, true);
+        await assert.rejects(outstanding.execute([1]), { code: 'STATEMENT_CLOSED' });
+        assert.equal(businessLease.closed, true);
+        await oracle.execute('BEGIN IMMEDIATE');
+        await oracle.execute('ROLLBACK');
+        const version = (await oracle.execute('SELECT sqlite_version()')).rows[0]?.[0];
+        assert(typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version));
+        const entry = require.resolve('@monsqlize/sqlite-native');
+        const binding = require.resolve(resolve(dirname(entry), 'prebuild', process.platform + '-' + process.arch, 'binding.node'));
+        assert(require.cache[entry]?.loaded && require.cache[binding]?.loaded);
+        const hash = async (file: string) => createHash('sha256').update(await readFile(file)).digest('hex');
+        t.diagnostic('monsqlize-native-sqlite prepared-script ' + [format, version, native.runtime.bridgeAbi,
+            await hash(entry), await hash(binding), businessLease.info.engineBuildHash].join(' '));
+    });
+
     test(format + ' default SQLite entry: public.sqlite-mapping-sql-session', options, async t => {
         const native: { open(options: object): Promise<NativeConnection> } = require('@monsqlize/sqlite-native');
         const memory = { name: randomUUID() }, archive = { name: randomUUID() };

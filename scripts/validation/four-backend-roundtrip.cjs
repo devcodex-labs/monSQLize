@@ -70,7 +70,7 @@ function runPublicCase(backend, id) {
         reporter: resolve(__dirname, 'four-backend-test-reporter.cjs'),
     };
     const mongoNativeSql = backend === 'mongodb' && id === 'mongodb-native-sql-boundary';
-    const sqliteNativeSql = backend === 'sqlite' && ['sqlite-native-sql-scalar', 'sqlite-native-sql-result'].includes(id);
+    const sqliteNativeSql = backend === 'sqlite' && ['sqlite-native-sql-scalar', 'sqlite-native-sql-result', 'sqlite-native-sql-prepared-script'].includes(id);
     const nativeEvent = mongoNativeSql ? 'native:mongo' : sqliteNativeSql ? 'native:sqlite' : undefined;
     if (mongoNativeSql) {
         inputs.mongoDriver = require.resolve('mongodb/package.json');

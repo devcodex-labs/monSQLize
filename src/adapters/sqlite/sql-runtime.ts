@@ -7,8 +7,8 @@ import type { SqlExecutionContext, SqlDriverResult, SqlSourcePort, SqlUnitOfWork
 import { SqlSessionOwner } from '../../core/runtime/sql-session';
 import { snapshotSqlBindings } from '../../core/query/sql-bindings';
 import { withSQLiteUnit } from './operation';
-import { formatSQLiteSqlResult, type SQLiteSqlFormatInput, type SQLiteSqlResult } from './sql-result';
-import { SQLiteSqlPlanOwner, type SQLiteSqlPlan } from './sql-plan';
+import { formatSQLiteSqlResult, validateSQLiteSqlColumns, type SQLiteSqlFormatInput, type SQLiteSqlResult } from './sql-result';
+import { SQLiteSqlPlanOwner, sharesStaleDependency, type SQLiteSqlPlan } from './sql-plan';
 import { captureBindings, layout, lexical, options, script, type CapturedStatement, type Options } from './sql-input';
 import type { SQLBindings, SQLOptions, SQLScriptResult, SQLScriptStatement, ManagedStatement, SQLValue } from './sql-api';
 
@@ -31,6 +31,7 @@ function format(result: SqlDriverResult, settings: Options): SQLiteSqlResult {
 }
 interface ScopeControl { readonly context: SqlExecutionContext; readonly controller: AbortController; stop(): void }
 type ConsumeResult = (result: SQLiteSqlResult, plan: SQLiteSqlPlan, context: SqlExecutionContext) => Promise<void>;
+const preparedRuntimes = new WeakMap<SqlSourcePort, Set<SQLiteManagedSql>>();
 
 /** Internal adapter module. Entry's DbAccessor/Transaction/cache bridges are
  * separate integration obligations; no native or Mongo object is impersonated.
@@ -39,7 +40,11 @@ export class SQLiteManagedSql {
     readonly #statements = new Set<SQLiteManagedStatement>(); #closed = false;
     readonly #work = new Set<Promise<unknown>>(); readonly #controls = new Set<AbortController>();
     constructor(readonly source: SqlSourcePort, readonly base: BaseContext, readonly policy: SQLiteSqlPlanOwner,
-        readonly sessions: SqlSessionOwner, readonly defaults: SQLOptions = {}, readonly limits = { maxRows: 10000, maxBytes: 16*1024*1024 }, readonly onExecuted?: (context: SqlExecutionContext, plan: SQLiteSqlPlan) => void) {}
+        readonly sessions: SqlSessionOwner, readonly defaults: SQLOptions = {}, readonly limits = { maxRows: 10000, maxBytes: 16*1024*1024 }, readonly onExecuted?: (context: SqlExecutionContext, plan: SQLiteSqlPlan) => void) {
+        const runtimes = preparedRuntimes.get(source) ?? new Set<SQLiteManagedSql>();
+        runtimes.add(this);
+        preparedRuntimes.set(source, runtimes);
+    }
     private track<T>(promise:Promise<T>):Promise<T>{this.#work.add(promise);void promise.then(()=>this.#work.delete(promise),()=>this.#work.delete(promise));return promise;}
     validation(error: unknown): Error {
         if(error instanceof AggregateError||(error as MonSQLizeError)?.context?.outcome==='unknown')return error as Error;
@@ -82,8 +87,11 @@ export class SQLiteManagedSql {
         consume?: ConsumeResult): Promise<{ result: SQLiteSqlResult; plan: SQLiteSqlPlan }> {
         let dispatched = false;
         try {
-            const plan = await this.policy.compile(unit, context, item.text, settings);
-            if (previous) this.policy.compare(previous, plan);
+            const plan = await this.policy.compile(unit, context, item.text, settings, previous);
+            if (previous) {
+                this.policy.compare(previous, plan);
+                validateSQLiteSqlColumns(plan.compilation.columns.map(column => column.name), settings.rowMode);
+            }
             const bindings = snapshotSqlBindings(item.bindings, layout(plan.lex, plan.compilation.parameters.map(parameter => parameter.name)));
             this.policy.consume(plan, unit, context); dispatched = true;
             const physical = await unit.execute(context, { text: item.text, bindings, limits: this.limits });
@@ -91,6 +99,11 @@ export class SQLiteManagedSql {
             const result = format(physical, settings);
             await consume?.(result, plan, context); return { result, plan };
         } catch (error) {
+            if (previous && error instanceof Error && (error as MonSQLizeError).code === 'MAPPING_STALE') {
+                for (const runtime of preparedRuntimes.get(this.source) ?? []) {
+                    for (const statement of runtime.#statements) statement.invalidateDependencies(previous, error);
+                }
+            }
             const original = (error as MonSQLizeError)?.context;
             throw stamp(error, context, dispatched ? original?.phase ?? 'execute' : 'validate', dispatched ? original?.outcome ?? 'unknown' : 'not-started');
         }
@@ -128,13 +141,14 @@ export class SQLiteManagedSql {
                 const state = sessionAdmitted && transaction ? this.sessions.transactionState(transaction) : undefined;
                 const outcome = state === 'unknown' ? 'unknown' : original?.outcome ?? 'not-started';
                 const statementCommitted = outcome === 'committed';
+                const transactionRolledBack = outcome === 'rolled-back' && state === 'idle';
                 if (statementCommitted && current) results.push(current);
-                const settled = outcome === 'unknown' || outcome === 'rolled-back' && state === 'idle'
+                const settled = outcome === 'unknown' || transactionRolledBack
                     || statementCommitted && results.length === items.length;
                 const scriptOutcome = settled || results.length === 0 ? outcome : 'partial';
                 const context = { ...original, backend: 'sqlite', phase: original?.phase ?? 'execute',
                     outcome: scriptOutcome,
-                    statementIndex: index, partialResult: Object.freeze([...results]),
+                    statementIndex: index, partialResult: Object.freeze(transactionRolledBack ? [] : [...results]),
                     ...(transaction === undefined ? {} : { transactionId: transaction.id }) } satisfies DatabaseErrorContext;
                 // Keep the statement receipt when later statements never ran.
                 if (statementCommitted && scriptOutcome === 'partial') throw copyFailureContext(failure, context);
@@ -171,7 +185,7 @@ export class SQLiteManagedSql {
         let control:ScopeControl|undefined;
         try {
             lexical(text);const settings=options(input,this.defaults);control=this.scope(settings);
-            const plan = await this.protected(settings,control,(unit,context) => this.policy.compile(unit,context,text,settings));
+            const plan = await this.protected(settings,control,(unit,context) => this.policy.compile(unit,context,text,settings,true));
             if(this.#closed)throw createError('CONNECTION_CLOSED','SQL prepare settled after runtime close');
             const statement = new SQLiteManagedStatement(this,text,settings,plan); this.#statements.add(statement); return statement;
         } catch(error){throw this.validation(error);}
@@ -194,6 +208,7 @@ export class SQLiteManagedSql {
     forget(statement: SQLiteManagedStatement): void { this.#statements.delete(statement); }
     async close(): Promise<void> {
         this.#closed = true;
+        preparedRuntimes.get(this.source)?.delete(this);
         for(const controller of this.#controls)controller.abort();
         const settled = await Promise.allSettled([...this.#statements].map(statement => statement.finalize()));
         await Promise.allSettled([...this.#work]);
@@ -204,13 +219,18 @@ export class SQLiteManagedSql {
 
 class SQLiteManagedStatement implements ManagedStatement {
     #closed=false; #busy=false; #active?:Promise<unknown>; #controller?:AbortController; #return?:()=>Promise<void>; #finalizing?:Promise<void>;
+    #mappingStale = false;
     readonly #runtime: SQLiteManagedSql; readonly #text: string; readonly #defaults: Options; #plan: SQLiteSqlPlan;
     constructor(runtime:SQLiteManagedSql,text:string,defaults:Options,plan:SQLiteSqlPlan){
         this.#runtime=runtime;this.#text=text;this.#defaults=defaults;this.#plan=plan;
     }
-    get closed():boolean{return this.#closed;}
+    get closed():boolean{return this.#closed || this.#mappingStale;}
+    invalidateDependencies(plan: SQLiteSqlPlan, error: Error): void {
+        if (sharesStaleDependency(this.#plan, plan, error)) this.#mappingStale = true;
+    }
     #begin(input:SQLOptions|undefined):Options{
         if(this.#closed)throw createError('STATEMENT_CLOSED','SQL statement is finalized');
+        if(this.#mappingStale)throw createError('MAPPING_STALE','Prepared SQL dependency was invalidated');
         if(this.#busy)throw createError('STATEMENT_BUSY','SQL statement already has a consumer');
         const value=options(input,this.#defaults);
         if(value.session!==this.#defaults.session)throw createError('TRANSACTION_SCOPE_MISMATCH','Prepared SQL cannot change its session');
