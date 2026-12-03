@@ -18,7 +18,7 @@ import { normalizePostgreSQLConfig } from '../adapters/postgresql/config';
 import { PostgreSQLSourceRegistry, type PostgreSQLDatabaseScope, type RegistryHooks } from '../adapters/postgresql/source-registry';
 import { PostgreSQLInstallationRegistry } from '../adapters/postgresql/installation-registry';
 import { inspectPostgreSQLPolicyAliases, PostgreSQLDocumentStore } from '../adapters/postgresql/document-store';
-import { PostgreSQLTableStore } from '../adapters/postgresql/table-store';
+import { PostgreSQLTableStore, type PostgreSQLTableMappingIdentity } from '../adapters/postgresql/table-store';
 import { grantDocumentMapping } from '../adapters/postgresql/document-mapping';
 import { bindSqlServerTransaction, sqlServerTransactionOptions } from '../core/runtime/sql-server-transaction-options';
 import { isRetryablePostgreSQLFailure } from '../adapters/postgresql/resources';
@@ -133,7 +133,7 @@ export class PostgreSQLPublicRootHost implements SqlRootHost<'postgresql'> {
     async connect():Promise<void>{
         await this.#registry.connect();
         this.live();
-        const tables: Array<{ scope: PostgreSQLDatabaseScope; oid: string; key: string }> = [];
+        const tables: Array<{ scope: PostgreSQLDatabaseScope } & PostgreSQLTableMappingIdentity> = [];
         for (const key of Object.keys(this.#options.config.mappings ?? {})) {
             const [database, collection] = JSON.parse(key) as [string, string];
             const scope = this.#registry.scope(database);
@@ -141,8 +141,23 @@ export class PostgreSQLPublicRootHost implements SqlRootHost<'postgresql'> {
                 deadlineMs: this.#registry.admissionDeadline, signal: this.#registry.admissionSignal }));
             this.live();
             if (!table) continue;
-            if (tables.some(prior => prior.oid === table.oid && this.same(scope, prior.scope) && prior.key !== table.key)) {
-                throw createError('MAPPING_INVALID', 'PostgreSQL aliases declare different identities for the same physical table');
+            for (const prior of tables) {
+                if (prior.oid !== table.oid || !this.same(scope, prior.scope)) continue;
+                if (prior.key !== table.key) {
+                    throw createError('MAPPING_INVALID', 'PostgreSQL aliases declare different identities for the same physical table');
+                }
+                const sharedConflict = [...table.int8Fields].find(([column, codec]) => {
+                    const previousCodec = prior.int8Fields.get(column);
+                    return previousCodec === undefined
+                        ? codec === 'number' && prior.unmappedWideDefaults.has(column)
+                        : previousCodec !== codec;
+                });
+                const column = sharedConflict?.[0]
+                    ?? [...table.unmappedWideDefaults].find(name => prior.int8Fields.get(name) === 'number');
+                if (column !== undefined) {
+                    throw createError('MAPPING_INVALID', 'PostgreSQL aliases have incompatible ranges for a shared bigint column',
+                        { reason: 'TABLE_ALIAS_CODEC_RANGE', column });
+                }
             }
             tables.push({ scope, ...table });
         }

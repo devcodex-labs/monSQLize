@@ -27,6 +27,7 @@ export interface PostgreSQLTableLayout {
     readonly keys: readonly PostgreSQLTableColumn[];
     readonly fields: ReadonlyMap<string, PostgreSQLTableColumn>;
     readonly required: readonly PostgreSQLTableColumn[];
+    readonly unmappedWideDefaults: ReadonlySet<string>;
 }
 
 /** Only parse the fixed native guard envelope, after it has locked this relation. */
@@ -112,16 +113,20 @@ export function inspectPostgreSQLTable(mapping: ServerTableMapping, row: readonl
             fields.set(name, column);
         }
     }
-    // An int8 default outside Number's exact range must be representable in every mapped alias.
+    // A mapped number must be provided when the native default is outside its exact range.
     const numberFields = new Set([...fields.values()].filter(column => column.type === 'number').map(column => column.number));
     const required = [...physical.values()].filter(column => {
         if (column.nullable && !column.hasDefault) return false;
         const defaultKind = literalDefaults.get(column.number);
         return !defaultKind || defaultKind === 'wide' && numberFields.has(column.number);
     });
+    const unmappedWideDefaults = new Set<string>();
     if (mapping.writable !== false) {
         const writableColumns = new Set([...keys, ...fields.values()].map(column => column.column));
         if (required.some(column => !writableColumns.has(column.column))) return reject('UNMAPPED_REQUIRED_COLUMN');
+        for (const { column, number } of physical.values()) {
+            if (!writableColumns.has(column) && literalDefaults.get(number) === 'wide') unmappedWideDefaults.add(column);
+        }
     }
-    return { oid: base[0][0], signature: JSON.stringify([base[0], attributes, defaults]), keys, fields, required };
+    return { oid: base[0][0], signature: JSON.stringify([base[0], attributes, defaults]), keys, fields, required, unmappedWideDefaults };
 }

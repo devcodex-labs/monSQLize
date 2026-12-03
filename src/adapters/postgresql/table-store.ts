@@ -1,4 +1,4 @@
-import type { ServerTableMapping } from '../../../types/sql-server';
+import type { ServerTableMapping, ServerValueKind } from '../../../types/sql-server';
 import { createError } from '../../core/errors';
 import { validateSqlMappingSemantics } from '../../core/runtime/config-mapping';
 import type { SqlExecutionContext, SqlSourcePort, SqlUnitOfWork } from '../../core/runtime/sql-port';
@@ -15,6 +15,13 @@ import { postgreSQLTableDocument, postgreSQLTableInsert, postgreSQLTablePredicat
 
 interface Limits { readonly maxRows: number; readonly maxBytes: number }
 
+export interface PostgreSQLTableMappingIdentity {
+    readonly oid: string;
+    readonly key: string;
+    readonly int8Fields: ReadonlyMap<string, ServerValueKind>;
+    readonly unmappedWideDefaults: ReadonlySet<string>;
+}
+
 export class PostgreSQLTableStore {
     #signature?: string;
     #invalid = false;
@@ -26,11 +33,14 @@ export class PostgreSQLTableStore {
         if (mapping.table.startsWith('__msq_')) throw createError('MAPPING_INVALID', 'PostgreSQL table mapping targets a reserved name');
     }
 
-    async inspectMapping(context: SqlExecutionContext): Promise<{ oid: string; key: string }> {
+    async inspectMapping(context: SqlExecutionContext): Promise<PostgreSQLTableMappingIdentity> {
         const reading = bindSqlServerTransaction('postgresql', deriveSqlReadContext(context), {});
         const layout = await withPostgreSQLUnit(this.source, reading, unit => this.resolve(unit, reading, false));
         this.#signature = layout.signature;
-        return { oid: layout.oid, key: JSON.stringify(layout.keys.map(({ column, type }) => [column, type])) };
+        const int8Fields = new Map([...layout.fields.values()].filter(column => column.oid === '20')
+            .map(({ column, type }) => [column, type] as const));
+        return { oid: layout.oid, key: JSON.stringify(layout.keys.map(({ column, type }) => [column, type])),
+            int8Fields, unmappedWideDefaults: layout.unmappedWideDefaults };
     }
 
     async insertOne(context: SqlExecutionContext, input: Record<string, unknown>): Promise<{ acknowledged: true; insertedId: unknown }> {

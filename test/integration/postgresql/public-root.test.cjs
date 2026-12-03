@@ -320,6 +320,101 @@ for (const format of ['cjs', 'esm']) {
         await f.absent('__msq_catalog');
     });
 
+    test(format + ' PostgreSQL aliases preserve the exact range of shared non-key integer columns', async t => {
+        const f = await fixture(t, format), table = f.schema + '.alias_ranges';
+        await oracle.query(`CREATE TABLE ${table} (id integer PRIMARY KEY, wide bigint NOT NULL, small integer)`);
+        await oracle.query(`GRANT SELECT,INSERT ON ${table} TO ${role}`);
+        const scope = connection => ({ source: { connection }, databases: { other: { source: { connection }, schema: f.schema } } });
+        const mapping = { mode: 'table', table: 'alias_ranges', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] } };
+        const wide = { ...mapping, fields: { value: { column: 'wide', type: 'bigint' }, small: { column: 'small', type: 'number' } } };
+        const narrow = { ...mapping, fields: { observed: { column: 'wide', type: 'number' } } };
+        const observer = await f.native();
+        const invalid = f.root({ ...scope(observer),
+            mappings: { '["shop","items"]': wide, '["other","items"]': narrow },
+        });
+        await assert.rejects(invalid.connect(), { code: 'MAPPING_INVALID', details: { reason: 'TABLE_ALIAS_CODEC_RANGE', column: 'wide' } });
+        await invalid.close();
+        assert.deepEqual((await observer.query(`SELECT id FROM ${table}`)).rows, []);
+        await f.absent('__msq_catalog');
+
+        const readWide = { ...mapping, fields: {
+            observed: { column: 'wide', type: 'bigint' }, smaller: { column: 'small', type: 'bigint' },
+        } };
+        const validNative = await f.native();
+        const valid = f.root({ ...scope(validNative),
+            mappings: { '["shop","items"]': wide, '["other","items"]': readWide },
+        });
+        const db = await valid.connect(), write = db.collection('items'), read = db.db('other').collection('items');
+        const input = { _id: 1, value: 9223372036854775807n, small: -2147483648 };
+        const aliasResult = { _id: 1, observed: input.value, smaller: -2147483648n };
+        const nativeRows = async () => (await oracle.query(`SELECT id,wide::text,small FROM ${table}`)).rows;
+        const transaction = await valid.startSession();
+        try {
+            await transaction.start();
+            await write.insertOne(input, { session: transaction.session });
+            assert.deepEqual(await read.findOne({ _id: 1 }, { session: transaction.session }), aliasResult);
+            const activity = await oracle.query(
+                'SELECT state,xact_start IS NOT NULL AS active FROM pg_stat_activity WHERE pid=$1 AND usename=$2',
+                [validNative.processID, role],
+            );
+            assert.deepEqual(activity.rows, [{ state: 'idle in transaction', active: true }]);
+            assert.equal(transaction.state, 'active');
+            await transaction.abort();
+        } finally { await transaction.end(); }
+        assert.deepEqual(await nativeRows(), []);
+        await valid.withTransaction(async tx => {
+            await write.insertOne(input, { session: tx.session });
+            assert.deepEqual(await read.findOne({ _id: 1 }, { session: tx.session }), aliasResult);
+        });
+        assert.deepEqual(await nativeRows(), [{ id: 1, wide: '9223372036854775807', small: -2147483648 }]);
+        await valid.close();
+    });
+
+    test(format + ' PostgreSQL aliases reject an unprojected default that exceeds a sibling number range', async t => {
+        const f = await fixture(t, format), table = f.schema + '.alias_defaults';
+        await oracle.query(`CREATE TABLE ${table} (id integer PRIMARY KEY, wide bigint DEFAULT 9007199254740992)`);
+        await oracle.query(`GRANT SELECT,INSERT ON ${table} TO ${role}`);
+        const mapping = { mode: 'table', table: 'alias_defaults', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] } };
+        const omitted = { ...mapping, fields: {} };
+        const narrow = { ...mapping, fields: { observed: { column: 'wide', type: 'number' } } };
+        const scope = connection => ({ source: { connection }, databases: { other: { source: { connection }, schema: f.schema } } });
+        const rows = async () => (await oracle.query(`SELECT id,wide::text FROM ${table} ORDER BY id`)).rows;
+        for (const [first, second] of [[omitted, narrow], [narrow, omitted]]) {
+            const native = await f.native();
+            const root = f.root({ ...scope(native), mappings: { '["shop","items"]': first, '["other","items"]': second } });
+            try {
+                await assert.rejects(root.connect(), { code: 'MAPPING_INVALID', details: { reason: 'TABLE_ALIAS_CODEC_RANGE', column: 'wide' } });
+            } finally { await root.close(); }
+            assert.deepEqual((await native.query('SELECT 1 AS value')).rows, [{ value: 1 }]);
+            assert.deepEqual(await rows(), []);
+        }
+
+        const readonlyOmitted = f.root({ ...scope(await f.native()),
+            mappings: { '["shop","items"]': narrow, '["other","items"]': { ...omitted, writable: false } },
+        });
+        try {
+            const db = await readonlyOmitted.connect();
+            await db.collection('items').insertOne({ _id: 1, observed: 42 });
+            assert.deepEqual(await db.db('other').collection('items').findOne({ _id: 1 }), { _id: 1 });
+            assert.deepEqual(await rows(), [{ id: 1, wide: '42' }]);
+            await oracle.query(`INSERT INTO ${table} (id,wide) VALUES (2,43)`);
+            assert.deepEqual(await db.collection('items').findOne({ _id: 2 }), { _id: 2, observed: 43 });
+        } finally { await readonlyOmitted.close(); }
+
+        const maxSafe = Number.MAX_SAFE_INTEGER;
+        await oracle.query(`ALTER TABLE ${table} ALTER COLUMN wide SET DEFAULT ${maxSafe}`);
+        const safeDefault = f.root({ ...scope(await f.native()),
+            mappings: { '["shop","items"]': omitted, '["other","items"]': narrow },
+        });
+        try {
+            const db = await safeDefault.connect();
+            await db.collection('items').insertOne({ _id: 3 });
+            assert.deepEqual(await db.db('other').collection('items').findOne({ _id: 3 }), { _id: 3, observed: maxSafe });
+            assert.deepEqual(await rows(), [{ id: 1, wide: '42' }, { id: 2, wide: '43' }, { id: 3, wide: String(maxSafe) }]);
+        } finally { await safeDefault.close(); }
+        await f.absent('__msq_catalog');
+    });
+
     test(format + ' PostgreSQL table binds a standalone write profile and canonical binary output', async t => {
         const f = await fixture(t, format), table = `${f.schema}.binary_items`, db = f.endpoint.database;
         await oracle.query(`CREATE TABLE ${table} (id integer PRIMARY KEY, blob bytea NOT NULL)`);
