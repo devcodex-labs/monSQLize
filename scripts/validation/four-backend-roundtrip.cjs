@@ -2,7 +2,7 @@
 
 const { spawnSync } = require('node:child_process');
 const { existsSync, readFileSync, readdirSync } = require('node:fs');
-const { resolve } = require('node:path');
+const { dirname, resolve } = require('node:path');
 const { performance } = require('node:perf_hooks');
 const { pathToFileURL } = require('node:url');
 const { digest } = require('./generate-four-backend-index.cjs');
@@ -70,12 +70,23 @@ function runPublicCase(backend, id) {
         reporter: resolve(__dirname, 'four-backend-test-reporter.cjs'),
     };
     const mongoNativeSql = backend === 'mongodb' && id === 'mongodb-native-sql-boundary';
+    const sqliteNativeSql = backend === 'sqlite' && id === 'sqlite-native-sql-scalar';
+    const nativeEvent = mongoNativeSql ? 'native:mongo' : sqliteNativeSql ? 'native:sqlite' : undefined;
     if (mongoNativeSql) {
         inputs.mongoDriver = require.resolve('mongodb/package.json');
         inputs.mongoDriverWire = require.resolve('mongodb/lib/cmap/connection.js');
         inputs.mongoFixtureResolver = resolve(root, '.generated/test-dist/test/bootstrap/memory-server-policy.js');
         inputs.mongoFixturePolicy = resolve(root, '.generated/test-dist/config/mongodb-memory-server.json');
         if (process.env.MONGOMS_SYSTEM_BINARY) inputs.mongoServer = resolve(process.env.MONGOMS_SYSTEM_BINARY);
+    }
+    if (sqliteNativeSql) {
+        try { inputs.sqliteDriver = require.resolve('@monsqlize/sqlite-native'); }
+        catch { return { status: 'blocked', reason: 'SQLite fixture companion is unavailable' }; }
+        const foundation = dirname(inputs.sqliteDriver);
+        const nativeFolder = resolve(foundation, 'prebuild', process.platform + '-' + process.arch);
+        inputs.sqliteSource = resolve(foundation, 'source-manifest.json');
+        inputs.sqliteBuild = resolve(nativeFolder, 'build.json');
+        inputs.sqliteEngine = resolve(nativeFolder, 'binding.node');
     }
     if (fixture.support) inputs.fixture = resolve(root, fixture.support);
     if (generated) inputs.testSource = resolve(root, 'test/integration', backend, 'public-root.test.ts');
@@ -136,20 +147,20 @@ function runPublicCase(backend, id) {
     try {
         reported = result.stdout.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
         if (!reported.every(event => typeof event?.name === 'string'
-            && (['test:pass', 'test:fail'].includes(event.type) || mongoNativeSql && event.type === 'native:mongo'))) {
+            && (['test:pass', 'test:fail'].includes(event.type) || nativeEvent && event.type === nativeEvent))) {
             throw new Error('Invalid test event');
         }
     } catch {
         return { ...started, status: 'failed', reason: 'Invalid test reporter output' };
     }
     const expected = ['cjs', 'esm'].map(format => format + ' default ' + fixture.label + ' entry: ' + id);
-    const execution = { ...started, events: reported.filter(event => event.type !== 'native:mongo' && expected.includes(event.name)),
+    const execution = { ...started, events: reported.filter(event => event.type !== nativeEvent && expected.includes(event.name)),
         otherFailures: reported.filter(event => event.type === 'test:fail' && !expected.includes(event.name))
             .map(event => event.failure ?? {}),
     };
     if (result.status !== 0) return { ...execution, status: 'failed', reason: 'Test process exited unsuccessfully' };
     for (const name of expected) {
-        const matches = reported.filter(event => event.name === name && event.type !== 'native:mongo');
+        const matches = reported.filter(event => event.name === name && event.type !== nativeEvent);
         if (matches.length !== 1 || matches[0].type !== 'test:pass' || matches[0].skip || matches[0].todo) {
             return { ...execution, status: 'failed', reason: 'Required test did not pass', caseName: name };
         }
@@ -165,6 +176,23 @@ function runPublicCase(backend, id) {
         const facts = { native: observed, expectedMongoVersion: requestedMongo };
         if (!verified) return { ...execution, ...facts, status: 'failed', reason: 'MongoDB fixture runtime evidence did not match' };
         return { ...execution, ...facts, status: 'passed', tests: expected };
+    }
+    if (sqliteNativeSql) {
+        const build = JSON.parse(readFileSync(inputs.sqliteBuild, 'utf8'));
+        const source = JSON.parse(readFileSync(inputs.sqliteSource, 'utf8'));
+        const native = reported.filter(event => event.type === nativeEvent);
+        const verified = native.length === expected.length && expected.every(name => {
+            const matches = native.filter(event => event.name === name);
+            if (matches.length !== 1) return false;
+            const actual = matches[0];
+            return actual.abi === build.bridgeAbi && actual.version === source.sqliteVersion
+                && actual.wrapperHash === inputFingerprints.sqliteDriver && actual.bindingHash === inputFingerprints.sqliteEngine
+                && actual.engineHash === build.engineBuildHash;
+        });
+        if (!verified || build.artifacts?.binding !== inputFingerprints.sqliteEngine) {
+            return { ...execution, status: 'failed', reason: 'SQLite fixture runtime evidence did not match', native };
+        }
+        return { ...execution, status: 'passed', tests: expected, native };
     }
     return { ...execution, status: 'passed', tests: expected };
 }

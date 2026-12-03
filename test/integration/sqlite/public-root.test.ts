@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import type MonSQLize from '../../../types/monsqlize';
 import type { MonSQLizeError } from '../../../types/base';
-import type { NativeConnection, NativeLease } from '../../../src/adapters/sqlite/native';
+import type { NativeConnection, NativeLease, NativeSnapshot } from '../../../src/adapters/sqlite/native';
+import type { SQLBindings } from '../../../src/adapters/sqlite/sql-api';
 
 const installed = (() => { try { require.resolve('@monsqlize/sqlite-native'); return true; } catch { return false; } })();
 const options = { skip: !installed };
@@ -36,6 +39,236 @@ for (const format of ['cjs', 'esm'] as const) {
             assert.deepEqual(JSON.parse(encoded), result.document);
         });
     }
+
+    test(format + ' default SQLite entry: sqlite-native-sql-scalar', options, async t => {
+        const native: {
+            open(options: object): Promise<NativeConnection>;
+            runtime: {
+                bridgeAbi: number;
+                claimConnection(connection: NativeConnection, options: object): Promise<NativeLease>;
+                openReservedConnection(options: object, verify: (snapshot: NativeSnapshot) => void):
+                    Promise<{ connection: NativeConnection; info: NativeSnapshot }>;
+            };
+        } = require('@monsqlize/sqlite-native');
+        const scratch = await mkdtemp(resolve(await realpath(tmpdir()), 'monsqlize-sql-scalar-'));
+        const close: Array<() => Promise<void>> = [];
+        t.after(async () => {
+            try {
+                const results = await Promise.allSettled(close.map(action => action()));
+                const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
+                if (errors.length) throw new AggregateError(errors, 'SQLite file fixture cleanup failed');
+            } finally { await rm(scratch, { recursive: true, force: true }); }
+        });
+        const filename = resolve(scratch, 'data.sqlite');
+        const archiveName = resolve(scratch, 'archive.sqlite');
+        const oracle = await native.open({ filename, create: true });
+        close.push(() => oracle.close());
+        const archive = await native.open({ filename: archiveName, create: true });
+        close.push(() => archive.close());
+        const Constructor: typeof MonSQLize = format === 'cjs' ? cjs
+            : (await import(pathToFileURL(resolve(__dirname, '../../../dist/esm/index.mjs')).href)).default;
+        const root = new Constructor({ type: 'sqlite', databaseName: 'app', config: {
+            source: { filename }, databases: { archive: { filename: archiveName } }, journalMode: 'delete', capture: { mode: 'off' },
+            mappings: Object.fromEntries(['app', 'archive'].map(name => [JSON.stringify([name, 'items']), {
+                mode: 'table', table: 'items', key: { kind: 'scalar', columns: ['id'], codecs: ['number'] },
+                fields: { value: { column: 'v', type: 'string' }, bytes: { column: 'b', type: 'binary' } },
+            } as const])),
+        } });
+        close.unshift(() => root.close());
+        await oracle.execute('CREATE TABLE items(id INTEGER PRIMARY KEY, v TEXT NOT NULL, b BLOB)');
+        await archive.execute('CREATE TABLE items(id INTEGER PRIMARY KEY, v TEXT NOT NULL, b BLOB)');
+        const minimum = -(2n ** 63n), maximum = 2n ** 63n - 1n;
+        await oracle.execute('INSERT INTO items VALUES (?,?,?)', [minimum, 'native', null]);
+        await archive.execute('INSERT INTO items VALUES (?,?,?)', [minimum, 'archive', null]);
+        const actual: Array<{ file: string; channel: 'business' | 'raw'; text: string; bindings: unknown }> = [];
+        const prepared: Array<{ file: string; channel: 'business' | 'raw'; text: string; names?: readonly (string | null)[] }> = [];
+        const leases: Array<{ file: string; lease: NativeLease }> = [];
+        const reserved: Array<{ file: string; connection: NativeConnection }> = [];
+        let observing = false;
+        const monitor = <T extends NativeConnection | NativeLease>(handle: T, file: string, channel: 'business' | 'raw'): T => ({
+            ...handle,
+            get closed() { return handle.closed; },
+            async inspectSql(text: string, options?: Parameters<NativeConnection['inspectSql']>[1]) {
+                const attempt: (typeof prepared)[number] = { file, channel, text };
+                if (observing) prepared.push(attempt);
+                const observation = await handle.inspectSql(text, options);
+                attempt.names = observation.parameterNames;
+                return observation;
+            },
+            async execute(text: string, bindings?: readonly unknown[], options?: Parameters<NativeConnection['execute']>[2]) {
+                if (observing) actual.push({ file, channel, text, bindings });
+                return handle.execute(text, bindings, options);
+            },
+        });
+        const original = native.runtime;
+        native.runtime = { ...original, async openReservedConnection(settings, verify) {
+            const result = await original.openReservedConnection(settings, verify);
+            const file = await realpath(result.info.filename);
+            reserved.push({ file, connection: result.connection });
+            return { ...result, connection: monitor(result.connection, file, 'raw') };
+        }, async claimConnection(connection, settings) {
+            const lease = await original.claimConnection(connection, settings);
+            const file = await realpath(lease.info.filename);
+            leases.push({ file, lease });
+            return monitor(lease, file, 'business');
+        } };
+        try { await root.connect(); } finally { native.runtime = original; }
+        const db = root.db();
+        const bind = (text: string, bindings?: unknown) => db.sql(text, bindings as SQLBindings, { integers: 'bigint', rowMode: 'array' });
+        const physical = await realpath(filename), archivePhysical = await realpath(archiveName);
+        const catalogIds = new Set<string>();
+        for (const [file, connection] of [[physical, oracle], [archivePhysical, archive]] as const) {
+            const { rows } = await connection.execute('PRAGMA main.database_list');
+            assert.equal(await realpath(String(rows.find(row => row[1] === 'main')?.[2])), file);
+            assert.deepEqual((await connection.execute('PRAGMA main.table_xinfo(items)')).rows, [
+                [0n, 'id', 'INTEGER', 0n, null, 1n, 0n], [1n, 'v', 'TEXT', 1n, null, 0n, 0n], [2n, 'b', 'BLOB', 0n, null, 0n, 0n],
+            ]);
+            assert.deepEqual((await connection.execute('SELECT name,type FROM main.sqlite_schema ORDER BY name')).rows,
+                [['__msq_meta', 'table'], ['items', 'table']]);
+            const metadata = (await connection.execute('SELECT uuid,generation,physicalBinding,engineBuildHash FROM main.__msq_meta')).rows;
+            assert.equal(metadata.length, 1);
+            const [uuid, generation, binding, engine] = metadata[0]!;
+            const info = leases.find(item => item.file === file)?.lease.info;
+            assert(typeof uuid === 'string' && uuid.length > 0);
+            catalogIds.add(uuid);
+            assert.equal(generation, 1n);
+            assert.equal(binding, info?.identity);
+            assert.equal(engine, info?.engineBuildHash);
+        }
+        assert.equal(catalogIds.size, 2);
+        assert.deepEqual(leases.map(item => item.file).sort(), [physical, archivePhysical].sort());
+        assert.deepEqual(reserved.map(item => item.file).sort(), [physical, archivePhysical].sort());
+        assert.equal(new Set(reserved.map(item => item.connection)).size, 2);
+        observing = true;
+        const insert = 'INSERT INTO items VALUES (?1,?2,?3) RETURNING id,v,b;';
+        const blob = new Uint8Array([0, 127, 255]);
+        const text = "from SDK '中文𠮷";
+        const inserted = await bind(insert, [maximum, text, blob]);
+        assert.deepEqual(inserted, { columns: ['id', 'v', 'b'], rows: [[maximum, text, blob]], changes: 1n, lastInsertRowid: maximum });
+        const update = 'UPDATE items SET v=:v,b=$value WHERE id=@id RETURNING id,v';
+        assert.deepEqual((await bind(update, { '@id': maximum, '$value': blob, ':v': 'updated' })).rows, [[maximum, 'updated']]);
+        const lookup = "SELECT id,v,'? @ignored' AS literal FROM items WHERE id=?; -- :comment";
+        assert.deepEqual(await bind(lookup, [minimum]), { columns: ['id', 'v', 'literal'], rows: [[minimum, 'native', '? @ignored']],
+            changes: 0n, lastInsertRowid: null });
+        const empty = await bind(lookup, [0n]);
+        assert.deepEqual(empty.columns, ['id', 'v', 'literal']);
+        assert.deepEqual(empty.rows, []);
+        const numbered = 'SELECT ?2 AS second,? AS third,?2 AS again';
+        assert.deepEqual((await bind(numbered, [null, 7n, 8n])).rows, [[7n, 8n, 7n]]);
+        const repeated = 'SELECT :a AS first,:a AS again,@b AS second';
+        assert.deepEqual((await bind(repeated, { '@b': 1.25, ':a': text })).rows, [[text, text, 1.25]]);
+        const nullable = 'SELECT ? AS value';
+        assert.deepEqual((await bind(nullable, [null])).rows, [[null]]);
+        const noParameters = 'SELECT 1 AS value';
+        assert.deepEqual((await bind(noParameters)).rows, [[1n]]);
+        assert.deepEqual((await bind(noParameters, [])).rows, [[1n]]);
+        assert.deepEqual(prepared, [
+            { file: physical, text: insert, names: ['?1', '?2', '?3'] },
+            { file: physical, text: update, names: [':v', '$value', '@id'] },
+            { file: physical, text: lookup, names: [null] },
+            { file: physical, text: lookup, names: [null] },
+            { file: physical, text: numbered, names: [null, '?2', null] },
+            { file: physical, text: repeated, names: [':a', '@b'] },
+            { file: physical, text: nullable, names: [null] },
+            { file: physical, text: noParameters, names: [] },
+            { file: physical, text: noParameters, names: [] },
+        ].map(call => ({ ...call, channel: 'business' })));
+        assert.deepEqual(actual.find(item => item.text === insert)?.bindings, [maximum, text, blob]);
+        assert.deepEqual(actual.find(item => item.text === update)?.bindings, ['updated', blob, maximum]);
+        const before = await oracle.execute('SELECT id,v,b FROM items ORDER BY id');
+        assert.deepEqual(before.rows, [[minimum, 'native', null], [maximum, 'updated', Buffer.from(blob)]]);
+
+        const positional = 'UPDATE items SET v=? WHERE id=?';
+        const named = 'UPDATE items SET v=:value WHERE id=@id';
+        const sparse = new Array(2);
+        sparse[1] = maximum;
+        const control = new Set([
+            'BEGIN IMMEDIATE', 'BEGIN', 'ROLLBACK', 'SELECT 1',
+            'SELECT name,type,rootpage,sql,tbl_name FROM main.sqlite_schema ORDER BY name', 'PRAGMA main.table_list',
+            "SELECT type,sql FROM main.sqlite_schema WHERE name='__msq_catalog' COLLATE NOCASE LIMIT 2",
+        ]);
+        for (const [sql, bindings, canPrepare] of [
+            [positional, null, false],
+            [positional, undefined, true], [positional, ['bad'], true], [positional, ['bad', maximum, 0n], true],
+            [positional, [true, maximum], false], [positional, [new Date(0), maximum], false],
+            [positional, [{ value: 'bad' }, maximum], false], [positional, [undefined, maximum], false],
+            [positional, [Number.MAX_SAFE_INTEGER + 1, maximum], false], [positional, [NaN, maximum], false],
+            [positional, [Infinity, maximum], false], [positional, [-Infinity, maximum], false],
+            [positional, sparse, false], [positional, ['bad', maximum + 1n], false], [positional, ['bad', minimum - 1n], false],
+            [named, { ':value': 'bad' }, true], [named, { ':value': 'bad', '@id': maximum, '$extra': 0n }, true],
+            [named, { value: 'bad', id: maximum }, false], ['UPDATE items SET v=:value WHERE id=?', ['bad', maximum], false],
+            ['UPDATE items SET v=?2 WHERE id=?3', ['unused', 'bad', maximum], true],
+        ] as const) {
+            const beforeExec = actual.length;
+            const beforePrepare: number = prepared.length;
+            await assert.rejects(bind(sql, bindings), (error: MonSQLizeError) =>
+                error.code === 'SQL_BINDING_INVALID' && error.context?.phase === 'validate' && error.context?.outcome === 'not-started');
+            const names = sql === positional ? [null, null] : sql === named ? [':value', '@id'] : [null, '?2', '?3'];
+            assert.deepEqual(prepared.slice(beforePrepare), canPrepare ? [
+                { file: physical, channel: 'business', text: sql, names },
+            ] : [], sql);
+            const dispatched = actual.slice(beforeExec);
+            for (const call of dispatched) {
+                assert.equal(call.file, physical);
+                assert.equal(call.channel, 'business');
+                assert(control.has(call.text), call.text);
+                assert.deepEqual(call.bindings ?? [], [], call.text);
+            }
+        }
+        for (const sql of ['-- comment without statement', 'UPDATE items SET v=? WHERE id=?\0',
+            'UPDATE items SET v=? WHERE id=?; SELECT id FROM items']) {
+            const beforeExec = actual.length;
+            const beforePrepare: number = prepared.length;
+            await assert.rejects(bind(sql, ['bad', maximum]), (error: MonSQLizeError) =>
+                error.code === 'INVALID_ARGUMENT' && error.context?.outcome === 'not-started');
+            assert.equal(actual.length, beforeExec);
+            assert.equal(prepared.length, beforePrepare);
+        }
+        assert.deepEqual((await oracle.execute('SELECT id,v,b FROM items ORDER BY id')).rows, before.rows);
+        assert.deepEqual((await bind(lookup, [maximum])).rows, [[maximum, 'updated', '? @ignored']]);
+
+        const scoped = await root.db('archive').sql(lookup, [minimum], { integers: 'bigint', rowMode: 'array' });
+        assert.deepEqual(scoped.rows, [[minimum, 'archive', '? @ignored']]);
+        assert.equal(prepared[prepared.length - 1]?.file, archivePhysical);
+        const lookups = actual.filter(call => call.text === lookup);
+        assert.equal(lookups[lookups.length - 1]?.file, archivePhysical);
+        const rawSql = 'SELECT id,v FROM items ORDER BY id';
+        const rawBefore = actual.length;
+        const rootRaw = root.db('archive').raw() as NativeConnection;
+        assert.deepEqual((await rootRaw.execute(rawSql)).rows, [[minimum, 'archive']]);
+        assert.deepEqual(actual.slice(rawBefore), [{ file: archivePhysical, channel: 'raw', text: rawSql, bindings: undefined }]);
+        const tx = await root.startSession();
+        try {
+            await tx.start();
+            const beforeExec = actual.length, beforePrepare = prepared.length;
+            await assert.rejects(root.db('archive').sql(lookup, [minimum], { session: tx.session }), {
+                code: 'TRANSACTION_SCOPE_MISMATCH',
+            });
+            assert.equal(actual.length, beforeExec);
+            assert.equal(prepared.length, beforePrepare);
+            await tx.abort();
+        } finally { await tx.end(); }
+        assert.deepEqual((await archive.execute('SELECT id,v FROM items')).rows, [[minimum, 'archive']]);
+        for (const connection of [oracle, archive]) {
+            await connection.execute('BEGIN IMMEDIATE');
+            await connection.execute('ROLLBACK');
+        }
+        await root.close();
+        for (const { lease } of leases) assert.equal(lease.closed, true);
+        for (const { connection } of reserved) assert.equal(connection.closed, true);
+        for (const connection of [oracle, archive]) {
+            await connection.execute('BEGIN IMMEDIATE');
+            await connection.execute('ROLLBACK');
+        }
+        const version = (await oracle.execute('SELECT sqlite_version()')).rows[0]?.[0];
+        assert(typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version));
+        const entry = require.resolve('@monsqlize/sqlite-native');
+        const binding = require.resolve(resolve(dirname(entry), 'prebuild', process.platform + '-' + process.arch, 'binding.node'));
+        assert(require.cache[entry]?.loaded && require.cache[binding]?.loaded);
+        const hash = async (file: string) => createHash('sha256').update(await readFile(file)).digest('hex');
+        t.diagnostic('monsqlize-native-sqlite ' + [format, version, native.runtime.bridgeAbi,
+            await hash(entry), await hash(binding), leases.find(item => item.file === physical)?.lease.info.engineBuildHash].join(' '));
+    });
 
     test(format + ' default SQLite entry: public.sqlite-mapping-sql-session', options, async t => {
         const native: { open(options: object): Promise<NativeConnection> } = require('@monsqlize/sqlite-native');
