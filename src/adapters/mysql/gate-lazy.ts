@@ -2,7 +2,8 @@ import {types} from 'node:util';
 import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {dirname,join} from 'node:path';
-import type {ConnectionOptions} from 'mysql2';
+import {checkServerIdentity,type TLSSocket} from 'node:tls';
+import type {Connection,ConnectionOptions} from 'mysql2';
 import {snapshotSqlBindings,type SqlBindingLayout} from '../../core/query/sql-bindings';
 import {createError} from '../../core/errors';
 import {attachFailureEvidence,combineCleanupFailure} from '../../core/errors/cleanup';
@@ -14,6 +15,7 @@ import {nativeData,nativeQueueEmpty,nativeTransportHandle,type NativeTransportHa
 import nativeGateInstallation from './native-gate-installation.cjs';
 import type {MySQLBusinessDispatch, MySQLControlFailureFacts} from '../../types/internal/mysql-operation';
 import {observeWindowsLocalPeer,consumeWindowsLocalPeer,type WindowsLocalInstallationApproval,type WindowsServerPaths} from '../../core/platform/windows-local-peer';
+import {observeSqlCancellation} from '../../core/runtime/cancellation';
 declare const MONSQLIZE_IMPORT_META_URL:string|undefined;
 const requireDriver=createRequire(typeof MONSQLIZE_IMPORT_META_URL==='string'?MONSQLIZE_IMPORT_META_URL:__filename);
 let driver:typeof import('mysql2');
@@ -94,6 +96,8 @@ interface GateState {
  fields?:Map<string,{get:()=>unknown;set:(value:unknown)=>void;read:()=>unknown;write:(value:unknown)=>void}>;
  transportHandle?:NativeTransportHandle;
  profileRejected?:boolean;
+ rawOwned?:boolean;
+ rawScope?:{valid:boolean};
  authorized:WeakSet<object>;statements:Set<any>;generation:number;restorers:Array<()=>void>;ownership?:Ownership;closed:boolean;closeStream?:any;closeObserver?:()=>void;control?:MySQLExecutionControl;interrupted?:boolean;ownerEnding?:boolean;receiving?:number;
 }
 interface OwnedBootstrap {
@@ -143,6 +147,7 @@ replace('addCommand',function(this:any,cmd:any){
   if(r.commandSequence>=Number.MAX_SAFE_INTEGER)throw unclean('Native history sequence exhausted');
   commandSequence=++r.commandSequence;
   const sql=typeof cmd.sql==='string'?cmd.sql:typeof cmd.query==='string'?cmd.query:null;
+  if(r.rawScope&&!preservesRawScope(cmd.constructor.name,sql))r.rawScope.valid=false;
   const safe=['Ping','Prepare','CloseStatement','ResetConnection'].includes(cmd.constructor.name)||(cmd.constructor.name==='Query'&&(/^\s*SELECT\s+\d+(?:\s+AS\s+[A-Za-z_][A-Za-z0-9_]*)?\s*;?\s*$/i.test(sql||'')||/^\s*SET\s+NAMES\s+[A-Za-z0-9_]+(?:\s+COLLATE\s+[A-Za-z0-9_]+)?\s*;?\s*$/i.test(sql||'')));
   if(!safe){r.lastUnsafeSequence=commandSequence;r.hostSafe=false;}
  }
@@ -191,6 +196,15 @@ addCommandHook=Base.prototype.addCommand;packetHook=Base.prototype.handlePacket;
 const methods=['query','execute','prepare','unprepare','changeUser','beginTransaction','commit','rollback','ping','reset','close','destroy','end','pause','resume','connect','createBinlogStream','registerSlave','binlogDump'];
 for(const name of methods)if(originals[name])replace(name,function(this:any,...args:any[]){const r=records.get(this);if(r?.phase==='Quarantined'&&name==='end'&&r.ownerEnding){r.ownerEnding=false;return privileged(r,()=>originals[name].apply(this,args));}gate(r);return originals[name].apply(this,args);});
 }
+/** Raw commands are independent. A new SDK acquisition still requires the
+ * original scope, so commands which can change it retire that proof. */
+function preservesRawScope(command:string,sql:string|null):boolean{
+ if(['Ping','Prepare','CloseStatement','Quit'].includes(command))return true;
+ if((command!=='Query'&&command!=='Execute')||!sql||!/^\s*SELECT\b/i.test(sql)
+  || /(?<!@)@(?!@)|`|\/\*|--|#|\bINTO\b/i.test(sql))return false;
+ const provenReadFunctions=new Set(['CAST','COUNT','CURRENT_ROLE','CURRENT_USER','DATABASE','CONNECTION_ID','MAX','MIN','VERSION']);
+ return [...sql.matchAll(/\b([a-z_][a-z0-9_.$]*)\s*\(/gi)].every(match=>provenReadFunctions.has(match[1].toUpperCase()));
+}
 function unwrap(value:any):any{
  if(!value||types.isProxy(value))throw unclean('Unverifiable native object');
  let c=value;
@@ -213,6 +227,35 @@ function inspectShape(c:any){
  if(c.addCommand!==addCommandHook||c.handlePacket!==packetHook)throw unclean('UNVERIFIED: native command admission hooks were replaced');
  const config=c.config;if(types.isProxy(config))throw unclean('UNVERIFIED: native config proxy');
  const descriptors=Object.getOwnPropertyDescriptors(config);for(const key of Object.keys(descriptors))if(!('value'in descriptors[key]))throw unclean('UNVERIFIED: native config accessor');
+}
+function nativeSlot(record:object,name:PropertyKey):PropertyDescriptor|undefined {
+ for(let actual:object|null=record;actual;actual=Object.getPrototypeOf(actual)){
+  const slot=Object.getOwnPropertyDescriptor(actual,name);
+  if(slot)return slot;
+ }
+}
+function watchNativeDispatch(receiver:object):()=>boolean{
+ const prototype=Object.getPrototypeOf(receiver), slots=new Map<PropertyKey,PropertyDescriptor>();
+ for(let part:object|null=receiver;part&&part!==Object.prototype;part=Object.getPrototypeOf(part)){
+  for(const name of Reflect.ownKeys(part)){
+   if(slots.has(name))continue;
+   const slot=nativeSlot(receiver,name);
+   if(slot&&(!('value'in slot)||typeof slot.value==='function'))slots.set(name,slot);
+  }
+ }
+ return ()=>Object.getPrototypeOf(receiver)===prototype&&[...slots].every(([name,expected])=>{
+  const current=nativeSlot(receiver,name);
+  return current&&current.get===expected.get&&current.set===expected.set&&current.value===expected.value
+   && current.enumerable===expected.enumerable&&current.configurable===expected.configurable&&current.writable===expected.writable;
+ });
+}
+function ownProfile(receiver:object):()=>boolean{
+ const expected=Object.getOwnPropertyDescriptors(receiver),keys=Reflect.ownKeys(expected);
+ return ()=>Reflect.ownKeys(receiver).length===keys.length&&keys.every(key=>{
+  const actual=Object.getOwnPropertyDescriptor(receiver,key);
+  const known=Reflect.get(expected,key) as PropertyDescriptor;
+  return actual&&actual.value===known.value&&actual.get===known.get&&actual.set===known.set;
+ });
 }
 function fieldGuards(r:GateState){
  r.fields??=new Map();
@@ -365,6 +408,7 @@ export async function claim(value:unknown,ownership:Ownership='borrowed',options
  loadPinnedDriver();
  if(ownership!=='borrowed'&&ownership!=='owned')throw unclean('Invalid internal ownership');
  const c=unwrap(value),r=records.get(c);
+ if(r?.rawOwned)throw inUse();
  const bootstrap=options.bootstrap&&bootstraps.get(options.bootstrap);
  if(options.bootstrap&&(!bootstrap||bootstrap.native!==c||bootstrap.control!==r?.control))throw unclean('Owned bootstrap has no matching native authority');
  if(!r||!r.resetProven||!r.hostSafe)throw unclean('UNVERIFIED: actual acknowledged reset baseline and subsequent clean history are unavailable; SDK does not reset an injected connection');
@@ -649,12 +693,36 @@ export async function claim(value:unknown,ownership:Ownership='borrowed',options
  }finally{stopObserving();}
 }
 /** Records the actual newly-owned native handle before the first await. */
+function createOwnedEndpoint(config:ConnectionOptions):Connection {
+ const ssl=config.ssl;
+ // Verify every owned TLS handshake against the configured host before mysql2
+ // sends credentials. The pinned driver's IP path omits its manual host check.
+ const verify=ssl&&typeof ssl==='object'&&ssl.verifyIdentity===true;
+ const native=driver.createConnection(verify?{...config,ssl:{...ssl}}:config);
+ if(!verify)return native;
+ const host=config.host??'localhost';
+ const before=Object.getOwnPropertyDescriptor(native,'startTLS');
+ Object.defineProperty(native,'startTLS',{configurable:true,value:(done:(error?:Error)=>void)=>{
+  originals.startTLS.call(native,(error?:Error)=>{
+   if(before)Object.defineProperty(native,'startTLS',before);
+   else Reflect.deleteProperty(native,'startTLS');
+   let verified=false;
+   if(!error)try{
+    const stream=nativeData(native,'stream') as TLSSocket;
+    verified=stream.encrypted&&stream.authorized&&!checkServerIdentity(host,stream.getPeerCertificate(true));
+   }catch{/* The driver certificate and any native error remain private. */}
+   done(verified?undefined:new Error('MySQL TLS endpoint identity could not be verified'));
+  });
+ }});
+ return native;
+}
+
 export function startOwned(config:ConnectionOptions,input?:MySQLControlContext){
  const initialFailure=input?.signal?.aborted?createError('OPERATION_CANCELLED','MySQL opening was cancelled before native creation'):
   input?.deadlineMs!==undefined&&input.deadlineMs<=Date.now()?createError('QUERY_TIMEOUT','MySQL opening deadline expired before native creation'):undefined;
  if(initialFailure){initialFailure.context={backend:'mysql',phase:'validate',outcome:'not-started',operationId:input!.operationId,...(input?.transactionId===undefined?{}:{transactionId:input.transactionId})};throw initialFailure;}
  loadPinnedDriver();
- const native=driver.createConnection(config),connection=native.promise();
+ const native=createOwnedEndpoint(config),connection=native.promise();
  const r=records.get(native)!;pinNativeStream(r);
  const cancellation=new AbortController(),context:MySQLControlContext=Object.freeze({...input,signal:cancellation.signal,
   operationId:input?.operationId??'mysql-owned-opening:'+randomUUID(),deadlineMs:input?.deadlineMs??Date.now()+(config.connectTimeout??10000)});
@@ -697,5 +765,87 @@ export function startOwned(config:ConnectionOptions,input?:MySQLControlContext){
  return {native,settled,cancel:()=>cancellation.abort(),close};
 }
 export async function endpoint(config:ConnectionOptions){return startOwned(config).settled;}
+
+export function openRawCandidate(config:ConnectionOptions,input:MySQLControlContext){
+ loadPinnedDriver();
+ const native=createOwnedEndpoint(config);
+ const connection=native.promise();
+ const state=records.get(native)!;
+ state.rawOwned=true;
+ const scope={valid:true};
+ const exposed=Object.getOwnPropertyDescriptor(connection,'connection')!;
+ let publicDispatch:()=>boolean,callbackDispatch:()=>boolean,connectionConfig:()=>boolean,transportDispatch:()=>boolean;
+ const connectionPrototype=Object.getPrototypeOf(native);
+ const transports=new Map<any,()=>void>();
+ const capture=()=>{
+  const stream=nativeData(native,'stream') as any;
+  if(!transports.has(stream))transports.set(stream,stream.destroy.bind(stream));
+  return stream;
+ };
+ let active=capture(),closed=false,closing:Promise<void>|undefined;
+ const ignore=()=>{};native.on('error',ignore);connection.on('error',ignore);
+ const close=():Promise<void>=>{
+  if(closing)return closing;
+  closed=true;
+  const task=(async()=>{
+   const targets=[...transports];
+   // Until the handle is published TLS negotiation can replace the stream.
+   if(!state.rawScope){capture();for(const entry of transports)if(!targets.some(([stream])=>stream===entry[0]))targets.push(entry);}
+   const results=await Promise.allSettled(targets.map(([stream,destroy])=>new Promise<void>((resolve,reject)=>{
+    if(stream.closed){resolve();return;}
+    const end=()=>{clearTimeout(timer);stream.removeListener('close',end);resolve();};
+    const timer=setTimeout(()=>{stream.removeListener('close',end);reject(unclean('Raw MySQL native close was not observed'));},1000);
+    stream.once('close',end);
+    try{destroy();}catch(error){clearTimeout(timer);stream.removeListener('close',end);reject(error);}
+   })));
+   const failures=results.filter((result):result is PromiseRejectedResult=>result.status==='rejected').map(result=>result.reason);
+   if(failures.length===1)throw failures[0];if(failures.length)throw new AggregateError(failures,'MySQL raw transports did not close');
+  })();
+  closing=task;void task.catch(()=>{if(closing===task)closing=undefined;});return task;
+ };
+ const cancel=()=>{void close().catch(()=>{});};
+ const stop=observeSqlCancellation(input.signal,cancel);
+ if(input.signal?.aborted)cancel();
+ const ready=connection.connect().then(()=>{
+  active=capture();
+  if(closed||input.signal?.aborted||input.deadlineMs!==undefined&&input.deadlineMs<=Date.now())throw createError('CONNECTION_CLOSED','MySQL raw connection was not reserved before closure');
+ });
+ void ready.catch(()=>{});
+ const clean=async()=>assertClean(await inspect(state));
+ const clearCredential=(record:object,key:string)=>{
+  const field=Object.getOwnPropertyDescriptor(record,key);
+  if(field&&'value'in field)Object.defineProperty(record,key,{...field,value:undefined,enumerable:false});
+ };
+ const finish=()=>{
+  Object.defineProperty(connection,'connection',{...exposed,enumerable:false,writable:false,configurable:false});
+  const current=native.config;
+  const security=nativeData(current,'ssl');
+  if(security&&typeof security==='object')for(const field of ['key','cert','ca','passphrase','pfx'])clearCredential(security,field);
+  for(const field of ['password','password1','password2','password3','passwordSha1'])clearCredential(current,field);
+  publicDispatch=watchNativeDispatch(connection);
+  callbackDispatch=watchNativeDispatch(native);
+  const unchangedConfig=ownProfile(current);
+  connectionConfig=()=>nativeData(native,'config')===current&&unchangedConfig();
+  const unchangedStream=watchNativeDispatch(active);
+  const socketHandle=nativeTransportHandle(active);
+  const handle=socketHandle.value;
+  const unchangedHandle=handle&&typeof handle==='object'?watchNativeDispatch(handle):undefined;
+  transportDispatch=()=>!!unchangedHandle&&unchangedStream()
+   &&nativeData(active,socketHandle.key)===socketHandle.value&&unchangedHandle();
+  state.rawScope=scope;stop();
+ };
+ return {connection,ready,clean,finish,
+  cancel:()=>{stop();return close();},
+  live:()=>{
+   if(closed||state.rawScope!==scope||!scope.valid||active.destroyed||active.closed)return false;
+   try{return nativeData(connection,'connection')===native&&Object.getPrototypeOf(connection)===PromiseConnection.prototype
+    && Object.getPrototypeOf(native)===connectionPrototype
+    && publicDispatch()&&callbackDispatch()&&connectionConfig()
+    && transportDispatch()
+    && nativeData(native,'stream')===active&&unclaimedIdle(native)
+    && state.connection.addCommand===addCommandHook&&state.connection.handlePacket===packetHook;}
+   catch{return false;}
+  }};
+}
 export const profile='mysql2-3.24.6-observed-reset-baseline';
 export function diagnostics(value:unknown){loadPinnedDriver();const r=records.get(unwrap(value));return r?{phase:r.phase,born:r.born,resetProven:r.resetProven,hostSafe:r.hostSafe,commandSequence:r.commandSequence,lastUnsafeSequence:r.lastUnsafeSequence,historyEntries:0}:null;}

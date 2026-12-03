@@ -133,7 +133,7 @@ export class RuntimeSqlOwner<TRuntime extends object> {
             if (this.#published !== owner) throw createError('CONNECTION_CLOSED', 'SQL scope belongs to a closed root generation');
         };
         const liveRaw = () => {
-            if (this.#published !== owner && owner.backend === 'postgresql') {
+            if (this.#published !== owner && (owner.backend === 'postgresql' || owner.backend === 'mysql')) {
                 throw createError('INVALID_OPERATION', 'RAW_SCOPE_UNAVAILABLE', { reason: 'RAW_SCOPE_UNAVAILABLE' });
             }
             live();

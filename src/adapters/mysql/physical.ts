@@ -3,6 +3,7 @@ import {SqlSource} from '../../core/runtime/sql-source';
 import {sqlServerTransactionProfile} from '../../core/runtime/sql-server-transaction-options';
 import {settledSqlTransaction,unusableSqlConnection,type SqlExecution,type SqlExecutionContext,type SqlDriverResult,type SqlPhysicalOperations} from '../../core/runtime/sql-port';
 import {createError} from '../../core/errors';
+import {rawMySQLSource} from './raw-peer';
 import {attachFailureContext,attachFailureEvidence,combineCleanupFailure} from '../../core/errors/cleanup';
 import {snapshotSqlBindings,type SqlBindingValue,type SqlBindingLayout} from '../../core/query/sql-bindings';
 import {MySQLResourceOwner} from './owner';
@@ -243,7 +244,7 @@ export function attachMySQLSource(owner:MySQLResourceOwner,source:SourceBinding,
  const prior=attached.get(owner);
   if(prior){if(prior.runtimeId!==runtimeId||prior.source.physicalSourceId!==source.physicalSourceId||prior.source.namespace!==source.namespace
   ||prior.source.generation!==source.generation||prior.source.codecVersion!==source.codecVersion||prior.source.proof!==source.proof)throw unresolved();return prior.scope;}
- const scope=new SqlSource(source,runtimeId,mysqlPhysical(owner),()=>{throw createError('INVALID_OPERATION','RAW_SCOPE_UNAVAILABLE',{reason:'RAW_SCOPE_UNAVAILABLE'});});
+ const scope=new SqlSource(source,runtimeId,mysqlPhysical(owner),alias=>rawMySQLSource(owner,alias));
  attached.set(owner,{source:scope.source,runtimeId,scope});return scope;
 }
 export async function attachCanonicalMySQLSource(owner:MySQLResourceOwner,receipt:CanonicalSourceReceipt,runtimeId:string):Promise<SqlSource> {

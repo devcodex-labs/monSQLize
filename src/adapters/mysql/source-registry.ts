@@ -11,6 +11,7 @@ import {assertSourceOwnership,nativeReference,type MySQLLease} from './gate-lazy
 import {commitMySQLSourceAdmissions,MySQLResourceOwner,type MySQLSourceAdmission} from './owner';
 import type {MySQLControlContext} from './execution-control';
 import {withMySQLCleanupSettlement} from './cleanup-settlement';
+import {reserveMySQLRaw} from './raw-peer';
 
 export interface MySQLIsolationNotice {readonly reason:'NATIVE_SESSION_UNCLEAN';ownerClose():Promise<void>}
 export interface MySQLRegistryHooks {readonly notifyIsolation?:(notice:MySQLIsolationNotice)=>void}
@@ -31,7 +32,7 @@ export interface MySQLDatabaseScope<Authority extends object> {
 }
 interface Declaration {name?:string;readonly source:MySQLSource}
 interface Group {readonly source:MySQLSource;readonly connection?:object;readonly aliases:Declaration[]}
-interface Resource {readonly owner:MySQLResourceOwner;readonly admission?:MySQLSourceAdmission;lease?:MySQLLease;source?:SqlSourcePort;sourceClose?:Promise<void>;terminal?:boolean;notice?:MySQLIsolationNotice;notified?:boolean}
+interface Resource {readonly owner:MySQLResourceOwner;readonly admission?:MySQLSourceAdmission;lease?:MySQLLease;source?:SqlSourcePort;sourceClose?:Promise<void>;raw?:ReturnType<typeof reserveMySQLRaw>;terminal?:boolean;notice?:MySQLIsolationNotice;notified?:boolean}
 type Phase='Idle'|'Opening'|'Prepared'|'Published'|'Closing'|'Closed'|'Failed';
 
 function endpointOptions(source:MySQLSource,remaining:number):ConnectionOptions {
@@ -123,6 +124,10 @@ export class MySQLSourceRegistry<Authority extends object> {
             this.retainSource(record,prepared.source);this.control();
             const probe:SqlExecutionContext=Object.freeze({...this.context(),source:prepared.source.source,leaseId:prepared.source.leaseId,runtimeId:this.runtimeId,scopeGeneration:this.generation,policyFingerprint:'mysql-admission',projectionFingerprint:'metadata',readOnly:true});
             const validation=await prepared.source.acquire(probe);await validation.release();this.control();
+            if(group.source.endpoint&&!this.#config.readonly&&(this.#config.maxConnections??10)>1){
+                record.raw=reserveMySQLRaw(owner,lease,endpointOptions(group.source,this.admissionDeadline-Date.now()),aliases,probe);
+                await record.raw.settled;this.control();
+            }
             for(const database of aliases){
                 const definitions=Object.entries(this.#config.mappings??{}).filter(([key])=>JSON.parse(key)[0]===database);
                 // This is a logical mapping label, never a proof of physical sharing.
@@ -162,11 +167,16 @@ export class MySQLSourceRegistry<Authority extends object> {
     }
     private async closeResource(record:Resource,context:MySQLControlContext):Promise<void> {
         if(record.terminal)return;const failures:unknown[]=[];
+        if(record.raw)try{await this.closeRaw(record);}catch(error){failures.push(error);}
         if(record.source)try{await this.closeSource(record);}catch(error){failures.push(error);}
         try{await record.owner.close(failures.length?'quarantine':'clean',context);}catch(error){failures.push(error);}
         if(record.owner.state==='Quarantined'&&this.callerOwned(record))failures.push(this.isolation(record));
-        if(record.owner.state==='Closed'||record.owner.state==='Returned')record.terminal=true;
+        if(!record.raw&&(record.owner.state==='Closed'||record.owner.state==='Returned'))record.terminal=true;
         aggregate(failures,'MySQL source cleanup failed');
+    }
+    private async closeRaw(record:Resource):Promise<void> {
+        const raw=record.raw;
+        if(raw){await raw.close();record.raw=undefined;}
     }
     private cleanup():Promise<void> {
         if(!this.#resources.length)return Promise.resolve();
@@ -175,7 +185,11 @@ export class MySQLSourceRegistry<Authority extends object> {
         const settle=async(work:readonly Promise<unknown>[])=>{const results=await Promise.allSettled(work);aggregate(results.filter((value):value is PromiseRejectedResult=>value.status==='rejected').map(value=>value.reason),'MySQL all-source cleanup failed');};
         const completed=settle(attempts);let timer:ReturnType<typeof setTimeout>|undefined;
         const expired=new Promise<never>((_,reject)=>{timer=setTimeout(()=>{
-            const forced=this.#resources.filter(record=>!record.terminal).map(async record=>{await record.owner.close('quarantine');if(record.owner.state==='Quarantined'&&this.callerOwned(record))throw this.isolation(record);record.terminal=record.owner.state==='Closed'||record.owner.state==='Returned';});
+            const forced=this.#resources.filter(record=>!record.terminal).flatMap(record=>[this.closeRaw(record), (async()=>{
+                await record.owner.close('quarantine');
+                if(record.owner.state==='Quarantined'&&this.callerOwned(record))throw this.isolation(record);
+                record.terminal=!record.raw&&(record.owner.state==='Closed'||record.owner.state==='Returned');
+            })()]);
             const terminal=settle([...attempts,...forced]),failure=createError('QUERY_TIMEOUT','MySQL all-source cleanup allowance expired');
             reject(withMySQLCleanupSettlement(failure,terminal));
         },Math.max(0,deadline-Date.now()));});

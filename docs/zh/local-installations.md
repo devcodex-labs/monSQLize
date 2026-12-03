@@ -14,6 +14,10 @@ MySQL 开发候选的必要保护路径允许采用配套服务端原生组件�
 
 开发中的配套组件已纳入 `packages/mysql-guard`，提供离线构建和管理员显式安装脚本。当前有限资格只覆盖一个精确的 Windows x64 MySQL 8.4.13 官方构建及固定元数据表 `__msq_scope_catalog`、`__msq_row_counters`，不代表完整适配器或通用 SQL 保护已完成。包内 README 记录精确输入散列、ABI 推导、调用协议、升级与恢复条件。`connect()` 和业务 CRUD 不会安装组件、加载服务端代码、授权或替换服务器。已证无业务写及无未审间接副作用的只读路径可独立验证；任意 SELECT、VIEW 或 routine 不因此自动获准。业务方法和 `type` 配置选择保持统一。
 
+### MySQL raw 访问
+
+符合条件的 SDK 自有可写来源会先预留一条独立 MySQL 连接，供 `db.raw()` 和 `collection.raw()` 同步取得。两个入口都会核对已配置的 raw 规则，因为表授权会影响已连接的账号，definer 对象也可能访问其他 schema。显式允许 raw 的规则按原有写路径策略判断。 [MySQL 权限变更](https://dev.mysql.com/doc/refman/8.4/en/privilege-changes.html)
+
 ## 显式准备与新业务进程
 
 管理入口是 `monsqlize/administration`，同时支持 `require` 和 `import`，导出 `installLocalPostgreSQL`、`resumeLocalPostgreSQL`、`bootstrapLocalInstallations`。

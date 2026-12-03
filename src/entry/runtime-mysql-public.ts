@@ -299,15 +299,19 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
             this.live();
             throw this.validation(createError('SQL_POLICY_UNRESOLVED', 'MySQL public SQL policy and compilation are pending'));
         };
+        const acquireRaw = (operation: 'db.raw' | 'collection.raw') => {
+            this.live();
+            // Existing MySQL sessions can gain table grants between requests.
+            // Both accessors expose a native connection with potentially server-wide reach.
+            assertDbLevelWritePathAllowed({ policy: this.#policy, dbName: database, category: 'raw',
+                operation, logger: this.hooks?.logger, matchesNamespace: () => true });
+            if (scope.readonly) throw createError('INVALID_OPERATION', 'MySQL source has no verified readonly raw connection', { reason: 'READ_ONLY_SOURCE' });
+            return scope.source.raw(database);
+        };
         return Object.freeze({
             name: database, sql: pending, prepare: pending,
             scopedMethods: (assertCurrent: () => void) => mysqlPendingDatabase(operation => this.pending(operation, assertCurrent)),
-            raw: () => {
-                this.live();
-                assertDbLevelWritePathAllowed({ policy: this.#policy, dbName: database, category: 'raw',
-                    operation: 'db.raw', logger: this.hooks?.logger });
-                return scope.source.raw(database);
-            },
+            raw: () => acquireRaw('db.raw'),
             collection: (collection: string) => {
                 this.live();
                 if (typeof collection !== 'string' || !collection.trim() || collection.includes('\0')) {
@@ -316,11 +320,7 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
                 return Object.freeze({
                     scopedMethods: (assertCurrent: () => void) => mysqlPendingCollection(operation => this.pending(operation, assertCurrent)),
                     getNamespace: () => { this.live(); return this.namespace(database, collection); },
-                    raw: () => {
-                        this.live();
-                        this.assertPolicy(database, collection, 'raw', 'collection.raw');
-                        return scope.source.raw(database);
-                    },
+                    raw: () => acquireRaw('collection.raw'),
                     insertOne: async (document: Record<string, unknown>, input?: InsertOneSimplifiedOptions) => {
                         try {
                             this.live();

@@ -14,6 +14,10 @@ Necessary protected paths in the MySQL development candidate may use a companion
 
 The development companion in `packages/mysql-guard` now has an offline build and explicit administrator installation script. Its finite qualification covers one exact Windows x64 MySQL 8.4.13 publisher build and the fixed metadata tables `__msq_scope_catalog` and `__msq_row_counters`; it does not establish complete adapter or general SQL protection. The package README records exact input hashes, ABI derivation, calling protocol, upgrade and recovery conditions. `connect()` and business CRUD never install components, load server code, grant privileges or replace the server. Read paths independently proved to have no business writes or unreviewed indirect effects can be qualified separately; arbitrary SELECT statements, views or routines are not automatically admitted. Business methods and adapter selection through `type` remain unified.
 
+### MySQL raw access
+
+An eligible writable, SDK-owned source reserves a separate MySQL connection before publishing the synchronous `db.raw()` and `collection.raw()` accessors. Both accessors enforce every configured raw rule because table grants can change for an already connected account, and definer objects can reach other schemas. An explicit raw allow rule is evaluated under the existing write path policy. [MySQL privilege changes](https://dev.mysql.com/doc/refman/8.4/en/privilege-changes.html)
+
 ## Explicit setup and a fresh business process
 
 The administrative entry is `monsqlize/administration`, available through both `require` and `import`. It exports `installLocalPostgreSQL`, `resumeLocalPostgreSQL` and `bootstrapLocalInstallations`.

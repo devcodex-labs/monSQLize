@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { createHash, randomUUID } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { dirname, join } = require('node:path');
+const { inspect } = require('node:util');
 const { test, before, after } = require('node:test');
 const mysql = require('mysql2/promise');
 const { runPublicBusiness } = require('../../contracts/public-business.cjs');
@@ -57,6 +58,7 @@ async function fixture(t, format, options = {}) {
     const alias = options.alias ?? 'app';
     const mappings = options.mappings ?? {};
     const generation = randomUUID();
+    const password = options.password ?? '';
     const runtimes = [];
     const natives = [];
     let madeDatabase = false;
@@ -72,7 +74,7 @@ async function fixture(t, format, options = {}) {
     });
     await oracle.query('CREATE DATABASE ' + quote(database));
     madeDatabase = true;
-    await oracle.query('CREATE USER ' + account + " IDENTIFIED BY ''");
+    await oracle.query('CREATE USER ' + account + ' IDENTIFIED BY ?', [password]);
     madeUser = true;
     const privileges = options.readonlyPrivileges ? 'SELECT' : 'SELECT, INSERT, UPDATE';
     if (!options.tableOnlyPrivileges) await oracle.query('GRANT ' + privileges + ' ON ' + quote(database) + '.* TO ' + account);
@@ -94,7 +96,7 @@ async function fixture(t, format, options = {}) {
     const load = async selected => selected === 'cjs' ? require('../../../dist/cjs/index.cjs')
         : (await import('../../../dist/esm/index.mjs')).default;
     const Constructor = await load(format);
-    const endpoint = { ...input.endpoint, database, user, tls: { mode: 'disable' } };
+    const endpoint = { ...input.endpoint, database, user, password, tls: { mode: 'disable' } };
     const sdkOptions = (extra = {}) => ({ type: 'mysql', database: alias, maxTimeMS: 10000,
         config: { source: { endpoint }, mappings, connectTimeoutMS: 15000, ...extra } });
     return {
@@ -156,6 +158,222 @@ async function fixture(t, format, options = {}) {
 }
 
 for (const format of formats) {
+    test(format + ' MySQL raw uses a separate native session and supplies its live scope', async t => {
+        const password = randomUUID();
+        const f = await fixture(t, format, { password });
+        await oracle.query('CREATE TABLE ' + quote(f.database) + '.raw_receipt(id INT PRIMARY KEY) ENGINE=InnoDB');
+        const root = f.root();
+        const db = (await root.connect()).db();
+        const raw = db.raw();
+        assert(raw instanceof mysql.PromiseConnection);
+        assert.equal(db.collection('items').raw(), raw);
+        assert.equal(Object.getOwnPropertyDescriptor(raw, 'connection').enumerable, false);
+        assert.equal(Reflect.set(raw, 'connection', oracle.connection), false);
+        assert.equal([JSON.stringify(raw), JSON.stringify(raw.connection.config), inspect(raw),
+            inspect(raw, { showHidden: true, depth: 5 }), inspect(raw.config, { showHidden: true, depth: 8 })]
+            .some(text => text.includes(password)), false);
+        const [[identity]] = await raw.execute('SELECT @@server_uuid AS uuid,DATABASE() AS db,CONNECTION_ID() AS id');
+        assert.deepEqual([identity.uuid, identity.db], [input.serverUUID, f.database]);
+        assert.equal(db.raw(), raw);
+        const tx = await root.startSession();
+        try {
+            await tx.start();
+            const items = db.collection('items');
+            await items.insertOne({ _id: 'raw-separate', value: 'pending' }, { session: tx.session });
+            const [[native]] = await raw.query('SELECT COUNT(*) AS n FROM items');
+            assert.equal(Number(native.n), 0);
+            await raw.execute('INSERT INTO raw_receipt VALUES (?)', [1]);
+            assert.deepEqual((await oracle.query('SELECT id FROM ' + quote(f.database) + '.raw_receipt'))[0], [{ id: 1 }]);
+            const [[locks]] = await oracle.query("SELECT COUNT(*) AS n FROM performance_schema.metadata_locks WHERE LOCK_TYPE='EXCLUSIVE' AND OBJECT_TYPE='USER LEVEL LOCK' AND OBJECT_NAME LIKE 'msq_raw_%'");
+            assert.equal(Number(locks.n), 0);
+            await raw.end();
+            assert.throws(() => db.raw(), { code: 'INVALID_OPERATION', details: { reason: 'RAW_SCOPE_UNAVAILABLE' } });
+            assert.deepEqual(await items.findOne({ _id: 'raw-separate' }, { session: tx.session }), { _id: 'raw-separate', value: 'pending' });
+            await tx.abort();
+        } finally { await tx.end(); }
+        assert.deepEqual(await f.rows(), []);
+        assert.deepEqual((await oracle.query('SELECT id FROM ' + quote(f.database) + '.raw_receipt'))[0], [{ id: 1 }]);
+
+        const other = f.root();
+        const second = (await other.connect()).db();
+        const reserved = second.raw();
+        await reserved.query('USE performance_schema');
+        assert.throws(() => second.raw(), { code: 'INVALID_OPERATION', details: { reason: 'RAW_SCOPE_UNAVAILABLE' } });
+        assert.equal((await reserved.query('SELECT DATABASE() AS db'))[0][0].db, 'performance_schema');
+        assert.deepEqual(await second.collection('items').findOne({ _id: 'raw-separate' }), null);
+        const [[rawIdentity]] = await reserved.query('SELECT CONNECTION_ID() AS id');
+        await reserved.beginTransaction();
+        await other.close();
+        assert.throws(() => second.raw(), { code: 'INVALID_OPERATION', details: { reason: 'RAW_SCOPE_UNAVAILABLE' } });
+        for (let attempt = 0; ; attempt++) {
+            const [[present]] = await oracle.query('SELECT COUNT(*) AS n FROM performance_schema.threads WHERE PROCESSLIST_ID=?', [rawIdentity.id]);
+            if (Number(present.n) === 0) break;
+            assert(attempt < 100, 'Runtime close did not release the raw native session');
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        await assert.rejects(reserved.query('SELECT 1'));
+    });
+
+    test(format + ' MySQL raw policy covers aliases, definer views and grants that change on a live connection', async t => {
+        const f = await fixture(t, format, { alias: 'app:west' });
+        const other = await fixture(t, format, { alias: 'other', tableOnlyPrivileges: true });
+        const account = target => "'" + target.endpoint.user + "'@'127.0.0.1'";
+        const tables = async target => {
+            for (const table of ['items', '__msq_scope_catalog', '__msq_row_counters']) {
+                await oracle.query('GRANT SELECT, INSERT, UPDATE ON ' + quote(target.database) + '.' + quote(table) + ' TO ' + account(target));
+            }
+        };
+        await tables(other);
+        const root = f.root({ databases: { sibling: { source: { endpoint: f.endpoint } },
+            other: { source: { endpoint: other.endpoint } } } }, { writePathPolicy: { namespaces: {
+            'app:west.protected': 'model-only',
+        } } });
+        const access = await root.connect();
+        for (const name of ['app:west', 'sibling']) {
+            const db = access.db(name);
+            assert.throws(() => db.raw(), /writePathPolicy blocked/);
+            assert.throws(() => db.collection('ordinary').raw(), /writePathPolicy blocked/);
+        }
+        assert.throws(() => access.db('other').raw(), /writePathPolicy blocked/);
+        assert.throws(() => access.db('other').collection('ordinary').raw(), /writePathPolicy blocked/);
+        await root.close();
+        await oracle.query('CREATE TABLE ' + quote(f.database) + '.' + quote('other.protected') + '(id INT PRIMARY KEY) ENGINE=InnoDB');
+        const dottedRoot = f.root({ databases: { other: { source: { endpoint: other.endpoint } } } }, { writePathPolicy: {
+            namespaces: { 'other.protected': 'model-only' },
+        } });
+        const dotted = (await dottedRoot.connect()).db();
+        assert.throws(() => dotted.raw(), /writePathPolicy blocked/);
+        assert.throws(() => dotted.collection('items').raw(), /writePathPolicy blocked/);
+        await dottedRoot.close();
+
+        const oneTable = await fixture(t, format, { tableOnlyPrivileges: true });
+        await tables(oneTable);
+        const addOther = source => ({ databases: { other: { source: { endpoint: source.endpoint } } } });
+        const policy = { writePathPolicy: { namespaces: { 'other.protected': 'model-only' } } };
+        const isolated = oneTable.root(addOther(other), policy);
+        const limitedByPolicy = (await isolated.connect()).db();
+        assert.throws(() => limitedByPolicy.raw(), /writePathPolicy blocked/);
+        assert.throws(() => limitedByPolicy.collection('items').raw(), /writePathPolicy blocked/);
+        await isolated.close();
+        const allowed = oneTable.root(addOther(other), { writePathPolicy: { namespaces: {
+            'other.protected': { mode: 'model-only', raw: 'allow' },
+        } } });
+        const operational = (await allowed.connect()).db().collection('items').raw();
+        assert.equal((await operational.query('SELECT DATABASE() AS db'))[0][0].db, oneTable.database);
+        await allowed.close();
+        await oracle.query('CREATE TABLE ' + quote(other.database) + '.protected(id INT PRIMARY KEY) ENGINE=InnoDB');
+        await oracle.query('INSERT INTO ' + quote(other.database) + '.protected VALUES (17)');
+        await oracle.query('CREATE SQL SECURITY DEFINER VIEW ' + quote(oneTable.database)
+            + '.visible_effect AS SELECT id FROM ' + quote(other.database) + '.protected');
+        await oracle.query('GRANT SELECT ON ' + quote(oneTable.database) + '.visible_effect TO ' + account(oneTable));
+        const liveChange = oneTable.root(addOther(other), policy);
+        const stillConnected = (await liveChange.connect()).db();
+        const native = await oneTable.native();
+        const [[oldIdentity]] = await native.query('SELECT CONNECTION_ID() AS id');
+        const target = 'SELECT id FROM ' + quote(other.database) + '.protected';
+        await assert.rejects(native.query(target), { code: 'ER_TABLEACCESS_DENIED_ERROR' });
+        assert.equal(Number((await native.query('SELECT id FROM visible_effect'))[0][0].id), 17);
+        await oracle.query('GRANT SELECT ON ' + quote(other.database) + '.protected TO ' + account(oneTable));
+        const [[newIdentity]] = await native.query('SELECT CONNECTION_ID() AS id');
+        assert.equal(newIdentity.id, oldIdentity.id);
+        assert.equal(Number((await native.query(target))[0][0].id), 17);
+        const observed = [() => stillConnected.raw(), () => stillConnected.collection('items').raw()].map(acquire => {
+            try { return acquire() ? 'returned-handle' : 'missing-handle'; }
+            catch (error) { return error.code + '/' + error.details?.[0]?.reason; }
+        });
+        assert.deepEqual(observed, ['INVALID_OPERATION/WRITE_PATH_POLICY', 'INVALID_OPERATION/WRITE_PATH_POLICY']);
+        await liveChange.close();
+        const wider = oneTable.root(addOther(other), policy);
+        const limited = (await wider.connect()).db();
+        assert.throws(() => limited.raw(), /writePathPolicy blocked/);
+        await wider.close();
+    });
+
+    test(format + ' MySQL raw retires mutated and active reservations without moving the business lease', async t => {
+        const f = await fixture(t, format);
+        const open = async () => {
+            const root = f.root();
+            return { root, db: (await root.connect()).db() };
+        };
+        const unavailable = { code: 'INVALID_OPERATION', details: { reason: 'RAW_SCOPE_UNAVAILABLE' } };
+        const a = await open();
+        const raw = a.db.raw();
+        const lock = 'test_raw_' + randomUUID();
+        assert.equal(Number((await raw.execute('SELECT GET_LOCK(?,0) AS acquired', [lock]))[0][0].acquired), 1);
+        assert.throws(() => a.db.raw(), unavailable);
+        assert.equal(Number((await raw.execute('SELECT RELEASE_LOCK(?) AS released', [lock]))[0][0].released), 1);
+        await a.root.close();
+        const b = await open();
+        const transactional = b.db.raw();
+        await transactional.beginTransaction();
+        assert.throws(() => b.db.raw(), unavailable);
+        await transactional.rollback();
+        await b.root.close();
+        const c = await open();
+        Object.defineProperty(c.db.raw(), 'query', { value: oracle.query, configurable: true });
+        assert.throws(() => c.db.raw(), unavailable);
+        await c.root.close();
+        const d = await open();
+        const original = d.db.raw();
+        Object.defineProperty(original.connection, 'query', { value: oracle.connection.query, configurable: true });
+        assert.throws(() => d.db.raw(), unavailable);
+        await d.root.close();
+        for (const change of [
+            raw => { raw.connection.format = () => 'SELECT 2 AS value'; },
+            raw => { raw.config.queryFormat = () => 'SELECT 2 AS value'; },
+            raw => { raw.connection.writePacket = oracle.connection.writePacket.bind(oracle.connection); },
+            raw => { raw.connection.stream._write = oracle.connection.stream._write.bind(oracle.connection.stream); },
+            raw => { raw.connection.stream._writev = oracle.connection.stream._writev.bind(oracle.connection.stream); },
+            raw => { raw.connection.stream._handle.writeBuffer = oracle.connection.stream._handle.writeBuffer.bind(oracle.connection.stream._handle); },
+        ]) {
+            const altered = await open();
+            change(altered.db.raw());
+            assert.throws(() => altered.db.raw(), unavailable);
+            assert.throws(() => altered.db.collection('items').raw(), unavailable);
+            await altered.root.close();
+        }
+        const e = await open();
+        const ownedRaw = e.db.raw();
+        await ownedRaw.reset();
+        for (const ownership of ['borrowed', 'owned']) {
+            const claimant = f.root({ source: { connection: ownedRaw, ownership } });
+            await assert.rejects(claimant.connect(), { code: 'CONNECTION_FAILED' });
+            await claimant.close();
+            assert.equal(Number((await ownedRaw.query('SELECT 1 AS result'))[0][0].result), 1);
+        }
+        await e.root.close();
+        const f2 = await open();
+        const withVariable = f2.db.raw();
+        await withVariable.query('SELECT 1 INTO @raw_marker');
+        assert.equal(Number((await withVariable.query('SELECT @raw_marker AS value'))[0][0].value), 1);
+        assert.throws(() => f2.db.raw(), unavailable);
+        await f2.root.close();
+        const single = f.root({ maxConnections: 1 });
+        const singleDb = (await single.connect()).db();
+        assert.throws(() => singleDb.raw(), unavailable);
+        const [[sessions]] = await oracle.query('SELECT COUNT(*) AS n FROM performance_schema.threads WHERE PROCESSLIST_USER=?', [f.endpoint.user]);
+        assert.equal(Number(sessions.n), 1);
+        await single.close();
+    });
+
+    test(format + ' MySQL raw refuses an injected, readonly or policy-denied scope', async t => {
+        const f = await fixture(t, format);
+        const native = await f.native();
+        const borrowed = f.root({ source: { connection: native } });
+        const borrowedAccess = (await borrowed.connect()).db();
+        assert.throws(() => borrowedAccess.raw(), { code: 'INVALID_OPERATION', details: { reason: 'RAW_SCOPE_UNAVAILABLE' } });
+        await borrowed.close();
+        assert.equal((await native.query('SELECT DATABASE() AS db'))[0][0].db, f.database);
+        const ro = (await f.root({ readonly: true }).connect()).db();
+        assert.throws(() => ro.raw(), { code: 'INVALID_OPERATION', details: { reason: 'READ_ONLY_SOURCE' } });
+        const policy = f.root({}, { writePathPolicy: { default: 'model-only' } });
+        const limited = (await policy.connect()).db();
+        const denied = error => error.code === 'INVALID_OPERATION'
+            && [error.details].flat().some(detail => detail?.reason === 'WRITE_PATH_POLICY');
+        assert.throws(() => limited.raw(), denied);
+        assert.throws(() => limited.collection('items').raw(), denied);
+    });
+
     test(format + ' existing InnoDB table proves identity, bound native values and same-lease settlement', async t => {
         const f = await fixture(t, format, { empty: true }), table = quote(f.database) + '.catalog_items';
         const tenant = quote('$tenant');
@@ -536,12 +754,13 @@ for (const format of formats) {
             const root = f.root({ mappings: { '["app","items"]': mapping } });
             const items = (await root.connect()).collection('items'), tx = await root.startSession();
             try {
+                await tx.start();
                 const [profile] = await oracle.query(`SELECT v.VARIABLE_NAME AS name,v.VARIABLE_VALUE AS value
                     FROM performance_schema.variables_by_thread v JOIN performance_schema.threads th ON th.THREAD_ID=v.THREAD_ID
+                    JOIN performance_schema.events_transactions_current tx ON tx.THREAD_ID=th.THREAD_ID AND tx.STATE='ACTIVE'
                     WHERE th.PROCESSLIST_USER=? AND v.VARIABLE_NAME IN ('auto_increment_increment','auto_increment_offset')
                     ORDER BY v.VARIABLE_NAME`, [f.endpoint.user]);
                 assert.deepEqual(profile, [{ name: 'auto_increment_increment', value: '4' }, { name: 'auto_increment_offset', value: '3' }]);
-                await tx.start();
                 await assert.rejects(items.insertOne({ _id: 9 }, { session: tx.session }), error => error.code === 'INVALID_OPERATION'
                     && error.details.reason === 'ATOMICITY_UNAVAILABLE' && error.context.phase === 'validate' && error.context.outcome === 'not-started');
                 assert.equal(await insertStatements('allocator_step'), 0n);
