@@ -64,6 +64,17 @@ not-null constraint validity, the effective role's insert privilege and the
 server/client UTF-8 check. It can also check document-directory ownership by
 physical name and OID. It keeps the marker schema introduced by `metadata-2`.
 
+The `metadata-5` build reports bounded column-default metadata for a locked
+ordinary table. The SDK lets PostgreSQL apply a built-in constant when the
+active mapping can represent it. Unsupported expressions and nonfinite numeric
+values require explicit input. Keep explicit values with `metadata-4`.
+
+Upgrade the SDK while `metadata-4` is still loaded. Drain old backends before
+replacing the native library with `metadata-5`. Enable omission after the new
+guard is loaded. For rollback, restore explicit values in callers, drain the
+backends, and reinstall the `metadata-4` library before downgrading the SDK.
+The marker definitions are unchanged.
+
 No production readiness or complete four-backend acceptance is claimed here.
 User documentation in both languages is pending the adapter integration and
 actual public-root acceptance; this development README is not a support matrix.

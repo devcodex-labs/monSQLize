@@ -41,7 +41,7 @@ async function fixture(t,{preload=true,grant=true}={}){
  if(preload)await admin.query('ALTER ROLE '+q(role)+" SET session_preload_libraries='monsqlize_guard'");
  await client.connect();connected=true;
  const oid=(await admin.query('SELECT oid::text FROM pg_catalog.pg_namespace WHERE nspname=$1',[schema])).rows[0].oid;
- const request=(opcode,extra={})=>({protocol:'monsqlize-pg-guard/1',opcode,nonce:randomUUID(),schema,schemaOid:oid,access:'read',table:null,key:null,maxRows:'100000',maxBytes:'67108864',build:'metadata-4',...extra});
+ const request=(opcode,extra={})=>({protocol:'monsqlize-pg-guard/1',opcode,nonce:randomUUID(),schema,schemaOid:oid,access:'read',table:null,key:null,maxRows:'100000',maxBytes:'67108864',build:process.env.MONSQLIZE_TEST_PG_GUARD_BUILD??'metadata-5',...extra});
  const rpc=async(opcode,extra={})=>{
   const input=request(opcode,extra);
   const row=(await client.query("WITH request AS MATERIALIZED (SELECT pg_catalog.set_config('monsqlize_guard.request',$1,true) AS value) SELECT pg_catalog.current_setting('monsqlize_guard.reply') AS reply FROM request WHERE request.value IS NOT NULL",[JSON.stringify(input)])).rows[0];
@@ -52,7 +52,7 @@ async function fixture(t,{preload=true,grant=true}={}){
 test('native guard reports authentic backend and preserves an unassigned read-only XID',async t=>{
  const f=await fixture(t);await f.client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
  assert.equal((await f.client.query('SELECT pg_catalog.pg_current_xact_id_if_assigned() AS xid')).rows[0].xid,null);
- const status=await f.rpc('status');assert.equal(status.module.version,'0.1.0-pg180007');assert.equal(status.scope.backendPid,f.client.processID);
+ const status=await f.rpc('status');assert.equal(status.module.version,process.env.MONSQLIZE_TEST_PG_GUARD_BUILD==='metadata-4'?'0.1.0-pg180007':'0.1.1-pg180007');assert.equal(status.scope.backendPid,f.client.processID);
  assert.equal((await f.client.query('SELECT pg_catalog.pg_current_xact_id_if_assigned() AS xid')).rows[0].xid,null);
  assert.ok((await f.client.query('SELECT * FROM pg_catalog.pg_get_loaded_modules()')).rows.some(row=>row.module_name==='monsqlize_guard'&&row.version===status.module.version));
 });
@@ -78,6 +78,25 @@ test('native guard current metadata retains the business RR snapshot and lock un
  await admin.query("SET lock_timeout='0'");
  await f.client.query('ROLLBACK');await admin.query('ALTER TABLE '+table+' DISABLE ROW LEVEL SECURITY');
  assert.equal((await admin.query('SELECT value FROM '+anchor)).rows[0].value,2);
+});
+test('native ordinary defaults account parser allocations and leave oversized values unqualified',async t=>{
+ const f=await fixture(t),table=q(f.schema)+'.literals';
+ const fields=Array.from({length:8},(_,index)=>'v'+index+' int NOT NULL DEFAULT 5').join(',');
+ await f.client.query(`CREATE TABLE ${table} (id int PRIMARY KEY,${fields}, oversized text DEFAULT '${'x'.repeat(16000)}')`);
+ await f.client.query('BEGIN');
+ try{
+  const qualified=await f.rpc('table-metadata',{table:'literals'});
+  const details=JSON.parse(qualified.rows[0][8]);
+  if(qualified.module.build==='metadata-4'){assert.equal(details.defaults,undefined);return;}
+  assert.equal(details.defaults.filter(row=>row[2]==='t').length,8);
+  const large=details.defaults.find(row=>row[0]==='10');
+  assert.equal(large[2],'f');assert.equal(large[4],null);
+  await f.client.query('SAVEPOINT operation');
+  await assert.rejects(f.rpc('table-metadata',{table:'literals',maxBytes:'32000'}),{code:'54000'});
+  await f.client.query('ROLLBACK TO SAVEPOINT operation');
+  await f.client.query('INSERT INTO '+table+'(id) VALUES(1)');
+  assert.equal((await f.client.query('SELECT v0,length(oversized) AS bytes FROM '+table)).rows[0].bytes,16000);
+ }finally{await f.client.query('ROLLBACK');}
 });
 test('native catalog reads certify current storage before application planning and preserve exact values',async t=>{
  const f=await fixture(t),table=q(f.schema)+'."__msq_catalog"';

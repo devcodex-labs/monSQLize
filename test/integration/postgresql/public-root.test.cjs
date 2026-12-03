@@ -144,6 +144,93 @@ for (const format of ['cjs', 'esm']) {
         assert.equal((await native.query('SELECT 41::int AS n')).rows[0].n, 41);
     });
 
+    test(format + ' PostgreSQL mapped omission reaches only the current native literal default', async t => {
+        const f = await fixture(t, format), table = f.schema + '.literal_defaults';
+        await oracle.query(`CREATE TABLE ${table} (id integer PRIMARY KEY,
+            amount bigint NOT NULL DEFAULT 9007199254741010, enabled boolean NOT NULL DEFAULT true,
+            label text DEFAULT 'native', payload bytea DEFAULT '\\x00ff')`);
+        await oracle.query(`GRANT SELECT,INSERT ON ${table} TO ${role}`);
+        const mapping = { mode: 'table', table: 'literal_defaults', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] },
+            fields: { amount: { column: 'amount', type: 'bigint' }, enabled: { column: 'enabled', type: 'boolean' },
+                label: { column: 'label', type: 'string' }, payload: { column: 'payload', type: 'binary' } } };
+        const settings = { mappings: { '["shop","items"]': mapping } };
+        const root = f.root(settings), items = (await root.connect()).collection('items');
+        if (process.env.MONSQLIZE_TEST_PG_GUARD_BUILD === 'metadata-4') {
+            await assert.rejects(items.insertOne({ _id: 1 }), { code: 'VALUE_ENCODE_FAILED' });
+            assert.deepEqual((await oracle.query(`SELECT id FROM ${table}`)).rows, []);
+            assert.deepEqual(await items.insertOne({ _id: 2, amount: 3n, enabled: true, label: null, payload: null }),
+                { acknowledged: true, insertedId: 2 });
+            return;
+        }
+        assert.deepEqual(await items.insertOne({ _id: 1 }), { acknowledged: true, insertedId: 1 });
+        assert.deepEqual(await items.findOne({ _id: 1 }), { _id: 1, amount: 9007199254741010n, enabled: true,
+            label: 'native', payload: Buffer.from([0, 255]) });
+        assert.deepEqual(await items.insertOne({ _id: 2, label: null, enabled: false }), { acknowledged: true, insertedId: 2 });
+        await oracle.query(`INSERT INTO ${table} (id) VALUES (3)`);
+        assert.deepEqual(await items.findOne({ _id: 3 }), { _id: 3, amount: 9007199254741010n, enabled: true,
+            label: 'native', payload: Buffer.from([0, 255]) });
+        assert.deepEqual((await oracle.query(`SELECT id,amount::text,enabled,label,encode(payload,'hex') AS bytes FROM ${table} ORDER BY id`)).rows, [
+            { id: 1, amount: '9007199254741010', enabled: true, label: 'native', bytes: '00ff' },
+            { id: 2, amount: '9007199254741010', enabled: false, label: null, bytes: '00ff' },
+            { id: 3, amount: '9007199254741010', enabled: true, label: 'native', bytes: '00ff' },
+        ]);
+        await oracle.query(`ALTER TABLE ${table} ALTER COLUMN label SET DEFAULT 'changed'`);
+        await assert.rejects(items.insertOne({ _id: 4 }), error => error.code === 'MAPPING_STALE'
+            && error.context?.phase === 'validate' && error.context?.outcome === 'not-started');
+        assert.deepEqual((await oracle.query(`SELECT id FROM ${table} WHERE id=4`)).rows, []);
+        const fresh = (await f.root(settings).connect()).collection('items');
+        assert.deepEqual(await fresh.insertOne({ _id: 5 }), { acknowledged: true, insertedId: 5 });
+        assert.deepEqual((await oracle.query(`SELECT label FROM ${table} WHERE id=5`)).rows, [{ label: 'changed' }]);
+    });
+
+    test(format + ' PostgreSQL default omission requires a representable mapped value', async t => {
+        const f = await fixture(t, format), table = f.schema + '.codec_defaults';
+        const definition = `id int PRIMARY KEY, wide bigint DEFAULT 9007199254740992, safe bigint DEFAULT 9007199254740991,
+            nan numeric DEFAULT 'NaN'::numeric, above numeric DEFAULT 'Infinity'::numeric, below numeric DEFAULT '-Infinity'::numeric, finite numeric DEFAULT 1.2300`;
+        await oracle.query(`CREATE TABLE ${table} (${definition})`);
+        await oracle.query(`GRANT SELECT,INSERT ON ${table} TO ${role}`);
+        const mapping = { mode: 'table', table: 'codec_defaults', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] },
+            fields: { wide: { column: 'wide', type: 'number' }, safe: { column: 'safe', type: 'number' },
+                nan: { column: 'nan', type: 'decimal-string' }, above: { column: 'above', type: 'decimal-string' },
+                below: { column: 'below', type: 'decimal-string' }, finite: { column: 'finite', type: 'decimal-string' } } };
+        const root = f.root({ mappings: { '["shop","items"]': mapping } });
+        const items = (await root.connect()).collection('items');
+        const fields = { wide: 7, safe: 8, nan: '0', above: '0', below: '0', finite: '2.5' };
+        const rejectsOmission = error => error.code === 'VALUE_ENCODE_FAILED' && error.context?.phase === 'validate'
+            && error.context?.outcome === 'not-started';
+        for (const [index, field] of ['wide', 'nan', 'above', 'below'].entries()) {
+            const row = { _id: index + 1, ...fields }; delete row[field];
+            await assert.rejects(items.insertOne(row), rejectsOmission);
+        }
+        assert.deepEqual((await oracle.query('SELECT id FROM ' + table)).rows, []);
+        const old = process.env.MONSQLIZE_TEST_PG_GUARD_BUILD === 'metadata-4';
+        const { safe, finite, ...overrides } = fields;
+        const input = { _id: 5, ...(old ? fields : overrides) };
+        await root.withTransaction(async transaction => {
+            assert.deepEqual(await items.insertOne(input, { session: transaction.session }), { acknowledged: true, insertedId: 5 });
+            assert.deepEqual(await items.findOne({ _id: 5 }, { session: transaction.session }), {
+                ...input, safe: old ? safe : 9007199254740991, finite: old ? finite : '1.23',
+            });
+        });
+        assert.deepEqual((await oracle.query(`SELECT id,wide::text,safe::text,finite::text FROM ${table}`)).rows, [
+            { id: 5, wide: '7', safe: old ? '8' : '9007199254740991', finite: old ? '2.5' : '1.2300' },
+        ]);
+    });
+
+    test(format + ' PostgreSQL stored constant generation stays readable in a readonly mapping', async t => {
+        const f = await fixture(t, format), table = f.schema + '.stored_generation';
+        await oracle.query(`CREATE TABLE ${table} (id int PRIMARY KEY, calculated int GENERATED ALWAYS AS (7) STORED)`);
+        await oracle.query('GRANT SELECT ON ' + table + ' TO ' + role);
+        await oracle.query('INSERT INTO ' + table + '(id) VALUES(1)');
+        const mapping = { mode: 'table', table: 'stored_generation', writable: false,
+            key: { columns: ['id'], kind: 'scalar', codecs: ['number'] },
+            fields: { calculated: { column: 'calculated', type: 'number', generated: true } } };
+        const items = (await f.root({ mappings: { '["shop","items"]': mapping } }).connect()).collection('items');
+        assert.deepEqual(await items.findOne({ _id: 1 }), { _id: 1, calculated: 7 });
+        await assert.rejects(items.insertOne({ _id: 2 }), error => error.code === 'INVALID_OPERATION' && error.details.reason === 'READ_ONLY_MAPPING');
+        assert.deepEqual((await oracle.query('SELECT id,calculated FROM ' + table)).rows, [{ id: 1, calculated: 7 }]);
+    });
+
     test(format + ' PostgreSQL table admission rejects unproved keys and prevents opaque default effects', async t => {
         const f = await fixture(t, format), table = `${f.schema}.plain_items`, sequence = `${f.schema}.outside_counter`;
         await oracle.query(`CREATE SEQUENCE ${sequence}`);

@@ -45,6 +45,17 @@ export function inspectPostgreSQLTable(mapping: ServerTableMapping, row: readonl
     };
     const base = rows('base', 10), attributes = rows('attributes', 13), constraints = rows('constraints', 10);
     const indexes = rows('indexes', 17), opclasses = rows('opclasses', 4);
+    const defaults = metadata.defaults === undefined ? undefined : rows('defaults', 7);
+    const literalDefaults = new Map<string, 't' | 'wide'>();
+    const seenDefaults = new Set<string>();
+    for (const [number, oid, literal, notNull, expression, generated, identity] of defaults ?? []) {
+        if (!/^[1-9]\d*$/.test(number) || !/^[1-9]\d*$/.test(oid) || !['t', 'f', 'wide'].includes(literal) || !['t', 'f'].includes(notNull)
+            || typeof expression !== 'string' && expression !== null
+            || literal !== 'f' && (expression === null || generated !== '' || identity !== '')
+            || seenDefaults.has(number)) return reject('TABLE_DEFAULT_METADATA_INVALID');
+        seenDefaults.add(number);
+        if (literal === 't' || literal === 'wide') literalDefaults.set(number, literal);
+    }
     if (base.length !== 1 || base[0][0] !== row[0] || base[0].slice(1).join(',') !== 'r,p,f,f,f,2,f,f,0') return reject('TABLE_NATIVE_DEPENDENCIES');
     if (metadata.utf8 !== true) return reject('TABLE_ENCODING_UNQUALIFIED');
     if ((!established && mapping.writable !== false || write) && metadata.insertAllowed !== true) return reject('TABLE_INSERT_PERMISSION');
@@ -60,6 +71,10 @@ export function inspectPostgreSQLTable(mapping: ServerTableMapping, row: readonl
         const type = types.get(oid);
         if (!type || !standardCollation.has(collation) || inherited !== '0' || local !== 't' || hasMissing !== 'f' || notNull === 't' && !validatedNotNull.has(number)
             || generated === 'v' || (mapping.writable !== false && (generated !== '' || identity !== ''))) return reject('COLUMN_NATIVE_DEPENDENCIES');
+        const defaultKind = literalDefaults.get(number);
+        if (defaultKind && (hasDefault !== 't' || generated !== '' || identity !== '' || defaultKind === 'wide' && oid !== '20')) {
+            return reject('TABLE_DEFAULT_METADATA_INVALID');
+        }
         quoteIdentifier(column);
         physical.set(column, { column, type, oid, number, modifier: Number(modifier), collation, nullable: notNull === 'f', generated: generated !== '', hasDefault: hasDefault === 't' });
         attrNumbers.add(number);
@@ -97,12 +112,16 @@ export function inspectPostgreSQLTable(mapping: ServerTableMapping, row: readonl
             fields.set(name, column);
         }
     }
-    // A default expression is opaque in the current native guard. Require an
-    // explicit value before a write can reach any such expression.
-    const required = [...physical.values()].filter(column => !column.nullable || column.hasDefault);
+    // An int8 default outside Number's exact range must be representable in every mapped alias.
+    const numberFields = new Set([...fields.values()].filter(column => column.type === 'number').map(column => column.number));
+    const required = [...physical.values()].filter(column => {
+        if (column.nullable && !column.hasDefault) return false;
+        const defaultKind = literalDefaults.get(column.number);
+        return !defaultKind || defaultKind === 'wide' && numberFields.has(column.number);
+    });
     if (mapping.writable !== false) {
         const writableColumns = new Set([...keys, ...fields.values()].map(column => column.column));
         if (required.some(column => !writableColumns.has(column.column))) return reject('UNMAPPED_REQUIRED_COLUMN');
     }
-    return { oid: base[0][0], signature: JSON.stringify([base[0], attributes]), keys, fields, required };
+    return { oid: base[0][0], signature: JSON.stringify([base[0], attributes, defaults]), keys, fields, required };
 }

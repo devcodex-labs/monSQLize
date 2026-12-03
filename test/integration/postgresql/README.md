@@ -4,7 +4,8 @@ These tests require an explicitly owned PostgreSQL fixture. They fail without
 `MONSQLIZE_TEST_PG_URL` and the matching `MONSQLIZE_TEST_PG_NONCE`; they do not
 substitute mocks or skip when a real server is missing. Use only the isolated
 task database. The test principal and temporary schemas are created and cleaned
-by each suite. The Windows x64 PostgreSQL 18.7 tests use the `metadata-4` guard.
+by each suite. The Windows x64 PostgreSQL 18.7 tests exercise both the
+`metadata-5` guard and the retained `metadata-4` profile.
 
 Build sequentially with `npm run build`, then `npm run build:tests`. With the
 fixture environment supplied, run the selected suite with

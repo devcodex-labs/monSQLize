@@ -1,7 +1,7 @@
 'use strict';
 const assert=require('node:assert/strict'),{randomUUID}=require('node:crypto'),{resolve}=require('node:path'),{pathToFileURL}=require('node:url');
 const {before,after,test}=require('node:test'),pg=require('pg');
-assert.ok(process.env.MONSQLIZE_TEST_PG_URL);const expected=process.env.MONSQLIZE_TEST_PG_GUARD_BUILD;assert.ok(['metadata-2','metadata-3','metadata-4'].includes(expected));
+assert.ok(process.env.MONSQLIZE_TEST_PG_URL);const expected=process.env.MONSQLIZE_TEST_PG_GUARD_BUILD;assert.ok(['metadata-2','metadata-3','metadata-4','metadata-5'].includes(expected));
 const url=new URL(process.env.MONSQLIZE_TEST_PG_URL),oracle=new pg.Client({connectionString:url.href,ssl:false}),q=value=>'"'+value.replaceAll('"','""')+'"';oracle.on('error',()=>{});
 before(async()=>{await oracle.connect();assert.equal((await oracle.query("SELECT current_setting('monsqlize.b02_nonce') AS n")).rows[0].n,process.env.MONSQLIZE_TEST_PG_NONCE);await require('./fixture-guard.cjs').prepareGuardRole(oracle,url.username);});after(()=>oracle.end());
 for(const format of ['cjs','esm'])test(format+' actual '+expected+' module preserves explicit upgrade and borrowed ownership boundaries',async t=>{
@@ -20,7 +20,7 @@ for(const format of ['cjs','esm'])test(format+' actual '+expected+' module prese
         const source=client?{connection:client}:{endpoint:{host:url.hostname,port:Number(url.port),database:url.pathname.slice(1),user:url.username,tls:{mode:'disable'}}};
         const root=new Root({type:'postgresql',database:'app',maxTimeMS:30000,config:{source,schema}});roots.push(root);const access=await root.connect();
         const items=access.collection('items_'+kind);
-        if(expected!=='metadata-4'){
+        if(!['metadata-4','metadata-5'].includes(expected)){
             await assert.rejects(items.insertOne({_id:'blocked'}),error=>error.code==='EXTENSION_UNAVAILABLE'&&error.details.reason==='PG_METADATA_GUARD_VERSION_MISMATCH');
             assert.equal((await oracle.query('SELECT count(*)::int AS n FROM pg_class WHERE relnamespace=$1::oid',[schemaOid])).rows[0].n,0,'Old-module failure must not create managed objects');
         }else{await items.insertOne({_id:'accepted'});assert.equal((await items.findOne({_id:'accepted'}))._id,'accepted');}

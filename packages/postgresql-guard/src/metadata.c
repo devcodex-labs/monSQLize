@@ -12,6 +12,8 @@
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/json.h"
+#include "utils/memutils.h"
+#include "utils/numeric.h"
 #include "guard.h"
 
 static void stale(void)
@@ -76,6 +78,48 @@ static bool format_check(const char *raw)
         variable->varcollid==InvalidOid && variable->varlevelsup==0 && constant->consttype==INT4OID &&
         constant->consttypmod==-1 && constant->constcollid==InvalidOid && constant->constlen==4 &&
         constant->constbyval && !constant->constisnull && DatumGetInt32(constant->constvalue)==1;
+}
+static const char *literal_default(MsqRequest *request,char **row)
+{
+    const char *raw=row[4];
+    Node *node;
+    Const *value;
+    Oid type;
+    Size length;
+    MemoryContext scratch,previous;
+    const char *literal="f";
+    /* Read only one finite core node. A stored expression may contain
+     * ExtensibleNode readers, so never parse the unqualified tree. */
+    if(!same_text(row[5],"") || !same_text(row[6],""))return literal;
+    if(!raw || strncmp(raw,"{CONST ",7)!=0 || strchr(raw+1,'{')!=NULL)return literal;
+    length=strlen(raw);
+    if(strchr(raw,'}')!=raw+length-1)return literal;
+    type=(Oid)strtoul(row[2],NULL,10);
+    if(type!=BOOLOID && type!=BYTEAOID && type!=INT8OID && type!=INT2OID && type!=INT4OID &&
+        type!=TEXTOID && type!=VARCHAROID && type!=NUMERICOID)return literal;
+    /* Charge scratch blocks, the node and its possible by-reference Datum
+     * before entering the native parser. Release this context per row. */
+    msq_charge(request,0,ALLOCSET_SMALL_MAXSIZE+sizeof(Const)+4*length);
+    scratch=AllocSetContextCreate(CurrentMemoryContext,"MonSQLize literal default",ALLOCSET_SMALL_SIZES);
+    previous=MemoryContextSwitchTo(scratch);
+    node=stringToNode(raw);
+    if(IsA(node,Const)){
+        value=(Const*)node;
+        if(value->consttype==type && !(value->constisnull && same_text(row[3],"t"))){
+            literal="t";
+            if(!value->constisnull && type==INT8OID){
+                int64 integer=DatumGetInt64(value->constvalue);
+                if(integer < -INT64CONST(9007199254740991) || integer > INT64CONST(9007199254740991))literal="wide";
+            }
+            if(!value->constisnull && type==NUMERICOID){
+                Numeric numeric=DatumGetNumeric(value->constvalue);
+                if(numeric_is_nan(numeric) || numeric_is_inf(numeric))literal="f";
+            }
+        }
+    }
+    MemoryContextSwitchTo(previous);
+    MemoryContextDelete(scratch);
+    return literal;
 }
 static char *fixed_definition(const char *table,char **row)
 {
@@ -211,6 +255,18 @@ MsqRows *msq_metadata(MsqRequest *request, const char *table, bool validate)
     msq_json_append(request,&details,",\"indexes\":");msq_json_rows(request,&details,indexes);
     msq_json_append(request,&details,",\"opclasses\":");msq_json_rows(request,&details,keys);
     if (table_profile) {
+        MsqRows *defaults = msq_select(request,
+            "SELECT d.adnum,d.oid,a.atttypid,a.attnotnull,"
+            "CASE WHEN pg_catalog.octet_length(d.adbin::pg_catalog.text) OPERATOR(pg_catalog.>) 8192 THEN NULL ELSE d.adbin::pg_catalog.text END,"
+            "a.attgenerated,a.attidentity "
+            "FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) d.adrelid "
+            "AND a.attnum OPERATOR(pg_catalog.=) d.adnum WHERE d.adrelid OPERATOR(pg_catalog.=) $1 "
+            "ORDER BY d.adnum USING OPERATOR(pg_catalog.<)",1,&parameter_type,&parameter,NULL);
+        for(int index=0;index<defaults->count;index++){
+            char **row=defaults->values[index];
+            row[2]=(char *)literal_default(request,row);
+        }
+        msq_json_append(request,&details,",\"defaults\":");msq_json_rows(request,&details,defaults);
         bool insert = pg_class_aclcheck(oid, GetUserId(), ACL_INSERT) == ACLCHECK_OK;
         msq_json_append(request,&details,insert ? ",\"insertAllowed\":true" : ",\"insertAllowed\":false");
         msq_json_append(request,&details,GetDatabaseEncoding() == PG_UTF8 && pg_get_client_encoding() == PG_UTF8
