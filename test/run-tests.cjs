@@ -158,6 +158,7 @@ const UNIT = [
 
 const INTEGRATION = [
     'test/integration/sqlite/managed-sql.test.cjs',
+    'test/integration/sqlite/source-lifecycle.test.cjs',
     'test/integration/sqlite/public-capability.test.js',
     'test/integration/sqlite/native-budget.test.js',
     'test/integration/sqlite/startup-recovery.test.js',
@@ -285,6 +286,7 @@ const SUITE_MAP = {
     compatibility: COMPAT,
     unit: UNIT,
     integration: INTEGRATION,
+    'sqlite-source-lifecycle': ['test/integration/sqlite/source-lifecycle.test.cjs'],
     // Individual SMOKE
     'root-cjs': ['test/smoke/root-cjs.test.js'],
     'root-esm': ['test/smoke/root-esm.test.js'],
