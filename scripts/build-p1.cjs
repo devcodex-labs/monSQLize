@@ -2,6 +2,7 @@ const { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } = 
 const { join } = require('node:path');
 const { build } = require('esbuild');
 const { runtimeAssetBoundary, runtimeEntryBoundaries, buildRuntimeAssets } = require('./build-runtime-assets.cjs');
+const { recordRuntimeBuild, sourceFingerprint } = require('./runtime-build-evidence.cjs');
 
 const emitSourceMaps = process.env.MONSQLIZE_BUILD_SOURCEMAPS === '1';
 const removeOptions = { recursive: true, force: true, maxRetries: 10, retryDelay: 100 };
@@ -33,6 +34,7 @@ function writeEsmDeclarations(dir) {
 }
 
 async function main() {
+    const source = sourceFingerprint(process.cwd());
     rmSync('lib', removeOptions);
     rmSync('dist', removeOptions);
 
@@ -128,6 +130,7 @@ async function main() {
 
     cpSync('types', 'dist/types', { recursive: true });
     writeEsmDeclarations('dist/types');
+    recordRuntimeBuild(process.cwd(), source);
 }
 
 main().catch((error) => {

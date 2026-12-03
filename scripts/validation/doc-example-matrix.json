@@ -647,6 +647,20 @@
       "status": "covered"
     },
     {
+      "doc": "local-installations",
+      "kind": "doc-check",
+      "target": "docs/en/local-installations.md",
+      "runner": "check:docs-examples",
+      "status": "covered"
+    },
+    {
+      "doc": "sql-backend-capabilities",
+      "kind": "doc-check",
+      "target": "docs/en/sql-backend-capabilities.md",
+      "runner": "check:capabilities",
+      "status": "covered"
+    },
+    {
       "doc": "slow-query-log",
       "kind": "example",
       "target": "examples/docs/slow-query-log.ts",

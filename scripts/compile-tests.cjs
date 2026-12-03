@@ -5,8 +5,10 @@ const { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeF
 const { createHash } = require('node:crypto');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { recordTestBuild, testSourceFingerprint } = require('./runtime-build-evidence.cjs');
 
 const root = path.resolve(__dirname, '..');
+const source = testSourceFingerprint(root);
 const outDir = path.join(root, '.generated', 'test-dist');
 const removeOptions = { recursive: true, force: true, maxRetries: 10, retryDelay: 100 };
 
@@ -66,6 +68,9 @@ cpSync(path.join(root, 'package.json'), path.join(outDir, 'package.json'));
 const contractDir = path.join(outDir, 'test', 'contracts');
 mkdirSync(contractDir, { recursive: true });
 cpSync(path.join(root, 'test', 'contracts', 'public-business.cjs'), path.join(contractDir, 'public-business.cjs'));
+const mongoSnippet = 'config/capabilities/snippets/mongodb-scalar-sql-boundary.mjs';
+mkdirSync(path.dirname(path.join(outDir, mongoSnippet)), { recursive: true });
+cpSync(path.join(root, mongoSnippet), path.join(outDir, mongoSnippet));
 const hash = file => createHash('sha256').update(readFileSync(file)).digest('hex');
 const roundtripBuild = {};
 for (const backend of ['mongodb', 'sqlite']) {
@@ -92,3 +97,5 @@ if (existsSync(performanceBaselinesDir)) {
         filter: (source) => source.endsWith('.json') || !path.extname(source),
     });
 }
+
+recordTestBuild(root, outDir, source);

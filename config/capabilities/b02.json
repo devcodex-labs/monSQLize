@@ -1,0 +1,31 @@
+{
+    "capabilities": [
+        {
+            "id": "R13-B-SQL01-mongodb",
+            "granularity": "overload",
+            "backend": "mongodb",
+            "condition": { "op": "equal", "fact": "deployment", "value": "managed-local" },
+            "support": "native-boundary",
+            "implementation": "implemented",
+            "verification": "unverified",
+            "environment": "unverified",
+            "release": "next",
+            "references": {
+                "contract": ["R13-B-SQL01-mongodb"],
+                "error": ["UNSUPPORTED_OPERATION"],
+                "doc": ["sql-backend-capabilities"],
+                "snippet": ["mongodb-scalar-sql-boundary"],
+                "test": ["R13-B-SQL01-mongodb"]
+            }
+        }
+    ],
+    "snippets": {
+        "mongodb-scalar-sql-boundary": {
+            "path": "config/capabilities/snippets/mongodb-scalar-sql-boundary.mjs",
+            "sha256": "872281b15c731e8017ba8b3ee6712aa1a3865ffae0accad0a21fd7500243f7f8",
+            "doc": "sql-backend-capabilities",
+            "language": "js",
+            "release": "next"
+        }
+    }
+}

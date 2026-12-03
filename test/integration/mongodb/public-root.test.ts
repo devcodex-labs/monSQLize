@@ -138,6 +138,21 @@ for (const format of ['cjs', 'esm'] as const) {
                 assert.equal(error.context.outcome, 'not-started');
                 assert.equal(commands.length, count);
             }
+            const snippet = pathToFileURL(resolve(__dirname,
+                '../../../config/capabilities/snippets/mongodb-scalar-sql-boundary.mjs')).href;
+            const { verifyMongoScalarBoundary } = await import(snippet);
+            let snippetCalls = 0;
+            const commandsBeforeSnippet = commands.length;
+            await verifyMongoScalarBoundary({
+                sql(text: string, bindings: readonly number[]) {
+                    snippetCalls++;
+                    assert.equal(text, 'SELECT value FROM items WHERE value = ?');
+                    assert.deepEqual(bindings, [1]);
+                    return accessor.sql(text, bindings);
+                },
+            });
+            assert.equal(snippetCalls, 1);
+            assert.equal(commands.length, commandsBeforeSnippet);
             await closing.run(true, () => runtime.close());
             assert.deepEqual(sent, []);
         } finally {

@@ -102,19 +102,25 @@ function select(entry, filters) {
     return unresolvedFilters.length ? { ...entry, unresolvedFilters } : entry;
 }
 
+function executablePublicCase(entry) {
+    if (entry.kind === 'probe') return entry.id;
+    if (entry.kind !== 'details') return undefined;
+    if (mongoSqlDetails.has(entry.id)) return 'mongodb-native-sql-boundary';
+    return sqliteFileSqlCases.get(entry.id);
+}
+
+function allEntries(index) {
+    return frozenEntries(index).concat(cases.map(entry => ({ ...entry, kind: 'probe' })));
+}
+
 function evaluate(entry, filters) {
     if (entry.unresolvedFilters) return { ...entry, status: 'blocked', reason: 'Filter metadata is unavailable' };
     if (filters.selection) return { ...entry, status: 'selected' };
     if (entry.currentSlice && filters.batch !== entry.currentSlice.batch) {
         return { ...entry, status: 'blocked', reason: 'Executable evidence is limited to the explicit B02 current slice' };
     }
-    if (entry.kind === 'probe') return { ...entry, ...runPublicCase(entry.backend, entry.id) };
-    if (entry.kind === 'details' && mongoSqlDetails.has(entry.id)) {
-        return { ...entry, ...runPublicCase(entry.backend, 'mongodb-native-sql-boundary') };
-    }
-    if (entry.kind === 'details' && sqliteFileSqlCases.has(entry.id)) {
-        return { ...entry, ...runPublicCase(entry.backend, sqliteFileSqlCases.get(entry.id)) };
-    }
+    const publicCase = executablePublicCase(entry);
+    if (publicCase) return { ...entry, ...runPublicCase(entry.backend, publicCase) };
     return { ...entry, status: 'blocked', reason: 'No executable evidence bound to this A04 item' };
 }
 
@@ -125,8 +131,7 @@ function main() {
         return;
     }
     const index = loadIndex();
-    const frozen = frozenEntries(index);
-    const entries = frozen.concat(cases.map(entry => ({ ...entry, kind: 'probe' })));
+    const entries = allEntries(index);
     const matched = entries.map(entry => select(entry, filters)).filter(Boolean);
     const resolved = matched.filter(entry => !entry.unresolvedFilters);
     const unmatchedCases = (filters.case ?? []).filter(id => !matched.some(row => candidateIds(row).includes(id)));
@@ -142,15 +147,20 @@ function main() {
     }
     console.log(JSON.stringify({
         mode: filters.selection ? 'selection' : 'execution',
+        command: ['node', 'scripts/validation/run-four-backend-contracts.cjs', ...process.argv.slice(2)].join(' '),
         index: { version: index.version, sha256: frozenSha256, counts: expectedCounts },
-        platform: process.platform, node: process.version, summary, unmatchedCases, unresolvedCases, results,
+        platform: process.platform, arch: process.arch, node: process.version, summary, unmatchedCases, unresolvedCases, results,
     }, null, 2));
     if (invalidSelection) process.exitCode = 2;
     else if (!filters.selection && summary.passed !== results.length) process.exitCode = 1;
 }
 
-try { main(); }
-catch (error) {
-    console.error(error.message);
-    process.exitCode = 2;
+if (require.main === module) {
+    try { main(); }
+    catch (error) {
+        console.error(error.message);
+        process.exitCode = 2;
+    }
 }
+
+module.exports = { allEntries, executablePublicCase, frozenSha256, loadIndex };

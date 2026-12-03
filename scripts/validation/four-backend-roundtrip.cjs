@@ -1,11 +1,13 @@
 'use strict';
 
 const { spawnSync } = require('node:child_process');
-const { existsSync, readFileSync, readdirSync } = require('node:fs');
+const { existsSync, readFileSync } = require('node:fs');
 const { dirname, resolve } = require('node:path');
 const { performance } = require('node:perf_hooks');
 const { pathToFileURL } = require('node:url');
+const { isDeepStrictEqual } = require('node:util');
 const { digest } = require('./generate-four-backend-index.cjs');
+const { currentBuildSource, currentTestBuild, packageFingerprint } = require('../runtime-build-evidence.cjs');
 
 const root = resolve(__dirname, '../..');
 const publicCases = ['public.document-roundtrip', 'public.transaction-abort', 'public.transaction-commit', 'public.with-transaction'];
@@ -37,25 +39,8 @@ function checkGenerated(backend, inputFingerprints) {
     return build?.source === inputFingerprints.testSource && build.compiled === inputFingerprints.test;
 }
 
-function packageFingerprint(directory) {
-    function files(base, prefix = '') {
-        return readdirSync(base, { withFileTypes: true }).flatMap(entry => {
-            const relative = prefix + entry.name;
-            if (entry.isDirectory()) return files(resolve(base, entry.name), relative + '/');
-            if (!entry.isFile()) throw new Error('Unexpected non-file package artifact');
-            // Test assembly relocates source maps. Their bytes do not execute.
-            if (entry.name.endsWith('.map')) return [];
-            return [relative];
-        });
-    }
-    const entries = files(directory).sort().map(path => [path, digest(readFileSync(resolve(directory, path)))]);
-    return digest(JSON.stringify(entries));
-}
-
-function runPublicCase(backend, id) {
+function currentPublicInputs(backend, id) {
     const fixture = fixtures[backend];
-    const missing = (fixture.environment ?? []).filter(name => !process.env[name]);
-    if (missing.length) return { status: 'blocked', reason: 'Fixture environment missing', missing };
     const file = resolve(root, fixture.file);
     const helper = resolve(root, 'test/contracts/public-business.cjs');
     const generated = fixture.file.startsWith('.generated/');
@@ -74,10 +59,16 @@ function runPublicCase(backend, id) {
         'sqlite-native-sql-prepared-script', 'sqlite-native-sql-governance'].includes(id);
     const nativeEvent = mongoNativeSql ? 'native:mongo' : sqliteNativeSql ? 'native:sqlite' : undefined;
     if (mongoNativeSql) {
+        const example = 'config/capabilities/snippets/mongodb-scalar-sql-boundary.mjs';
+        inputs.mongoExample = resolve(root, example);
+        inputs.mongoCompiledExample = resolve(root, '.generated/test-dist', example);
+        inputs.mongoDocEn = resolve(root, 'docs/en/sql-backend-capabilities.md');
+        inputs.mongoDocZh = resolve(root, 'docs/zh/sql-backend-capabilities.md');
         inputs.mongoDriver = require.resolve('mongodb/package.json');
         inputs.mongoDriverWire = require.resolve('mongodb/lib/cmap/connection.js');
         inputs.mongoFixtureResolver = resolve(root, '.generated/test-dist/test/bootstrap/memory-server-policy.js');
         inputs.mongoFixturePolicy = resolve(root, '.generated/test-dist/config/mongodb-memory-server.json');
+        inputs.mongoFixturePolicySource = resolve(root, 'config/mongodb-memory-server.json');
         if (process.env.MONGOMS_SYSTEM_BINARY) inputs.mongoServer = resolve(process.env.MONGOMS_SYSTEM_BINARY);
     }
     if (sqliteNativeSql) {
@@ -86,6 +77,7 @@ function runPublicCase(backend, id) {
         const foundation = dirname(inputs.sqliteDriver);
         const nativeFolder = resolve(foundation, 'prebuild', process.platform + '-' + process.arch);
         inputs.sqliteSource = resolve(foundation, 'source-manifest.json');
+        inputs.sqliteBuildIdentity = resolve(foundation, 'engine-build.cjs');
         inputs.sqliteBuild = resolve(nativeFolder, 'build.json');
         inputs.sqliteEngine = resolve(nativeFolder, 'binding.node');
     }
@@ -106,6 +98,13 @@ function runPublicCase(backend, id) {
         return { status: 'blocked', reason: 'Invalid pinned MongoDB fixture version' };
     }
     const inputFingerprints = Object.fromEntries(Object.entries(inputs).map(([name, path]) => [name, digest(readFileSync(path))]));
+    if (mongoNativeSql && inputFingerprints.mongoExample !== inputFingerprints.mongoCompiledExample) {
+        return { status: 'blocked', reason: 'Generated documentation example differs from the current snippet' };
+    }
+    if (mongoNativeSql && !isDeepStrictEqual(JSON.parse(readFileSync(inputs.mongoFixturePolicy, 'utf8')),
+        JSON.parse(readFileSync(inputs.mongoFixturePolicySource, 'utf8')))) {
+        return { status: 'blocked', reason: 'Generated MongoDB fixture policy differs from its source' };
+    }
     try {
         inputFingerprints.package = packageFingerprint(resolve(root, distRoot));
         if (generated && inputFingerprints.package !== packageFingerprint(resolve(root, 'dist'))) {
@@ -114,15 +113,30 @@ function runPublicCase(backend, id) {
     } catch {
         return { status: 'blocked', reason: 'Current package artifacts cannot be verified' };
     }
+    try {
+        inputFingerprints.source = currentBuildSource(root, inputFingerprints.package);
+    } catch {
+        return { status: 'blocked', reason: 'Current package needs a source-bound runtime build' };
+    }
     if (generated) {
         try {
             if (!checkGenerated(backend, inputFingerprints)) {
                 return { status: 'blocked', reason: 'Generated public business inputs need rebuilding' };
             }
+            Object.assign(inputFingerprints, currentTestBuild(root, resolve(root, '.generated/test-dist')));
         } catch {
-            return { status: 'blocked', reason: 'Invalid generated public business build record' };
+            return { status: 'blocked', reason: 'Generated public tests need a matching source-bound compilation' };
         }
     }
+    return { fixture, file, inputs, inputFingerprints, requestedMongo, mongoNativeSql, sqliteNativeSql, nativeEvent };
+}
+
+function runPublicCase(backend, id) {
+    const missing = (fixtures[backend].environment ?? []).filter(name => !process.env[name]);
+    if (missing.length) return { status: 'blocked', reason: 'Fixture environment missing', missing };
+    const current = currentPublicInputs(backend, id);
+    if (current.status) return current;
+    const { fixture, file, inputs, inputFingerprints, nativeEvent } = current;
 
     const startedAt = new Date();
     const startedTime = performance.now();
@@ -154,12 +168,21 @@ function runPublicCase(backend, id) {
     } catch {
         return { ...started, status: 'failed', reason: 'Invalid test reporter output' };
     }
+    return verifyPublicExecution(id, current, started, reported);
+}
+
+function verifyPublicExecution(id, current, started, reported) {
+    const { fixture, inputs, inputFingerprints, nativeEvent, mongoNativeSql, sqliteNativeSql, requestedMongo } = current;
     const expected = ['cjs', 'esm'].map(format => format + ' default ' + fixture.label + ' entry: ' + id);
-    const execution = { ...started, events: reported.filter(event => event.type !== nativeEvent && expected.includes(event.name)),
+    const execution = {
+        ...started,
+        events: reported.filter(event => event.type !== nativeEvent && expected.includes(event.name)),
         otherFailures: reported.filter(event => event.type === 'test:fail' && !expected.includes(event.name))
             .map(event => event.failure ?? {}),
     };
-    if (result.status !== 0) return { ...execution, status: 'failed', reason: 'Test process exited unsuccessfully' };
+    if (started.exitCode !== 0 || started.signal !== null || execution.otherFailures.length) {
+        return { ...execution, status: 'failed', reason: 'Test process exited unsuccessfully' };
+    }
     for (const name of expected) {
         const matches = reported.filter(event => event.name === name && event.type !== nativeEvent);
         if (matches.length !== 1 || matches[0].type !== 'test:pass' || matches[0].skip || matches[0].todo) {
@@ -171,8 +194,10 @@ function runPublicCase(backend, id) {
         const observed = reported.filter(event => event.type === 'native:mongo');
         const verified = observed.length === expected.length && expected.every(name => {
             const matches = observed.filter(event => event.name === name);
-            return matches.length === 1 && matches[0].server === requestedMongo
-                && matches[0].driver === version && matches[0].port <= 65535;
+            const [actual] = matches;
+            return matches.length === 1 && actual.server === requestedMongo
+                && actual.driver === version && Number.isSafeInteger(actual.pid) && actual.pid > 0
+                && Number.isInteger(actual.port) && actual.port > 0 && actual.port <= 65535;
         });
         const facts = { native: observed, expectedMongoVersion: requestedMongo };
         if (!verified) return { ...execution, ...facts, status: 'failed', reason: 'MongoDB fixture runtime evidence did not match' };
@@ -199,4 +224,4 @@ function runPublicCase(backend, id) {
     return { ...execution, status: 'passed', tests: expected };
 }
 
-module.exports = { cases, runPublicCase };
+module.exports = { cases, currentPublicInputs, runPublicCase, verifyPublicExecution };
