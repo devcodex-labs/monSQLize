@@ -3,9 +3,9 @@ import type { SQLiteConnectConfig, SQLiteMapping, SQLiteSource } from '../../../
 import type { SQLiteNativeConnection } from '../../../types/sqlite-native';
 import { createError } from '../../core/errors';
 import { combineCleanupFailure } from '../../core/errors/cleanup';
-import type { SourceBinding } from '../../core/runtime/ports';
 import type { SqlSourcePort } from '../../core/runtime/sql-port';
-import { initializeSQLiteCatalog, inspectSQLiteDirectory, inspectSQLiteDocument, inspectSQLiteRegistration, rollbackSQLiteStartup } from './catalog';
+import { inspectSQLiteDirectory, inspectSQLiteDocument, inspectSQLiteRegistration, prepareSQLiteCatalog, rollbackSQLiteStartup,
+    type SQLiteCatalogInitialization } from './catalog';
 import { normalizeSQLiteConfig } from './config';
 import { attachSQLiteSource } from './connection';
 import { inspectSQLiteTable, type SQLiteTableLayout } from './mapping';
@@ -151,6 +151,8 @@ export class SQLiteSourceRegistry {
         }
         const orderedGroups = [...groups].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0).map(([, group]) => group);
         const transactions = new Set<SQLiteResources>();
+        let committing: SQLiteResources | undefined;
+        let committedCatalog = false;
         try {
             for (const group of orderedGroups) {
                 this.assertStarting();
@@ -160,29 +162,48 @@ export class SQLiteSourceRegistry {
                 await this.preflight(group);
             }
             // All declared physical mappings have been proved before the first metadata write.
-            const prepared: Array<{ group: SourceGroup; binding: SourceBinding }> = [];
+            const prepared: Array<{ group: SourceGroup; catalog: SQLiteCatalogInitialization }> = [];
             for (const group of orderedGroups) {
                 this.assertStarting();
-                prepared.push({ group, binding: await initializeSQLiteCatalog(group.resources, { transaction: 'existing' }) });
+                prepared.push({ group, catalog: await prepareSQLiteCatalog(group.resources) });
             }
             // Finish fallible preparation everywhere before committing each local transaction.
-            for (const { group, binding } of prepared) {
+            for (const { group, catalog } of prepared) {
                 this.assertStarting();
+                committing = group.resources;
                 await group.resources.business.execute('COMMIT');
+                committedCatalog ||= catalog.created;
+                committing = undefined;
                 transactions.delete(group.resources);
-                group.source = attachSQLiteSource(group.resources, binding, this.#runtimeId, group.databases[0]);
+                group.source = attachSQLiteSource(group.resources, catalog.binding, this.#runtimeId, group.databases[0]);
                 this.#sources.add(group.source);
             }
         } catch (error) {
             let failure = error;
+            let unconfirmed = false;
             for (const resources of transactions) {
                 try {
-                    await rollbackSQLiteStartup(resources);
+                    const settlement = await rollbackSQLiteStartup(resources);
+                    // Autocommit alone cannot distinguish a lost COMMIT reply from a native rollback.
+                    if (resources === committing && settlement === 'already-idle') unconfirmed = true;
                 } catch (cleanup) {
+                    unconfirmed = true;
                     failure = combineCleanupFailure(failure, cleanup, 'SQLite startup and rollback failed');
                     try { await resources.close('quarantine'); }
                     catch (closing) { failure = combineCleanupFailure(failure, closing, 'SQLite startup quarantine failed'); }
                 }
+            }
+            if (committing || committedCatalog) {
+                const native = error as { code?: unknown; extendedCode?: number } | undefined;
+                const nativeCode = native?.extendedCode ?? native?.code;
+                const outcome = unconfirmed ? 'unknown' : committedCatalog ? 'partial' : 'rolled-back';
+                const code = unconfirmed ? 'COMMIT_OUTCOME_UNKNOWN' : !committing && native?.code === 'CONNECTION_CLOSED'
+                    ? 'CONNECTION_CLOSED' : 'CONNECTION_FAILED';
+                const commitFailure = createError(code, 'SQLite startup catalog commit did not complete', undefined,
+                    failure instanceof Error ? failure : undefined);
+                commitFailure.context = { backend: 'sqlite', phase: 'commit', outcome,
+                    ...(typeof nativeCode === 'number' ? { nativeCode } : {}) };
+                throw commitFailure;
             }
             throw failure;
         }

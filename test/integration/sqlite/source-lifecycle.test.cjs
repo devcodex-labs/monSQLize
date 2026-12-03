@@ -167,9 +167,126 @@ function verifyStartupRetry(format, step) {
     });
 }
 
+function verifyStartupCommitFailure(format, { failedCommit, outcome, loseReply = false, existingCatalogs = false }) {
+    const setup = existingCatalogs ? 'existing catalogs' : 'new catalogs';
+    test(`${format} SQLite startup reports ${outcome} after a file commit fails with ${setup}`, requiresNative, async () => {
+        await withTemporaryDatabase(primaryFile => withTemporaryDatabase(async archiveFile => {
+            const native = require('@monsqlize/sqlite-native');
+            const host = await native.open({ filename: primaryFile, create: true, busyTimeoutMS: 50 });
+            let root, reader;
+            try {
+                await host.execute('PRAGMA foreign_keys=ON');
+                await host.execute('CREATE TABLE stock(id INTEGER PRIMARY KEY,qty INTEGER NOT NULL)');
+                const seed = await native.open({ filename: archiveFile, create: true });
+                try { await seed.execute('CREATE TABLE stock(id INTEGER PRIMARY KEY,qty INTEGER NOT NULL)'); }
+                finally { await seed.close(); }
+                root = runtime(await facade(format), {
+                    source: { connection: host, ownership: 'borrowed' },
+                    databases: { archive: { filename: archiveFile } },
+                    journalMode: 'delete',
+                    busyTimeoutMS: 50,
+                });
+                async function catalogState(filename) {
+                    const observer = await native.open({ filename, readonly: true, create: false });
+                    try {
+                        assert.deepEqual((await observer.execute('SELECT id,qty FROM stock')).rows, []);
+                        const tables = await observer.execute("SELECT name FROM sqlite_schema WHERE name GLOB '__msq_*'");
+                        if (tables.rows.length === 0) return [];
+                        assert.deepEqual(tables.rows, [['__msq_meta']]);
+                        return (await observer.execute('SELECT uuid,generation FROM __msq_meta')).rows;
+                    } finally { await observer.close(); }
+                }
+                const files = [primaryFile, archiveFile];
+                const existing = new Map();
+                if (existingCatalogs) {
+                    await root.connect();
+                    await root.close();
+                    for (const filename of files) existing.set(filename, await catalogState(filename));
+                }
+                const original = native.runtime;
+                const lostReply = new Error('SQLite startup COMMIT response unavailable');
+                const dispatched = [];
+                const committed = new Set();
+                let originalFailure;
+                native.runtime = {
+                    ...original,
+                    async claimConnection(connection, options) {
+                        const lease = await original.claimConnection(connection, options);
+                        return {
+                            ...lease,
+                            get closed() { return lease.closed; },
+                            async execute(text, ...args) {
+                                if (text !== 'COMMIT') return lease.execute(text, ...args);
+                                const filename = await realpath(lease.info.filename);
+                                dispatched.push(filename);
+                                const failing = dispatched.length === failedCommit;
+                                if (failing && !loseReply) {
+                                    reader = await native.open({ filename, readonly: true, create: false });
+                                    await reader.execute('BEGIN');
+                                    await reader.execute('SELECT COUNT(*) FROM stock');
+                                }
+                                try {
+                                    const result = await lease.execute(text, ...args);
+                                    committed.add(filename);
+                                    if (failing && loseReply) throw lostReply;
+                                    return result;
+                                } catch (error) {
+                                    originalFailure = error;
+                                    throw error;
+                                } finally {
+                                    if (reader) { await reader.close(); reader = undefined; }
+                                }
+                            },
+                        };
+                    },
+                };
+                let error;
+                try { await root.connect().catch(failure => { error = failure; }); }
+                finally { native.runtime = original; }
+
+                assert.ok(error);
+                assert.equal(dispatched.length, failedCommit);
+                assert.equal(committed.size, loseReply ? failedCommit : failedCommit - 1);
+                assert.equal(originalFailure?.code, loseReply ? undefined : 5);
+                assert.equal(host.closed, false);
+                assert.throws(() => root.db(), { code: 'NOT_CONNECTED' });
+                const beforeRetry = new Map();
+                for (const filename of files) {
+                    const rows = await catalogState(filename);
+                    if (existingCatalogs) assert.deepEqual(rows, existing.get(filename));
+                    else assert.equal(rows.length, Number(committed.has(await realpath(filename))));
+                    beforeRetry.set(filename, rows);
+                }
+
+                const access = await root.connect();
+                assert.equal(await access.collection('stock').findOne({ _id: 1 }), null);
+                await root.close();
+                for (const [filename, previous] of beforeRetry) {
+                    const rows = await catalogState(filename);
+                    assert.equal(rows.length, 1);
+                    assert.equal(rows[0][1], 1n);
+                    if (previous.length) assert.deepEqual(rows, previous);
+                }
+                assert.equal(error.code, loseReply ? 'COMMIT_OUTCOME_UNKNOWN' : 'CONNECTION_FAILED');
+                assert.equal(error.cause, originalFailure);
+                assert.equal(error.context?.phase, 'commit');
+                assert.equal(error.context?.outcome, outcome);
+                assert.equal(error.context?.nativeCode, loseReply ? undefined : 5);
+            } finally {
+                try { await reader?.close(); await root?.close(); }
+                finally { await host.close(); }
+            }
+        }));
+    });
+}
+
 for (const format of ['cjs', 'esm']) {
     verifyStartupRetry(format, 'raw reservation');
     verifyStartupRetry(format, 'catalog creation');
+    verifyStartupCommitFailure(format, { failedCommit: 1, outcome: 'rolled-back' });
+    verifyStartupCommitFailure(format, { failedCommit: 2, outcome: 'partial' });
+    verifyStartupCommitFailure(format, { failedCommit: 2, outcome: 'unknown', loseReply: true });
+    verifyStartupCommitFailure(format, { failedCommit: 2, outcome: 'rolled-back', existingCatalogs: true });
 
     test(`${format} SQLite readonly file session rejects a write and returns the existing row`, requiresNative, () => withTemporaryDatabase(async filename => {
         const native = require('@monsqlize/sqlite-native');

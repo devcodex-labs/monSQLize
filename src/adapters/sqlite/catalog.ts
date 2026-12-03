@@ -33,28 +33,42 @@ export async function inspectSQLiteDocument(read: SQLiteRead, table: string, pro
 }
 
 /** Startup owns this exclusive lease even when a BEGIN acknowledgement is lost. */
-export async function rollbackSQLiteStartup(resources: SQLiteResources): Promise<void> {
+export async function rollbackSQLiteStartup(resources: SQLiteResources): Promise<'already-idle' | 'rolled-back'> {
     const lease = resources.business;
     const state = (await lease.execute('SELECT 1')).nativeState;
-    if (state.autocommit && state.transactionState === 0) return;
+    if (state.autocommit && state.transactionState === 0) return 'already-idle';
     const rolledBack = (await lease.execute('ROLLBACK')).nativeState;
     if (!rolledBack.autocommit || rolledBack.transactionState !== 0) {
         throw createError('CONNECTION_FAILED', 'SQLite startup rollback did not restore an idle connection');
     }
+    return 'rolled-back';
+}
+
+export interface SQLiteCatalogInitialization {
+    readonly binding: SourceBinding;
+    readonly created: boolean;
 }
 
 /** Establish durable identity before publishing any facade or allowing collection writes. */
-export async function initializeSQLiteCatalog(resources: SQLiteResources, options: { transaction?: 'existing' } = {}): Promise<SourceBinding> {
+export async function initializeSQLiteCatalog(resources: SQLiteResources): Promise<SourceBinding> {
+    return (await initializeSQLiteCatalogBinding(resources)).binding;
+}
+
+export function prepareSQLiteCatalog(resources: SQLiteResources): Promise<SQLiteCatalogInitialization> {
+    return initializeSQLiteCatalogBinding(resources, 'existing');
+}
+
+async function initializeSQLiteCatalogBinding(resources: SQLiteResources, transaction?: 'existing'): Promise<SQLiteCatalogInitialization> {
     const lease = resources.business;
     const existing = await verifySQLiteFormat(lease);
     const binding = (format: { uuid: string; generation: bigint }): SourceBinding => Object.freeze({
         physicalSourceId: format.uuid, namespace: 'main', proof: 'verified', generation: format.generation.toString(), codecVersion: '1',
     });
-    if (existing) return binding(existing);
+    if (existing) return { binding: binding(existing), created: false };
     if (resources.info.readonly) {
-        return Object.freeze({ physicalSourceId: `sqlite-local:${randomUUID()}`, namespace: 'main', proof: 'connection-local', generation: '1', codecVersion: '1' });
+        return { binding: Object.freeze({ physicalSourceId: `sqlite-local:${randomUUID()}`, namespace: 'main', proof: 'connection-local', generation: '1', codecVersion: '1' }), created: false };
     }
-    const externalTransaction = options.transaction === 'existing';
+    const externalTransaction = transaction === 'existing';
     if (externalTransaction) {
         const state = (await lease.execute('SELECT 1')).nativeState;
         if (state.autocommit) throw createError('INVALID_OPERATION', 'SQLite catalog initialization requires an active startup transaction');
@@ -62,12 +76,12 @@ export async function initializeSQLiteCatalog(resources: SQLiteResources, option
     try {
         if (!externalTransaction) await lease.execute('BEGIN IMMEDIATE');
         const installed = await verifySQLiteFormat(lease);
-        if (installed) { if (!externalTransaction) await lease.execute('COMMIT'); return binding(installed); }
+        if (installed) { if (!externalTransaction) await lease.execute('COMMIT'); return { binding: binding(installed), created: false }; }
         await lease.execute('CREATE TABLE main.__msq_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1),formatVersion INTEGER NOT NULL,uuid TEXT NOT NULL,generation INTEGER NOT NULL,physicalBinding TEXT NOT NULL,engineBuildHash TEXT NOT NULL,codecVersion INTEGER NOT NULL)');
         const uuid = randomUUID();
         await lease.execute('INSERT INTO main.__msq_meta VALUES(1,1,?,1,?,?,1)', [uuid, resources.info.identity, resources.info.engineBuildHash]);
         if (!externalTransaction) await lease.execute('COMMIT');
-        return binding({ uuid, generation: 1n });
+        return { binding: binding({ uuid, generation: 1n }), created: true };
     } catch (error) {
         if (externalTransaction) throw error;
         try { await rollbackSQLiteStartup(resources); }
