@@ -866,6 +866,260 @@ for (const format of ['cjs', 'esm'] as const) {
             await hash(entry), await hash(binding), businessLease.info.engineBuildHash].join(' '));
     });
 
+    test(format + ' default SQLite entry: sqlite-native-sql-governance', options, async t => {
+        const native: {
+            open(options: object): Promise<NativeConnection>;
+            runtime: {
+                bridgeAbi: number;
+                claimConnection(connection: NativeConnection, options: object): Promise<NativeLease>;
+                openReservedConnection(options: object, verify: (snapshot: NativeSnapshot) => void):
+                    Promise<{ connection: NativeConnection; info: NativeSnapshot }>;
+            };
+        } = require('@monsqlize/sqlite-native');
+        const scratch = await mkdtemp(resolve(await realpath(tmpdir()), 'monsqlize-sql-governance-'));
+        const filename = resolve(scratch, 'governance.sqlite');
+        const oracle = await native.open({ filename, create: true });
+        const Constructor: typeof MonSQLize = format === 'cjs' ? cjs
+            : (await import(pathToFileURL(resolve(__dirname, '../../../dist/esm/index.mjs')).href)).default;
+        const root = new Constructor({
+            type: 'sqlite', databaseName: 'app',
+            writePathPolicy: { namespaces: { 'app.restricted': 'model-only' } },
+            config: {
+                source: { filename }, journalMode: 'wal', foreignKeys: true, capture: { mode: 'off' },
+                mappings: {
+                    '["app","items"]': { mode: 'table', table: 'governed_items',
+                        key: { kind: 'scalar', columns: ['id'], codecs: ['number'] }, fields: { value: { column: 'v', type: 'string' } } },
+                    '["app","restricted"]': { mode: 'table', table: 'effect_sink',
+                        key: { kind: 'scalar', columns: ['id'], codecs: ['number'] }, fields: { value: { column: 'v', type: 'string' } } },
+                },
+            },
+        });
+        const readonly = new Constructor({
+            type: 'sqlite', databaseName: 'app',
+            config: { source: { filename }, readonly: true, create: false, capture: { mode: 'off' } },
+        });
+        t.after(async () => {
+            try {
+                const results = await Promise.allSettled([readonly.close(), root.close()]);
+                const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
+                if (errors.length) throw new AggregateError(errors, 'SQLite root cleanup failed');
+            } finally {
+                try { await oracle.close(); } finally { await rm(scratch, { recursive: true, force: true }); }
+            }
+        });
+        await oracle.execute('PRAGMA journal_mode=WAL');
+        for (const ddl of [
+            'CREATE TABLE governed_items (id INTEGER PRIMARY KEY, v TEXT NOT NULL)',
+            'CREATE TABLE effect_source (id INTEGER PRIMARY KEY, v TEXT NOT NULL)',
+            'CREATE TABLE effect_sink (id INTEGER PRIMARY KEY, v TEXT NOT NULL)',
+            'CREATE TABLE generated_rows (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT NOT NULL)',
+            'CREATE TRIGGER actual_insert_effect AFTER INSERT ON effect_source BEGIN INSERT INTO effect_sink VALUES (new.id,new.v); END',
+            'CREATE TABLE unresolved_source (id INTEGER PRIMARY KEY, v TEXT NOT NULL)',
+            'CREATE TABLE unresolved_sink (id INTEGER PRIMARY KEY, v TEXT NOT NULL)',
+            'CREATE VIEW unresolved_view AS SELECT id,v FROM unresolved_sink',
+            'CREATE TRIGGER unresolved_redirect INSTEAD OF INSERT ON unresolved_view BEGIN INSERT INTO unresolved_sink VALUES (new.id,new.v); END',
+            'CREATE TRIGGER unresolved_trigger AFTER INSERT ON unresolved_source BEGIN INSERT INTO unresolved_view VALUES (new.id,new.v); END',
+        ]) {
+            await oracle.execute(ddl);
+        }
+        const business: Array<{ lease: NativeLease; text: string }> = [];
+        const raw: string[] = [];
+        const leases: NativeLease[] = [];
+        const original = native.runtime;
+        const observedRuntime: typeof original = { ...original, async claimConnection(connection, config) {
+            const lease = await original.claimConnection(connection, config);
+            leases.push(lease);
+            return {
+                ...lease, get closed() { return lease.closed; },
+                async execute(text, bindings, settings) {
+                    business.push({ lease, text });
+                    return lease.execute(text, bindings, settings);
+                },
+            };
+        }, async openReservedConnection(config, verify) {
+            const result = await original.openReservedConnection(config, verify);
+            const connection = result.connection;
+            return { ...result, connection: {
+                ...connection, get closed() { return connection.closed; },
+                async execute(text, bindings, settings) {
+                    raw.push(text);
+                    return connection.execute(text, bindings, settings);
+                },
+            } };
+        } };
+        native.runtime = observedRuntime;
+        try { await root.connect(); } finally { native.runtime = original; }
+        const db = root.db(), items = db.collection('items');
+        const app = leases[0]!;
+        const realFilename = await realpath(filename);
+        assert.equal(await realpath(app.info.filename), realFilename);
+        assert.equal(await realpath(String((await oracle.execute('PRAGMA main.database_list')).rows.find(row => row[1] === 'main')?.[2])), realFilename);
+        const rows = () => oracle.execute('SELECT id,v FROM governed_items ORDER BY id').then(result => result.rows);
+        const effects = async () => (await oracle.execute('SELECT id,v FROM effect_sink ORDER BY id')).rows;
+        const unresolvedRows = async () => {
+            const source = await oracle.execute('SELECT id,v FROM unresolved_source ORDER BY id');
+            const sink = await oracle.execute('SELECT id,v FROM unresolved_sink ORDER BY id');
+            return [source.rows, sink.rows];
+        };
+        const catalog = async () => (await oracle.execute('SELECT name,type,sql FROM main.sqlite_schema ORDER BY name')).rows;
+        const expectRejected = async (operation: Promise<unknown>, code: string, transactionId?: string) => {
+            await assert.rejects(operation, (error: MonSQLizeError) => {
+                assert.equal(error.code, code);
+                assert.equal(error.context?.phase, 'validate');
+                assert.equal(error.context?.outcome, 'not-started');
+                if (transactionId !== undefined) assert.equal(error.context?.transactionId, transactionId);
+                return true;
+            });
+        };
+
+        const insertEffect = 'INSERT INTO effect_source VALUES (?,?)';
+        const unresolvedEffect = 'INSERT INTO unresolved_source VALUES (?,?)';
+        await oracle.execute('SAVEPOINT positive_trigger_control');
+        await oracle.execute(insertEffect, [1n, 'indirect']);
+        assert.deepEqual(await effects(), [[1n, 'indirect']]);
+        await oracle.execute(unresolvedEffect, [1n, 'through the view']);
+        assert.deepEqual(await unresolvedRows(), [[[1n, 'through the view']], [[1n, 'through the view']]]);
+        await oracle.execute('ROLLBACK TO positive_trigger_control');
+        await oracle.execute('RELEASE positive_trigger_control');
+        assert.deepEqual(await effects(), []);
+        assert.deepEqual(await unresolvedRows(), [[], []]);
+        const before = await catalog();
+        const foreignKeys = await app.execute('PRAGMA foreign_keys');
+        assert.deepEqual(foreignKeys.rows, [[1n]]);
+        await expectRejected(db.sql('PRAGMA foreign_keys=OFF'), 'SQL_OPERATION_FORBIDDEN');
+        assert.deepEqual((await app.execute('PRAGMA foreign_keys')).rows, foreignKeys.rows);
+
+        const mix = 'WITH selected AS (SELECT id,v FROM governed_items WHERE id=?) SELECT id,v FROM selected';
+        const write = 'INSERT INTO governed_items VALUES (?,?)';
+        const allowedPragma = 'PRAGMA main.table_info(governed_items)';
+        const forbidden = ['BEGIN', 'COMMIT', 'ROLLBACK', 'SAVEPOINT caller_control', 'RELEASE caller_control',
+            'PRAGMA writable_schema=ON', 'PRAGMA foreign_keys=OFF'];
+        const first = await root.startSession();
+        try {
+            await first.start();
+            const session = first.session;
+            const start = business.length;
+            await items.insertOne({ _id: 1, value: 'collection write' }, { session });
+            const read = await db.prepare(mix, { session });
+            try {
+                assert.deepEqual((await read.execute([1])).rows, [{ id: 1, v: 'collection write' }]);
+            } finally { await read.finalize(); }
+            await db.sql(write, [2, 'SQL write'], { session, cache: 0, invalidate: false });
+            assert.deepEqual(await items.findOne({ _id: 2 }, { session }), { _id: 2, value: 'SQL write' });
+            assert.deepEqual(await rows(), []);
+            assert.ok(business.slice(start).some(call => call.text === write && call.lease === app));
+            assert.ok(business.slice(start).some(call => call.text === mix && call.lease === app));
+            assert.deepEqual(new Set(business.slice(start).map(call => call.lease)), new Set([app]));
+            assert.equal((await db.sql(allowedPragma, [], { session })).rows.length, 2);
+            const boundary = business.length;
+            for (const text of forbidden) {
+                await expectRejected(db.sql(text, [], { session }), 'SQL_OPERATION_FORBIDDEN', session.id);
+                await expectRejected(db.prepare(text, { session }), 'SQL_OPERATION_FORBIDDEN', session.id);
+            }
+            await expectRejected(db.sql(write, [3, 'no-cache-write'], { session, cache: 1 }), 'INVALID_ARGUMENT', session.id);
+            await expectRejected(db.sql(insertEffect, [1, 'blocked'], { session }), 'INVALID_OPERATION', session.id);
+            await expectRejected(db.sql([{ text: write, bindings: [3, 'atomic prefix'] },
+                { text: insertEffect, bindings: [1, 'indirect blocked'] }], { atomic: true, session }),
+            'INVALID_OPERATION', session.id);
+            await expectRejected(db.sql(unresolvedEffect, [1, 'unproved'], { session }), 'SQL_POLICY_UNRESOLVED', session.id);
+            await expectRejected(db.sql([{ text: write, bindings: [3, 'atomic prefix'] },
+                { text: unresolvedEffect, bindings: [1, 'indirect unproved'] }], { atomic: true, session }),
+            'SQL_POLICY_UNRESOLVED', session.id);
+            const invalidDdl = 'DROP TABLE governed_items';
+            await expectRejected(db.sql(invalidDdl, [], { session }), 'INVALID_OPERATION', session.id);
+            const denied = [...forbidden, write, insertEffect, unresolvedEffect, invalidDdl];
+            assert(business.slice(boundary).every(call => !denied.includes(call.text)));
+            assert(raw.every(text => !denied.includes(text)));
+            assert.deepEqual(await effects(), []);
+            assert.deepEqual(await unresolvedRows(), [[], []]);
+            assert.deepEqual(await catalog(), before);
+            await first.commit();
+        } finally { await first.end(); }
+        const committed = [[1n, 'collection write'], [2n, 'SQL write']];
+        assert.deepEqual(await rows(), committed);
+        const committedCatalog = await catalog();
+        assert.ok(committedCatalog.some(row => row[0] === '__msq_catalog'),
+            'Mapped collection registration must commit along with its row');
+        assert.deepEqual((await oracle.execute("SELECT physicalName,mode FROM __msq_catalog ORDER BY physicalName")).rows,
+            [['governed_items', 'table']]);
+
+        const create = 'CREATE TABLE allowed_transient (id INTEGER PRIMARY KEY)';
+        const counter = async () => (await oracle.execute("SELECT seq FROM sqlite_sequence WHERE name='generated_rows'")).rows;
+        const generated = async () => (await oracle.execute('SELECT id,v FROM generated_rows')).rows;
+        assert.deepEqual(await counter(), []);
+        assert.deepEqual(await generated(), []);
+        const rollback = await root.startSession();
+        try {
+            await rollback.start();
+            const session = rollback.session;
+            const outcomes = await db.sql([{ text: create },
+                { text: 'INSERT INTO allowed_transient VALUES (?)', bindings: [3] },
+                { text: 'INSERT INTO generated_rows(v) VALUES (?)', bindings: ['rolled back'] }], { atomic: true, session });
+            assert.equal(outcomes.outcome, 'pending');
+            assert.equal(outcomes.results[2]?.changes, 1n);
+            assert.equal(outcomes.results[2]?.lastInsertRowid, 1n);
+            assert.deepEqual((await db.sql('SELECT id FROM allowed_transient', [], { session })).rows, [{ id: 3 }]);
+            assert.deepEqual((await db.sql('SELECT id,v FROM generated_rows', [], { session })).rows, [{ id: 1, v: 'rolled back' }]);
+            assert.deepEqual(await catalog(), committedCatalog);
+            assert.deepEqual(await counter(), []);
+            assert.deepEqual(await generated(), []);
+            await rollback.abort();
+        } finally { await rollback.end(); }
+        assert.deepEqual(await catalog(), committedCatalog);
+        assert.deepEqual(await counter(), []);
+        assert.deepEqual(await generated(), []);
+        assert.deepEqual(await rows(), committed);
+        await db.sql(create);
+        assert.equal((await oracle.execute("SELECT type FROM sqlite_schema WHERE name='allowed_transient'")).rows[0]?.[0], 'table');
+        await db.sql('DROP TABLE allowed_transient');
+        assert.deepEqual(await catalog(), committedCatalog);
+
+        const cancel = new AbortController();
+        const insertCanceled = await db.prepare('INSERT INTO governed_items VALUES (?,?) RETURNING id');
+        const iterator = insertCanceled.iterate([3, 'canceled'], { signal: cancel.signal })[Symbol.asyncIterator]();
+        try {
+            assert.deepEqual(await iterator.next(), { done: false, value: { id: 3 } });
+            assert.deepEqual(await rows(), committed);
+            cancel.abort();
+            await assert.rejects(iterator.next(), (error: MonSQLizeError) => {
+                assert.equal(error.code, 'OPERATION_CANCELLED');
+                assert.equal(error.context?.phase, 'execute');
+                assert.equal(error.context?.outcome, 'rolled-back');
+                return true;
+            });
+        } finally {
+            await insertCanceled.finalize();
+        }
+        assert.deepEqual(await rows(), committed);
+        await db.sql(write, [4, 'next lease']);
+        assert.deepEqual(await rows(), [...committed, [4n, 'next lease']]);
+        assert.deepEqual(await effects(), []);
+        assert.deepEqual(await unresolvedRows(), [[], []]);
+        await root.close();
+        native.runtime = observedRuntime;
+        try { await readonly.connect(); } finally { native.runtime = original; }
+        assert.equal(leases.length, 2);
+        assert.equal(leases[1]?.info.readonly, true);
+        assert.equal(await realpath(leases[1]!.info.filename), realFilename);
+        const protectedDb = readonly.db();
+        assert.deepEqual((await protectedDb.sql('SELECT id FROM governed_items ORDER BY id')).rows, [{ id: 1 }, { id: 2 }, { id: 4 }]);
+        const readonlyDispatch = business.length;
+        await expectRejected(protectedDb.sql(write, [5, 'readonly']), 'INVALID_OPERATION');
+        await expectRejected(protectedDb.prepare(write), 'INVALID_OPERATION');
+        assert(business.slice(readonlyDispatch).every(call => call.text !== write));
+        assert(raw.every(text => text !== write));
+        assert.deepEqual(await rows(), [...committed, [4n, 'next lease']]);
+        assert.deepEqual(await catalog(), committedCatalog);
+
+        const version = (await oracle.execute('SELECT sqlite_version()')).rows[0]?.[0];
+        const entry = require.resolve('@monsqlize/sqlite-native');
+        const binding = require.resolve(resolve(dirname(entry), 'prebuild', process.platform + '-' + process.arch, 'binding.node'));
+        assert(require.cache[entry]?.loaded && require.cache[binding]?.loaded);
+        const hash = async (file: string) => createHash('sha256').update(await readFile(file)).digest('hex');
+        t.diagnostic('monsqlize-native-sqlite governance ' + [format, version, native.runtime.bridgeAbi,
+            await hash(entry), await hash(binding), app.info.engineBuildHash].join(' '));
+    });
+
     test(format + ' default SQLite entry: public.sqlite-mapping-sql-session', options, async t => {
         const native: { open(options: object): Promise<NativeConnection> } = require('@monsqlize/sqlite-native');
         const memory = { name: randomUUID() }, archive = { name: randomUUID() };

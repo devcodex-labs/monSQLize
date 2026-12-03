@@ -19,6 +19,7 @@ const sqliteFileSqlCases = new Map([
     ['R13-B-SQL01-sqlite', 'sqlite-native-sql-scalar'],
     ['R13-B-SQL02-sqlite', 'sqlite-native-sql-result'],
     ['R13-B-SQL03-sqlite', 'sqlite-native-sql-prepared-script'],
+    ['R13-B-SQL04-sqlite', 'sqlite-native-sql-governance'],
 ]);
 const frozenSha256 = '3f57923f55ecc9c935ae4f7f31893400cb55cea2a02a0c32ce389163047f04ed';
 const usage = 'Usage: node scripts/validation/run-four-backend-contracts.cjs [--batch=B02|all] [--backends=mongodb,sqlite,postgresql,mysql] [--layer=contract,integration,fault] [--case=ID] [--source=BACKEND] [--target=BACKEND] [--profile=NAME] [--deployment=NAME] [--selection]';
@@ -60,8 +61,14 @@ function frozenEntries(index) {
     return Object.entries(index.sections).flatMap(([kind, rows]) => rows.map(row => {
         const nativeMongoBoundary = kind === 'details' && mongoSqlDetails.has(row.id);
         const nativeSQLiteFile = kind === 'details' && sqliteFileSqlCases.has(row.id);
+        const currentSlice = nativeMongoBoundary || nativeSQLiteFile ? {
+            batch: 'B02', mode: 'current-slice',
+            workItems: row.workItems.filter(id => index.workItems[id] === 'B02'),
+            pendingWorkItems: row.workItems.filter(id => index.workItems[id] !== 'B02'),
+        } : undefined;
         return {
             ...row, kind, backend: row.backend?.toLowerCase(),
+            ...(currentSlice ? { currentSlice } : {}),
             batches: [...new Set(row.workItems.map(id => index.workItems[id]))].sort(),
             layers: nativeMongoBoundary || nativeSQLiteFile ? ['integration'] : row.entries?.map(id => layerFromEntry[id]).filter(Boolean),
             ...(nativeMongoBoundary ? { profile: 'document', deployment: 'managed-local' } : {}),
@@ -95,9 +102,12 @@ function select(entry, filters) {
     return unresolvedFilters.length ? { ...entry, unresolvedFilters } : entry;
 }
 
-function evaluate(entry, selectionOnly) {
+function evaluate(entry, filters) {
     if (entry.unresolvedFilters) return { ...entry, status: 'blocked', reason: 'Filter metadata is unavailable' };
-    if (selectionOnly) return { ...entry, status: 'selected' };
+    if (filters.selection) return { ...entry, status: 'selected' };
+    if (entry.currentSlice && filters.batch !== entry.currentSlice.batch) {
+        return { ...entry, status: 'blocked', reason: 'Executable evidence is limited to the explicit B02 current slice' };
+    }
     if (entry.kind === 'probe') return { ...entry, ...runPublicCase(entry.backend, entry.id) };
     if (entry.kind === 'details' && mongoSqlDetails.has(entry.id)) {
         return { ...entry, ...runPublicCase(entry.backend, 'mongodb-native-sql-boundary') };
@@ -125,7 +135,7 @@ function main() {
     const invalidSelection = !resolved.length || unmatchedCases.length > 0 || unresolvedCases.length > 0;
     const results = matched.map(entry => invalidSelection && !filters.selection && !entry.unresolvedFilters
         ? { ...entry, status: 'blocked', reason: 'Requested case ID did not resolve in the selection' }
-        : evaluate(entry, filters.selection));
+        : evaluate(entry, filters));
     const summary = { selected: results.length, resolved: resolved.length, passed: 0, failed: 0, blocked: 0 };
     for (const entry of results) {
         if (entry.status !== 'selected') summary[entry.status]++;

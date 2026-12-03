@@ -36,6 +36,20 @@ test('all batches select every frozen A04 ID once per section', () => {
     assert.equal(result.summary.passed, 0);
 });
 
+test('frozen SQL detail evidence applies only to an explicit B02 current slice', () => {
+    for (const caseId of ['R13-B-SQL01-mongodb', 'R13-B-SQL01-sqlite']) {
+        for (const batch of ['B03', 'all']) {
+            const output = run(['--batch=' + batch, '--case=' + caseId], 1);
+            assert.deepEqual(output.summary, { selected: 1, resolved: 1, passed: 0, failed: 0, blocked: 1 });
+            assert.deepEqual(output.results[0].currentSlice, {
+                batch: 'B02', mode: 'current-slice', workItems: ['W09'], pendingWorkItems: ['X09'],
+            });
+            assert.match(output.results[0].reason, /explicit B02 current slice/);
+            assert.equal(output.results[0].exitCode, undefined);
+        }
+    }
+});
+
 test('B02 and case filters retain the original scope and require evidence to pass', () => {
     const selected = run(['--batch=B02', '--case=C01'], 1);
     assert.equal(selected.summary.selected, 1);
