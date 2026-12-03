@@ -15,7 +15,7 @@ import {withMySQLCleanupSettlement} from './cleanup-settlement';
 import {attestMySQLDeadlock,captureMySQLOperation,captureMySQLBusinessDispatch,currentMySQLCleanup,observeMySQLSettlement,stampMySQLPreDispatch} from './operation-evidence';
 import type {MySQLOperationToken} from '../../types/internal/mysql-operation';
 
-interface Receipt {readonly owner:MySQLResourceOwner;readonly scope:SqlSource;readonly context:Readonly<SqlExecutionContext>;readonly bindings:readonly SqlBindingValue[];readonly layout:SqlBindingLayout;readonly text:string;readonly readonly:boolean;readonly business:boolean;}
+interface Receipt {readonly owner:MySQLResourceOwner;readonly scope:SqlSource;readonly context:Readonly<SqlExecutionContext>;readonly bindings:readonly SqlBindingValue[];readonly layout:SqlBindingLayout;readonly text:string;readonly readonly:boolean;readonly business:boolean;readonly returnsGeneratedKey?:boolean;}
 const receipts=new WeakMap<SqlExecution,Receipt>();
 interface MetadataProgram {readonly owner:MySQLResourceOwner;readonly scope:SqlSource;readonly context:SqlExecutionContext;readonly run:(lease:MySQLLease)=>Promise<void>;readonly businessText?:string}
 const metadataPrograms=new WeakMap<SqlExecution,MetadataProgram>();
@@ -62,7 +62,7 @@ export function templateExecution(owner:MySQLResourceOwner,context:SqlExecutionC
  const compiled=templateData(template);
  const privateBindings=snapshotSqlBindings(compiled.values,compiled.layout);
  const statement=Object.freeze({text:compiled.text,bindings:snapshotSqlBindings(privateBindings,compiled.layout)});
- receipts.set(statement,{owner,scope:binding.scope,context:Object.freeze({...context}),bindings:privateBindings,layout:compiled.layout,text:compiled.text,readonly:compiled.readonly,business:compiled.business});
+ receipts.set(statement,{owner,scope:binding.scope,context:Object.freeze({...context}),bindings:privateBindings,layout:compiled.layout,text:compiled.text,readonly:compiled.readonly,business:compiled.business,returnsGeneratedKey:compiled.returnsGeneratedKey});
  return statement;
 }
 function sameBindings(left:readonly SqlBindingValue[],right:readonly SqlBindingValue[]):boolean {
@@ -160,6 +160,7 @@ export function mysqlPhysical(owner:MySQLResourceOwner):SqlPhysicalOperations {
     return await lease.controlled(context,async()=>{
     const [rows,fields]=await lease.execute(statement.text,proof.bindings,proof.layout);
     let resultRows:readonly(readonly unknown[])[],columns:SqlDriverResult['columns'],changes=0n;
+    let lastInsertId:bigint|null=null;
     if(Array.isArray(fields)){
      if(!Array.isArray(rows))throw new Error('Actual MySQL result set is malformed');
      columns=fields.map(field=>({name:field.name,nativeType:field.columnType}));
@@ -169,10 +170,15 @@ export function mysqlPhysical(owner:MySQLResourceOwner):SqlPhysicalOperations {
      if(typeof affected==='number'&&Number.isSafeInteger(affected)&&affected>=0)changes=BigInt(affected);
      else if(typeof affected==='string'&&/^\d+$/.test(affected))changes=BigInt(affected);
      else throw new Error('Actual MySQL affected row count is unavailable');
+     if(proof.returnsGeneratedKey){
+      const id=rows?.insertId;
+      if(typeof id==='number'&&Number.isSafeInteger(id)&&id>0)lastInsertId=BigInt(id);
+      else if(typeof id==='string'&&/^[1-9]\d{0,18}$/.test(id))lastInsertId=BigInt(id);
+     }
      columns=[];resultRows=[];
     }
     await actualState();
-    return {columns,rows:resultRows,changes,lastInsertId:null,transactionState:state} satisfies SqlDriverResult;
+    return {columns,rows:resultRows,changes,lastInsertId,transactionState:state} satisfies SqlDriverResult;
     },undefined,proof.business?{kind:'Execute',started:captureMySQLBusinessDispatch(owner)}:undefined);
    }catch(error){throw await failure(error,context,'execute',false,token);}
   });},

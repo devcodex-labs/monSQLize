@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { createHash, randomUUID } = require('node:crypto');
 const { readFileSync } = require('node:fs');
+const { dirname, join } = require('node:path');
 const { test, before, after } = require('node:test');
 const mysql = require('mysql2/promise');
 const { runPublicBusiness } = require('../../contracts/public-business.cjs');
@@ -440,6 +441,187 @@ for (const format of formats) {
         assert.equal(error.context.phase, 'execute');
         assert.equal(error.context.outcome, 'unknown');
         assert.deepEqual((await oracle.query(`SELECT id FROM ${table}`))[0], []);
+    });
+
+    test(format + ' MySQL ordinary mapped inserts return the current native generated identity', async t => {
+        const f = await fixture(t, format, { empty: true }), table = quote(f.database) + '.generated_key';
+        await oracle.query(`CREATE TABLE ${table} (id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, n INT NOT NULL DEFAULT 9)
+            ENGINE=InnoDB AUTO_INCREMENT=9007199254741010 DEFAULT CHARSET=utf8mb4`);
+        const mapping = { mode: 'table', table: 'generated_key', key: { columns: ['id'], kind: 'scalar', codecs: ['bigint'] },
+            fields: { n: { column: 'n', type: 'number' } } };
+        const root = f.root({ mappings: { '["app","items"]': mapping } });
+        const items = (await root.connect()).collection('items');
+        assert.deepEqual(await items.insertOne({}), { acknowledged: true, insertedId: 9007199254741010n });
+        assert.deepEqual(await items.insertOne({ _id: 110n, n: 2 }), { acknowledged: true, insertedId: 110n });
+        assert.deepEqual(await items.insertOne({ n: 11 }), { acknowledged: true, insertedId: 9007199254741011n });
+        assert.deepEqual(await items.findOne({ _id: 9007199254741011n }), { _id: 9007199254741011n, n: 11 });
+        for (const value of [null, undefined, 0n]) {
+            await assert.rejects(items.insertOne({ _id: value, n: 40 }), error => {
+                assert.equal(error.code, 'VALUE_ENCODE_FAILED');
+                assert.equal(error.context.phase, 'validate');
+                assert.equal(error.context.outcome, 'not-started');
+                return true;
+            });
+        }
+        const tx = await root.startSession();
+        await tx.start();
+        try {
+            for (const document of [{ n: 42 }, { _id: 9007199254741999n, n: 43 }]) {
+                await assert.rejects(items.insertOne(document, { session: tx.session }), error => {
+                    assert.equal(error.code, 'INVALID_OPERATION');
+                    assert.equal(error.details.reason, 'ATOMICITY_UNAVAILABLE');
+                    assert.equal(error.context.phase, 'validate');
+                    assert.equal(error.context.outcome, 'not-started');
+                    return true;
+                });
+            }
+            assert.deepEqual(await items.findOne({ _id: 110n }, { session: tx.session }), { _id: 110n, n: 2 });
+            await tx.commit();
+        } finally { await tx.end(); }
+        assert.deepEqual(await items.insertOne({ n: 12 }), { acknowledged: true, insertedId: 9007199254741012n });
+        assert.deepEqual((await oracle.query(`SELECT CAST(id AS CHAR) AS id,n FROM ${table} ORDER BY id`))[0], [
+            { id: '110', n: 2 }, { id: '9007199254741010', n: 9 }, { id: '9007199254741011', n: 11 }, { id: '9007199254741012', n: 12 },
+        ]);
+    });
+
+    test(format + ' MySQL strict collection insert admits a signed key outside the allocator domain', async t => {
+        const f = await fixture(t, format, { empty: true });
+        const [[audit]] = await oracle.query('SELECT @@global.general_log AS enabled,@@global.log_output AS destination');
+        t.after(async () => {
+            try { await oracle.query('SET GLOBAL log_output=?', [audit.destination]); }
+            finally { await oracle.query('SET GLOBAL general_log=?', [Number(audit.enabled)]); }
+        });
+        await oracle.query("SET GLOBAL log_output='TABLE'");
+        await oracle.query('SET GLOBAL general_log=1');
+        const insertStatements = async name => {
+            const prefix = 'INSERT INTO ' + quote(f.database) + '.' + quote(name) + ' ';
+            const [[row]] = await oracle.query(`SELECT COUNT(*) AS inserts FROM mysql.general_log
+                WHERE command_type='Execute' AND LOCATE(?,argument)=1`, [prefix]);
+            return BigInt(row.inserts);
+        };
+        const count = async table => {
+            const [[row]] = await oracle.query('SHOW CREATE TABLE ' + table);
+            return / AUTO_INCREMENT=([0-9]+)/.exec(row['Create Table'])[1];
+        };
+        for (const [name, key, safe] of [['allocator_safe', -3, true], ['allocator_high', 100, false], ['allocator_positive', 9, false]]) {
+            const table = quote(f.database) + '.' + name;
+            await oracle.query(`CREATE TABLE ${table} (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY)
+                ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4`);
+            assert.equal(await count(table), '10');
+            assert.deepEqual((await oracle.query('SELECT id FROM ' + table))[0], []);
+            const mapping = { mode: 'table', table: name, key: { columns: ['id'], kind: 'scalar', codecs: ['number'] } };
+            const root = f.root({ mappings: { '["app","items"]': mapping } });
+            const items = (await root.connect()).collection('items');
+            const tx = await root.startSession();
+            await tx.start();
+            const beforeInserts = await insertStatements(name);
+            try {
+                if (safe) assert.deepEqual(await items.insertOne({ _id: key }, { session: tx.session }), { acknowledged: true, insertedId: key });
+                else await assert.rejects(items.insertOne({ _id: key }, { session: tx.session }), error => error.code === 'INVALID_OPERATION'
+                    && error.details.reason === 'ATOMICITY_UNAVAILABLE' && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+                await tx.commit();
+            } finally { await tx.end(); }
+            assert.equal(await insertStatements(name), beforeInserts + (safe ? 1n : 0n));
+            assert.deepEqual((await oracle.query('SELECT id FROM ' + table))[0], safe ? [{ id: key }] : []);
+            assert.equal(await count(table), '10');
+            await root.close();
+        }
+        const changed = quote(f.database) + '.allocator_step';
+        await oracle.query(`CREATE TABLE ${changed} (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY)
+            ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4`);
+        const mapping = { mode: 'table', table: 'allocator_step', key: { columns: ['id'], kind: 'scalar', codecs: ['number'] } };
+        const [[settings]] = await oracle.query('SELECT @@global.auto_increment_increment AS increment_value,@@global.auto_increment_offset AS offset_value');
+        try {
+            await oracle.query('SET GLOBAL auto_increment_increment=4,auto_increment_offset=3');
+            const root = f.root({ mappings: { '["app","items"]': mapping } });
+            const items = (await root.connect()).collection('items'), tx = await root.startSession();
+            try {
+                const [profile] = await oracle.query(`SELECT v.VARIABLE_NAME AS name,v.VARIABLE_VALUE AS value
+                    FROM performance_schema.variables_by_thread v JOIN performance_schema.threads th ON th.THREAD_ID=v.THREAD_ID
+                    WHERE th.PROCESSLIST_USER=? AND v.VARIABLE_NAME IN ('auto_increment_increment','auto_increment_offset')
+                    ORDER BY v.VARIABLE_NAME`, [f.endpoint.user]);
+                assert.deepEqual(profile, [{ name: 'auto_increment_increment', value: '4' }, { name: 'auto_increment_offset', value: '3' }]);
+                await tx.start();
+                await assert.rejects(items.insertOne({ _id: 9 }, { session: tx.session }), error => error.code === 'INVALID_OPERATION'
+                    && error.details.reason === 'ATOMICITY_UNAVAILABLE' && error.context.phase === 'validate' && error.context.outcome === 'not-started');
+                assert.equal(await insertStatements('allocator_step'), 0n);
+                assert.deepEqual(await items.insertOne({ _id: -9 }, { session: tx.session }), { acknowledged: true, insertedId: -9 });
+                await tx.commit();
+            } finally { try { await tx.end(); } finally { await root.close(); } }
+        } finally { await oracle.query('SET GLOBAL auto_increment_increment=?,auto_increment_offset=?', [settings.increment_value, settings.offset_value]); }
+        assert.deepEqual((await oracle.query('SELECT id FROM ' + changed))[0], [{ id: -9 }]);
+        assert.equal(await count(changed), '10');
+        assert.equal(await insertStatements('allocator_step'), 1n);
+    });
+
+    test(format + ' MySQL generated insert rollback reports possible allocator advance', async t => {
+        const f = await fixture(t, format, { empty: true, tableOnlyPrivileges: true });
+        const table = quote(f.database) + '.allocator_rollback', account = "'" + f.endpoint.user + "'@'127.0.0.1'";
+        await oracle.query(`CREATE TABLE ${table} (id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,n INT NOT NULL, UNIQUE KEY(n))
+            ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4`);
+        await oracle.query(`GRANT SELECT,INSERT ON ${table} TO ${account}`);
+        const mapping = { mode: 'table', table: 'allocator_rollback', key: { columns: ['id'], kind: 'scalar', codecs: ['bigint'] },
+            fields: { n: { column: 'n', type: 'number' } } };
+        const warnings = [], noop = () => {};
+        const logger = { warn(message, context) { warnings.push({ message, context }); }, debug: noop, info: noop, error: noop };
+        const root = f.root({ mappings: { '["app","items"]': mapping } }, { logger });
+        const items = (await root.connect()).collection('items'), blocker = await mysql.createConnection(input.endpoint);
+        let pending;
+        try {
+            await blocker.beginTransaction();
+            await blocker.query(`INSERT INTO ${table}(id,n) VALUES(1,2)`);
+            pending = items.insertOne({ n: 2 }).then(value => ({ value }), error => ({ error }));
+            await f.waitForRowLock();
+            await oracle.query(`REVOKE SELECT ON ${table} FROM ${account}`);
+        } finally { try { await blocker.rollback(); } finally { await blocker.end(); } }
+        const { error } = await pending;
+        assert.equal(error.code, 'MAPPING_STALE');
+        assert.equal(error.details.reason, 'MYSQL_MAPPED_PERMISSION_CHANGED');
+        assert.equal(error.details.autoIncrementMayHaveAdvanced, true);
+        assert.equal(error.context.phase, 'execute');
+        assert.equal(error.context.outcome, 'rolled-back');
+        assert.deepEqual(warnings.filter(event => event.message === 'MySQL AUTO_INCREMENT allocator may have advanced'), [{
+            message: 'MySQL AUTO_INCREMENT allocator may have advanced',
+            context: { backend: 'mysql', operationId: error.context.operationId, phase: 'execute', outcome: 'rolled-back' },
+        }]);
+        assert.deepEqual((await oracle.query('SELECT id FROM ' + table))[0], []);
+        const [[row]] = await oracle.query('SHOW CREATE TABLE ' + table);
+        assert.ok(BigInt(/ AUTO_INCREMENT=([0-9]+)/.exec(row['Create Table'])[1]) > 10n);
+    });
+
+    test(format + ' MySQL confirmed native insert rolls back if its generated key is missing or out of range', async t => {
+        const f = await fixture(t, format, { empty: true });
+        const packets = require(join(dirname(require.resolve('mysql2')), 'lib/packets/index.js'));
+        const NativeResult = packets.ResultSetHeader;
+        for (const [name, fault] of [['allocator_missing', 0], ['allocator_overflow', '9223372036854775808']]) {
+            const table = quote(f.database) + '.' + name;
+            await oracle.query(`CREATE TABLE ${table} (id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY)
+                ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4`);
+            const mapping = { mode: 'table', table: name, key: { columns: ['id'], kind: 'scalar', codecs: ['bigint'] } };
+            const root = f.root({ mappings: { '["app","items"]': mapping } });
+            const items = (await root.connect()).collection('items');
+            const observed = [];
+            // Alter only the generated-key field after mysql2 parses the real
+            // server acknowledgement for this isolated fixture connection.
+            packets.ResultSetHeader = class extends NativeResult {
+                constructor(packet, connection) {
+                    super(packet, connection);
+                    if (connection.config.user === f.endpoint.user && this.affectedRows === 1 && String(this.insertId) === '10') {
+                        observed.push(this.insertId);
+                        this.insertId = fault;
+                    }
+                }
+            };
+            try {
+                await assert.rejects(items.insertOne({}), error => error.code === 'VALUE_DECODE_FAILED'
+                    && error.details.autoIncrementMayHaveAdvanced === true && error.context.phase === 'execute' && error.context.outcome === 'rolled-back');
+            } finally { packets.ResultSetHeader = NativeResult; }
+            assert.deepEqual(observed.map(String), ['10']);
+            assert.deepEqual((await oracle.query('SELECT id FROM ' + table))[0], []);
+            const [[row]] = await oracle.query('SHOW CREATE TABLE ' + table);
+            assert.equal(/ AUTO_INCREMENT=([0-9]+)/.exec(row['Create Table'])[1], '11');
+            await root.close();
+        }
     });
 
     test(format + ' MySQL table admission charges unmapped metadata rows and observes uniqueness settings', async t => {

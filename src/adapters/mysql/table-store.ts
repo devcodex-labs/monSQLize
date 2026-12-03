@@ -1,5 +1,5 @@
 import type { ServerTableMapping } from '../../../types/sql-server';
-import type { MonSQLizeError } from '../../../types/base';
+import type { DatabaseErrorContext, MonSQLizeError } from '../../../types/base';
 import { createError } from '../../core/errors';
 import { attachFailureContext, copyFailureContext } from '../../core/errors/cleanup';
 import type { SqlExecutionContext, SqlSourcePort, SqlUnitOfWork } from '../../core/runtime/sql-port';
@@ -13,14 +13,19 @@ import { assertMySQLCurrentMappedEffects } from './current-effects';
 import { withMySQLMetadataBudget, type MySQLMetadataBudget } from './metadata-budget';
 import type { MySQLObjectWitness } from './object-witness';
 import { withMySQLUnit } from './operation';
-import { stampMySQLPreDispatch } from './operation-evidence';
+import { hasMySQLBusinessDispatch, stampMySQLPreDispatch } from './operation-evidence';
 import type { MySQLResourceOwner } from './owner';
 import { metadataExecution, templateExecution } from './physical';
 import { canonicalMySQLPhysicalName } from './physical-name';
 import { inspectMySQLTable, type MySQLTableLayout } from './table-mapping';
-import { decodeMySQLTableRow, planMySQLTableInsert, planMySQLTablePredicate, type MySQLTableBindings } from './table-values';
+import { decodeMySQLGeneratedKey, decodeMySQLTableRow, planMySQLTableInsert, planMySQLTablePredicate, type MySQLTableBindings } from './table-values';
 
 interface MappingProof { readonly actual: string; readonly witness: MySQLObjectWitness; readonly layout: MySQLTableLayout }
+const allocatorFailures = new WeakMap<Error, DatabaseErrorContext>();
+
+export function mySQLAllocatorFailureContext(error: Error): DatabaseErrorContext | undefined {
+    return allocatorFailures.get(error);
+}
 
 export class MySQLTableStore {
     #mapping?: MappingProof;
@@ -34,9 +39,9 @@ export class MySQLTableStore {
 
     async inspectMapping(context: SqlExecutionContext): Promise<{ readonly actual: string; readonly key: string }> {
         const reading = bindSqlServerTransaction('mysql', deriveSqlReadContext(context), {});
-        const proof = await this.run(reading, false, async (_unit, resolved) => resolved);
-        this.#mapping = proof;
-        return { actual: proof.actual, key: JSON.stringify(proof.layout.keys.map(({ name, type }) => [name, type])) };
+        const { actual, witness, layout } = await this.run(reading, false, async (_unit, resolved) => resolved);
+        this.#mapping = { actual, witness, layout };
+        return { actual, key: JSON.stringify(layout.keys.map(({ name, type }) => [name, type])) };
     }
 
     async insertOne(context: SqlExecutionContext, input: Record<string, unknown>): Promise<{ acknowledged: true; insertedId: unknown }> {
@@ -45,17 +50,38 @@ export class MySQLTableStore {
         });
         const snapshot = this.snapshot(input);
         const writing = context.transactionId === undefined ? bindSqlServerTransaction('mysql', context, {}) : context;
-        return this.run(writing, true, async (unit, proof) => {
+        let allocatorMayHaveAdvanced = false;
+        try { return await this.run(writing, true, async (unit, proof) => {
             let plan;
             try { plan = planMySQLTableInsert(proof.layout, snapshot); }
             catch (error) { throw this.beforeDispatch(writing, error); }
+            const generatedKey = proof.layout.generatedKey, explicitKey = generatedKey && plan.key?.get(generatedKey);
+            // The signed negative key is outside InnoDB's unsigned allocator.
+            const safeKey = (typeof explicitKey === 'bigint' || typeof explicitKey === 'number') && explicitKey < 0;
+            const mayAdvanceAllocator = generatedKey !== undefined && !safeKey;
+            if (mayAdvanceAllocator && writing.transactionId !== undefined) {
+                throw this.beforeDispatch(writing, createError('INVALID_OPERATION', 'MySQL generated-key allocator may advance outside rollback', {
+                    reason: 'ATOMICITY_UNAVAILABLE',
+                }));
+            }
             const statement = compileMappedMySQLQuery(this.source.source.namespace, proof.actual, proof.layout, plan.bindings, 'insert', this.limits.maxBytes);
-            const result = await this.execute(unit, writing, statement);
+            let result;
+            try { result = await this.execute(unit, writing, statement); }
+            finally { allocatorMayHaveAdvanced = mayAdvanceAllocator && hasMySQLBusinessDispatch(writing); }
             if (result.changes !== 1n) throw createError('DATABASE_ERROR', 'MySQL mapped INSERT did not affect its expected row');
-            const row = await this.find(unit, writing, proof, plan.key);
+            const key = plan.key ?? decodeMySQLGeneratedKey(generatedKey, result.lastInsertId);
+            const row = await this.find(unit, writing, proof, key);
             if (!row) throw createError('VALUE_DECODE_FAILED', 'MySQL mapped INSERT did not return a verifiable identity');
             return { acknowledged: true, insertedId: row._id };
-        });
+        }); } catch (error) {
+            if (!allocatorMayHaveAdvanced || !(error instanceof Error)) throw error;
+            const failure = error as MonSQLizeError;
+            if (!failure.context) throw error;
+            const reported = copyFailureContext(failure, failure.context) as MonSQLizeError<object>;
+            reported.details = { ...failure.details, autoIncrementMayHaveAdvanced: true };
+            allocatorFailures.set(reported, failure.context);
+            throw reported;
+        }
     }
 
     async findEqual(context: SqlExecutionContext, input: Readonly<Record<string, unknown>>): Promise<Record<string, unknown> | null> {

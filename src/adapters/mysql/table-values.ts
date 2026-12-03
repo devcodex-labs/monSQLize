@@ -64,8 +64,12 @@ function identity(layout: MySQLTableLayout, value: unknown): Map<MySQLTableColum
     return new Map(layout.keys.map(column => [column, own(compound, column.name) ? convert(column, compound[column.name], false) : failure(false)]));
 }
 
-export function planMySQLTableInsert(layout: MySQLTableLayout, input: Record<string, unknown>): { bindings: MySQLTableBindings; key: MySQLTableBindings } {
-    const key = identity(layout, own(input, '_id') ? input._id : undefined), bindings = new Map(key);
+export function planMySQLTableInsert(layout: MySQLTableLayout, input: Record<string, unknown>): { bindings: MySQLTableBindings; key?: MySQLTableBindings } {
+    const supplied = own(input, '_id');
+    const key = !supplied && layout.generatedKey ? undefined : identity(layout, supplied ? input._id : undefined);
+    // Zero can ask MySQL to generate a different value depending on sql_mode.
+    if (layout.generatedKey && key && (input._id === 0 || input._id === 0n)) return failure(false);
+    const bindings = new Map(key);
     for (const [name, value] of Object.entries(input)) {
         if (name === '_id') continue;
         const column = layout.fields.get(name);
@@ -75,6 +79,11 @@ export function planMySQLTableInsert(layout: MySQLTableLayout, input: Record<str
     const provided = new Set(Array.from(bindings.keys(), column => column.name));
     if (layout.required.some(column => !provided.has(column.name))) return failure(false);
     return { bindings, key };
+}
+
+export function decodeMySQLGeneratedKey(column: MySQLTableColumn | undefined, value: unknown): MySQLTableBindings {
+    if (!column?.autoIncrement || typeof value !== 'bigint' || value <= 0n) return failure(true);
+    return new Map([[column, convert(column, value.toString(), true)]]);
 }
 
 export function planMySQLTablePredicate(layout: MySQLTableLayout, input: Readonly<Record<string, unknown>>): MySQLTableBindings | undefined {

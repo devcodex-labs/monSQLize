@@ -12,6 +12,7 @@ interface TemplateData {
     readonly layout: SqlBindingLayout;
     readonly readonly: boolean;
     readonly business: boolean;
+    readonly returnsGeneratedKey?: boolean;
 }
 
 /** Module-private provenance, independent of any caller-supplied trusted flag. */
@@ -176,6 +177,7 @@ export function compileMappedMySQLQuery(database: string, table: string, resolve
     }
     const bindingLayout: SqlBindingLayout = { backend: 'mysql', style: 'positional', slots };
     const receipt: CompiledTemplate = Object.freeze({ kind: mode === 'find' ? 'table-find' : 'table-insert' });
-    templates.set(receipt, { text, values: snapshotSqlBindings(values, bindingLayout), layout: bindingLayout, readonly: mode === 'find', business: true });
+    const returnsGeneratedKey = mode === 'insert' && resolved.generatedKey !== undefined && !bindings.has(resolved.generatedKey);
+    templates.set(receipt, { text, values: snapshotSqlBindings(values, bindingLayout), layout: bindingLayout, readonly: mode === 'find', business: true, returnsGeneratedKey });
     return receipt;
 }

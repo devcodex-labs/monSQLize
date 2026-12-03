@@ -12,6 +12,7 @@ interface Root { dispatch: number; cleanup?: SqlExecutionContext; live: boolean;
 interface State {
     readonly frame: MySQLOperationFrame; readonly parent?: State; readonly root: Root;
     readonly entry: number; children: Promise<unknown>; live: boolean; accepting: boolean;
+    businessDispatched?: boolean;
 }
 interface Settlement { terminal?: 'committed' | 'rolled-back'; failure?: unknown; }
 const current = new AsyncLocalStorage<State>();
@@ -142,7 +143,16 @@ export function currentMySQLCleanup(owner: MySQLResourceOwner, context: SqlExecu
 /** Called at the actual business command start, after its queue checks. */
 export function captureMySQLBusinessDispatch(owner: MySQLResourceOwner): () => void {
     const state = current.getStore();
-    return () => { if (state?.live && state.root.live && state.frame.owner === owner) state.root.dispatch++; };
+    return () => {
+        if (state?.live && state.root.live && state.frame.owner === owner) {
+            state.root.dispatch++;
+            state.businessDispatched = true;
+        }
+    };
+}
+export function hasMySQLBusinessDispatch(context: SqlExecutionContext): boolean {
+    const state = current.getStore();
+    return !!state?.live && state.frame.context === context && state.businessDispatched === true;
 }
 export function stampMySQLPreDispatch(context: SqlExecutionContext, error: Error): Error {
     const state = current.getStore();

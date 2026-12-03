@@ -12,6 +12,7 @@ interface MySQLTableColumnBase {
     readonly nullable: boolean;
     readonly unsigned: boolean;
     readonly defaultLiteral?: string | null;
+    readonly autoIncrement?: boolean;
 }
 
 export type MySQLTableColumn = MySQLTableColumnBase & (
@@ -23,6 +24,7 @@ export interface MySQLTableLayout {
     readonly keys: readonly MySQLTableColumn[];
     readonly fields: ReadonlyMap<string, MySQLTableColumn>;
     readonly required: readonly MySQLTableColumn[];
+    readonly generatedKey?: MySQLTableColumn;
 }
 
 function invalid(reason: string): never {
@@ -64,6 +66,8 @@ function column(tokens: readonly SqlToken[], binaryCollation: boolean): MySQLTab
     const defaultIndex = tokens.findIndex(token => token.kind === 'word' && token.raw.toUpperCase() === 'DEFAULT');
     const defaultLiteral = defaultIndex < 0 ? undefined : literalDefault(tokens.slice(defaultIndex + 1));
     const attributes = tokens.slice(2, defaultIndex < 0 ? tokens.length : defaultIndex).map(token => token.raw.toUpperCase());
+    const autoIncrement = attributes[attributes.length - 1] === 'AUTO_INCREMENT';
+    if (autoIncrement) attributes.pop();
     const end = attributes.length;
     const nullable = attributes[end - 2] !== 'NOT' || attributes[end - 1] !== 'NULL';
     if (!nullable) attributes.length -= 2;
@@ -71,7 +75,8 @@ function column(tokens: readonly SqlToken[], binaryCollation: boolean): MySQLTab
     const suffix = attributes.join(' '), base = { name, physicalType, nullable, defaultLiteral };
     const bits = integerWidths.get(physicalType);
     const integer = bits && /^(?:\( 1 \)(?: |$))?(UNSIGNED)?$/.exec(suffix);
-    if (integer) return { ...base, type: bits === 64 ? 'bigint' : 'number', width: bits, unsigned: !!integer[1] };
+    if (autoIncrement && (!integer || integer[1] || nullable || defaultLiteral !== undefined)) return invalid('COLUMN_GENERATION_UNPROVED');
+    if (integer) return { ...base, type: bits === 64 ? 'bigint' : 'number', width: bits, unsigned: !!integer[1], autoIncrement };
     if (physicalType === 'DECIMAL') {
         const decimal = /^\( ([1-9][0-9]?) , (0|[1-9][0-9]?) \)$/.exec(suffix);
         if (!decimal) return invalid('COLUMN_NATIVE_DEPENDENCIES');
@@ -111,13 +116,13 @@ export function inspectMySQLTable(mapping: ServerTableMapping, definition: Curre
     if (lex.issues.length || lex.executableComments.length) return invalid('TABLE_DEFINITION');
     const tokens = lex.tokens.filter(token => token.channel === 'code');
     const { clauses, tail } = tableBody(tokens);
-    const collation = /^ENGINE = INNODB DEFAULT CHARSET = UTF8MB4(?: COLLATE = (UTF8MB4_0900_(?:BIN|AI_CI)))?$/.exec(tail);
+    const collation = /^ENGINE = INNODB(?: AUTO_INCREMENT = ([1-9][0-9]{0,19}))? DEFAULT CHARSET = UTF8MB4(?: COLLATE = (UTF8MB4_0900_(?:BIN|AI_CI)))?$/.exec(tail);
     if (!collation) return invalid('TABLE_STORAGE_PROFILE');
     const physical = new Map<string, MySQLTableColumn>();
     const indexes: ReturnType<typeof index>[] = [];
     for (const clause of clauses) {
         if (clause[0]?.kind === 'quoted-identifier') {
-            const entry = column(clause, collation[1] === 'UTF8MB4_0900_BIN');
+            const entry = column(clause, collation[2] === 'UTF8MB4_0900_BIN');
             physical.set(entry.name, entry);
         } else indexes.push(index(clause));
     }
@@ -140,6 +145,10 @@ export function inspectMySQLTable(mapping: ServerTableMapping, definition: Curre
     if (keys.some(key => key.nullable || key.type === 'boolean' || key.physicalType === 'BIGINT' && key.type === 'number')
         || !indexes.some(candidate => candidate.primary && candidate.columns.length === keys.length
         && candidate.columns.every((name, position) => name === keyNames[position]))) return invalid('TABLE_KEY_NOT_PROVED');
+    const autoColumns = [...physical.values()].filter(field => field.autoIncrement);
+    if (autoColumns.length > 1 || autoColumns.length === 1 && (mapping.key.kind !== 'scalar' || keys[0].name !== autoColumns[0].name)
+        || collation[1] && !autoColumns.length) return invalid('TABLE_GENERATED_KEY_NOT_PROVED');
+    const generatedKey = keys[0].autoIncrement ? keys[0] : undefined;
     const fields = new Map<string, MySQLTableColumn>();
     if (mapping.fields) {
         for (const [name, declaration] of Object.entries(mapping.fields)) {
@@ -154,10 +163,10 @@ export function inspectMySQLTable(mapping: ServerTableMapping, definition: Curre
             fields.set(name, field);
         }
     }
-    const required = [...physical.values()].filter(field => !field.nullable && field.defaultLiteral === undefined);
+    const required = [...physical.values()].filter(field => !field.nullable && !field.autoIncrement && field.defaultLiteral === undefined);
     if (mapping.writable !== false) {
         const provided = new Set([...keys, ...fields.values()].map(field => field.name));
         if (required.some(field => !provided.has(field.name))) return invalid('UNMAPPED_REQUIRED_COLUMN');
     }
-    return { keys, fields, required };
+    return { keys, fields, required, generatedKey };
 }

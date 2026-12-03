@@ -5,7 +5,7 @@ import type { InsertOneSimplifiedOptions } from '../../types/collection';
 import type { SqlDatabaseExecutionPort, SqlDatabaseSlice, SqlRootHost } from './runtime-sql-owner';
 import type { RuntimeSqlHostContext } from './runtime-sql-host-factory';
 import { createError } from '../core/errors';
-import { attachFailureContext } from '../core/errors/cleanup';
+import { attachFailureContext, combineCleanupFailure } from '../core/errors/cleanup';
 import { observeSqlCancellation } from '../core/runtime/cancellation';
 import { configRecord, validateConfiguration } from '../core/runtime/config-values';
 import type { SqlExecutionContext } from '../core/runtime/sql-port';
@@ -24,7 +24,7 @@ import { grantMySQLDocumentMapping } from '../adapters/mysql/document-mapping';
 import { isRetryableMySQLDeadlock } from '../adapters/mysql/operation-evidence';
 import { canonicalMySQLPhysicalName } from '../adapters/mysql/physical-name';
 import { MySQLRegisteredDocumentStore } from '../adapters/mysql/registered-document-store';
-import { MySQLTableStore } from '../adapters/mysql/table-store';
+import { mySQLAllocatorFailureContext, MySQLTableStore } from '../adapters/mysql/table-store';
 import { MySQLSourceRegistry, type MySQLDatabaseScope } from '../adapters/mysql/source-registry';
 import { mysqlPendingCollection, mysqlPendingDatabase } from './runtime-mysql-pending-methods';
 
@@ -119,6 +119,21 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
 
     private validated<T>(action: () => T): T {
         try { return action(); } catch (error) { throw this.validation(error); }
+    }
+
+    private reportInsertFailure(error: unknown): unknown {
+        const failure = this.validation(error);
+        if (!(failure instanceof Error)) return failure;
+        const context = mySQLAllocatorFailureContext(failure);
+        if (!context) return failure;
+        try {
+            this.hooks?.logger?.warn('MySQL AUTO_INCREMENT allocator may have advanced', {
+                backend: context.backend, operationId: context.operationId, phase: context.phase, outcome: context.outcome,
+            });
+        } catch (logFailure) {
+            return combineCleanupFailure(failure, logFailure, 'MySQL insert failed and its allocator warning could not be logged');
+        }
+        return failure;
     }
 
     private pending(operation: string, assertCurrent: () => void): never {
@@ -315,7 +330,7 @@ export class MySQLPublicRootHost implements SqlRootHost<'mysql'> {
                             const store = this.store(scope, collection);
                             const snapshot = options.transaction ? this.snapshot(document) : document;
                             return await this.perform(scope, options, false, context => store.insertOne(context, snapshot));
-                        } catch (error) { throw this.validation(error); }
+                        } catch (error) { throw this.reportInsertFailure(error); }
                     },
                     findOne: async (query: Readonly<Record<string, unknown>> = {}, input?: unknown) => {
                         try {
