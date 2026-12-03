@@ -141,6 +141,13 @@ export class SQLiteSourceRegistry {
             }
             group.databases.push(database);
         }
+        // A failed raw reservation must not leave a committed startup catalog.
+        for (const group of groups.values()) {
+            for (const database of group.databases) {
+                this.assertStarting();
+                await group.resources.reserveRaw(database, config);
+            }
+        }
         const orderedGroups = [...groups].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0).map(([, group]) => group);
         const transactions = new Set<SQLiteResources>();
         try {
@@ -176,8 +183,6 @@ export class SQLiteSourceRegistry {
         }
         for (const group of groups.values()) {
             for (const database of group.databases) {
-                this.assertStarting();
-                await group.resources.reserveRaw(database, config);
                 this.assertStarting();
                 const definitions = [...group.mappings].filter(([key]) => JSON.parse(key)[0] === database);
                 const mappingContext = createHash('sha256').update(JSON.stringify([group.source!.source, database,

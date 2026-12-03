@@ -35,6 +35,11 @@ function runtime(Constructor, config) {
     });
 }
 
+function assertCleanup(results, message) {
+    const failures = results.filter(result => result.status === 'rejected');
+    if (failures.length) throw new AggregateError(failures.map(result => result.reason), message);
+}
+
 for (const [firstFormat, secondFormat] of [['cjs', 'esm'], ['esm', 'cjs']]) {
     test(`${firstFormat}/${secondFormat} SQLite borrowed source lease can be reacquired after its runtime closes`, requiresNative, async () => {
         const native = require('@monsqlize/sqlite-native');
@@ -58,7 +63,7 @@ for (const [firstFormat, secondFormat] of [['cjs', 'esm'], ['esm', 'cjs']]) {
             assert.equal(host.closed, false);
             const current = (await second.connect()).collection('stock');
             assert.deepEqual(await current.findOne({ _id: 1 }), { _id: 1, qty: 11 });
-            await assert.rejects(async () => old.insertOne({ _id: 2, qty: 99 }), { code: 'CONNECTION_CLOSED' });
+            assert.throws(() => old.insertOne({ _id: 2, qty: 99 }), { code: 'CONNECTION_CLOSED' });
             await current.insertOne({ _id: 3, qty: 13 });
             await second.close();
 
@@ -67,8 +72,7 @@ for (const [firstFormat, secondFormat] of [['cjs', 'esm'], ['esm', 'cjs']]) {
         } finally {
             const owners = await Promise.allSettled([first?.close(), second?.close()]);
             const connections = await Promise.allSettled([oracle?.close(), host.close()]);
-            const failures = [...owners, ...connections].filter(result => result.status === 'rejected');
-            if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'SQLite test cleanup failed');
+            assertCleanup([...owners, ...connections], 'SQLite test cleanup failed');
         }
     });
 }
@@ -78,14 +82,79 @@ async function withTemporaryDatabase(run) {
     try { await run(filename); }
     finally {
         const files = [filename, filename + '-journal', filename + '-wal', filename + '-shm'];
-        const outcomes = await Promise.allSettled(files.map(file => rm(file, { force: true })));
-        const failures = outcomes.filter(result => result.status === 'rejected');
-        if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'SQLite test file cleanup failed');
+        assertCleanup(await Promise.allSettled(files.map(file => rm(file, { force: true }))), 'SQLite test file cleanup failed');
     }
 }
 
 for (const format of ['cjs', 'esm']) {
-    test(`${format} SQLite readonly file session rejects a write and returns the existing row`, requiresNative, async () => withTemporaryDatabase(async filename => {
+    test(`${format} SQLite failed raw reservation leaves no startup registration and can retry`, requiresNative, async () => {
+        await withTemporaryDatabase(primaryFile => withTemporaryDatabase(async archiveFile => {
+            const native = require('@monsqlize/sqlite-native');
+            const host = await native.open({ filename: primaryFile, create: true, busyTimeoutMS: 5000 });
+            let root;
+            try {
+                await host.execute('PRAGMA foreign_keys=ON');
+                await host.execute('CREATE TABLE stock(id INTEGER PRIMARY KEY,qty INTEGER NOT NULL)');
+                root = runtime(await facade(format), {
+                    source: { connection: host, ownership: 'borrowed' },
+                    databases: { archive: { filename: archiveFile } },
+                    journalMode: 'delete',
+                });
+                const original = native.runtime;
+                const failure = new Error('Second SQLite raw reservation failed');
+                const reserved = [];
+                let attempts = 0;
+                native.runtime = {
+                    ...original,
+                    async openReservedConnection(options, verify) {
+                        if (++attempts === 2) throw failure;
+                        const result = await original.openReservedConnection(options, verify);
+                        reserved.push(result.connection);
+                        return result;
+                    },
+                };
+                try {
+                    const connecting = root.connect();
+                    assert.equal(root.connect(), connecting);
+                    assert.equal(root.connect(), connecting);
+                    await assert.rejects(connecting, error => error === failure);
+                } finally { native.runtime = original; }
+
+                assert.equal(attempts, 2);
+                assert.equal(reserved.length, 1);
+                assert.equal(reserved[0].closed, true);
+                assert.equal(host.closed, false);
+                assert.throws(() => root.db(), { code: 'NOT_CONNECTED' });
+                for (const filename of [primaryFile, archiveFile]) {
+                    const observer = await native.open({ filename, create: false, readonly: true });
+                    try {
+                        assert.deepEqual((await observer.execute(
+                            "SELECT name FROM sqlite_schema WHERE name GLOB '__msq_*'",
+                        )).rows, []);
+                    } finally { await observer.close(); }
+                }
+
+                const { collection } = await root.connect();
+                const stock = collection('stock');
+                const raw = root.db().raw();
+                await stock.insertOne({ _id: 1, qty: 42 });
+                const closing = root.close();
+                assert.equal(root.close(), closing);
+                await closing;
+                assert.equal(raw.closed, true);
+                assert.equal(host.closed, false);
+                assert.deepEqual((await host.execute('SELECT id,qty FROM stock')).rows, [[1n, 42n]]);
+                assert.throws(() => stock.findOne({ _id: 1 }), { code: 'CONNECTION_CLOSED' });
+            } finally {
+                try { await root?.close(); }
+                finally { await host.close(); }
+            }
+        }));
+    });
+}
+
+for (const format of ['cjs', 'esm']) {
+    test(`${format} SQLite readonly file session rejects a write and returns the existing row`, requiresNative, () => withTemporaryDatabase(async filename => {
         const native = require('@monsqlize/sqlite-native');
         const Constructor = await facade(format);
         const seed = await native.open({ filename, create: true });
