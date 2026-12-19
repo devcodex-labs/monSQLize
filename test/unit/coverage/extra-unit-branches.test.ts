@@ -170,16 +170,20 @@ describe('CacheLockManager — addLock string owner and expired cleanup', () => 
         mgr.stop();
     });
 
-    it('cleanupExpiredLocks deletes expired locks (true branch via getStats)', async () => {
+    it('cleanupExpiredLocks deletes expired locks (true branch via getStats)', (context) => {
+        context.mock.timers.enable({ apis: ['Date'], now: 1000 });
         const mgr = new MonSQLize.CacheLockManager({ maxDuration: 1 });
-        mgr.addLock('temp-key', 'owner');
-        assert.ok(mgr.isLocked('temp-key'));
-        // Wait for lock to expire (maxDuration=1ms)
-        await new Promise((r) => setTimeout(r, 5));
-        const stats = mgr.getStats();
-        assert.equal(mgr.isLocked('temp-key'), false);
-        assert.ok(stats.activeLocks === 0);
-        mgr.stop();
+        try {
+            mgr.addLock('temp-key', 'owner');
+            assert.ok(mgr.isLocked('temp-key'));
+            context.mock.timers.tick(2);
+            const stats = mgr.getStats();
+            assert.equal(mgr.isLocked('temp-key'), false);
+            assert.ok(stats.activeLocks === 0);
+        } finally {
+            mgr.stop();
+            context.mock.timers.reset();
+        }
     });
 
     it('releaseLocks removes all locks for a given owner', () => {
