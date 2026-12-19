@@ -7,13 +7,14 @@
 
 ## Unreleased
 
-See the [staging log](./changelogs/unreleased.md) for changes after 4.0.0.
+See the [staging log](./changelogs/unreleased.md) for changes after 4.0.1.
 
 ## Version Overview
 
 | Version | Date | Summary | Details |
 |---------|------|---------|---------|
-| [v4.0.0](./changelogs/v4.0.0.md) | 2026-12-19 | Major security release with MongoDB driver 7.9.1, Node.js 20.19.0 minimum, and BSON 6 Decimal128 compatibility | [View](./changelogs/v4.0.0.md) |
+| [v4.0.1](./changelogs/v4.0.1.md) | 2026-12-19 | MongoDB driver security release with the documentation site dependency fix | [View](./changelogs/v4.0.1.md) |
+| [v4.0.0](./changelogs/v4.0.0.md) | Unpublished | Tagged candidate superseded by v4.0.1 after the documentation audit failed | [Archive](./changelogs/v4.0.0.md) |
 | [v3.6.0](./changelogs/v3.6.0.md) | 2026-11-13 | Minor: BSON int8/int1 vector queries, real Search verification and informational documentation search-index sizes | [View](./changelogs/v3.6.0.md) |
 | [v3.5.4](./changelogs/v3.5.4.md) | 2026-11-13 | Patch with GridFS ownership, streaming, and recovery fixes, a required GridFS idle TTL migration, and support for future Search index statuses | [View](./changelogs/v3.5.4.md) |
 | [v3.5.3](./changelogs/v3.5.3.md) | 2026-11-02 | Patch: GridFS upload/download/resumable-session fixes, idempotent finalize retry (contract change), long Search index wait timeouts and appendChunks cost | [View](./changelogs/v3.5.3.md) |

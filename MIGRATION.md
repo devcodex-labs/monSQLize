@@ -6,7 +6,7 @@ installed package.
 
 ## Upgrade from the published 3.6.0 driver baseline
 
-monSQLize 4.0.0 requires Node.js 20.19.0 or later and uses
+monSQLize 4.0.1 requires Node.js 20.19.0 or later and uses
 `mongodb@7.9.1`. Review any connection strings, pool settings and operation
 options that rely on `timeoutMS` or `timeoutMode`. The driver no longer applies
 these options. `maxTimeMS` applies to server-side execution, and the connection

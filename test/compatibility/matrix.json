@@ -1,6 +1,6 @@
 {
   "generatedAt": "2026-12-19",
-  "packageVersion": "4.0.0",
+  "packageVersion": "4.0.1",
   "support": {
     "node": {
       "declared": ">=20.19.0",

@@ -1,6 +1,6 @@
 # MongoDB 驱动版本兼容性指南
 
-> monSQLize 4.0.0 精确依赖 `mongodb@7.9.1`，要求 Node.js 20.19.0 或更高版本。下方兼容矩阵记录已发布的 3.6.0 基线。
+> monSQLize 4.0.1 精确依赖 `mongodb@7.9.1`，要求 Node.js 20.19.0 或更高版本。下方兼容矩阵记录已发布的 3.6.0 基线。
 >
 > 从 Driver 7.8 起，实验性选项 `timeoutMS` 和 `timeoutMode` 不再生效。连接选项传入 `timeoutMS` 时，驱动保留原有弃用警告。`serverSelectionTimeoutMS` 限制服务器选择时间，`waitQueueTimeoutMS` 限制等待池中连接的时间，`socketTimeoutMS` 限制套接字空闲时间，`maxTimeMS` 限制服务端执行时间。各项适用于独立阶段，请根据实际操作选择对应的限制。monSQLize 的 CountQueue 和事务提交前期限仍适用于各自原有范围。
 >
