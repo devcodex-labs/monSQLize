@@ -3,7 +3,7 @@
 ## Command
 
 ```bash
-# Release and docs tooling require Node.js 22; package consumers remain on Node.js >=18.
+# Release and docs tooling require Node.js 22; the package runtime requires Node.js >=20.19.0.
 npm run release:preflight
 ```
 

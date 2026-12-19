@@ -1,9 +1,9 @@
 {
-  "runtimeNode": ">=18.0.0",
+  "runtimeNode": ">=20.19.0",
   "releaseNodeMajor": 22,
   "majorLines": {
     "eslint": 9,
-    "mongodb": 6,
+    "mongodb": 7,
     "mongodb-memory-server": 10,
     "typescript": 5
   },

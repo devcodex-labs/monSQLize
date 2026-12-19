@@ -32,7 +32,7 @@ export type AccessorWriteContext<TSchema extends Document = Document> = {
     defaults?: RuntimeDefaults;
     logger?: Logger;
     cvFilter<T>(value: T): T;
-    cvDoc<T>(value: T): T;
+    cvDoc<T>(value: T, forInsert?: boolean): T;
     cvUpdate<T>(value: T): T;
     prepareCacheForWrite?(options?: unknown): Promise<void>;
     invalidateAll(options?: unknown): Promise<number>;
@@ -159,7 +159,7 @@ export async function insertOneForAccessor<TSchema extends Document = Document>(
     const startedAt = Date.now();
     try {
         await runPreWriteInvalidation(context, options);
-        result = await insertOneDocument(context.collectionRef, context.cvDoc(doc), stripWriteCacheControlOptions(options));
+        result = await insertOneDocument(context.collectionRef, context.cvDoc(doc, true), stripWriteCacheControlOptions(options));
         markTransactionWrite(options);
     } catch (err: unknown) {
         const mongoErr = err as { code?: number; message?: string };
@@ -218,7 +218,7 @@ export async function insertManyForAccessor<TSchema extends Document = Document>
     let result: Awaited<ReturnType<Collection<TSchema>['insertMany']>>;
     let dispatched = false;
     try {
-        const convertedDocs = documents.map((document) => context.cvDoc(document)) as typeof documents;
+        const convertedDocs = documents.map((document) => context.cvDoc(document, true)) as typeof documents;
         await runPreWriteInvalidation(context, options);
         dispatched = true;
         result = await insertManyDocuments(context.collectionRef, convertedDocs, stripWriteCacheControlOptions(options));
@@ -270,9 +270,7 @@ export async function updateOneForAccessor<TSchema extends Document = Document>(
     assertUpdateDocument(update);
 
     const normalizedFilter = context.cvFilter(filter);
-    const finalUpdate = Array.isArray(update)
-        ? update
-        : context.cvUpdate(update);
+    const finalUpdate = context.cvUpdate(update);
     await runPreWriteInvalidation(context, options);
     const result = await updateOneDocument(context.collectionRef, normalizedFilter, finalUpdate, stripWriteCacheControlOptions(options));
     markTransactionWrite(options);

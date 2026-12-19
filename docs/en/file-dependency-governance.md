@@ -7,7 +7,7 @@ The current root package adopts the **precise version dependency strategy**:
 | `cache-hub` | Exact version `2.2.4` | The root direct dependency and schema-dsl integration share the verified cache runtime baseline |
 | `schema-dsl` | Exact stable version `3.0.5` | Node 18-compatible v3 runtime with a side-effect-free root entry and the isolated `schema-dsl/runtime` entry |
 | `ioredis` | Exact version `5.11.1` | Runtime Redis dependency; enabled only when Redis-backed features are configured |
-| `mongodb-memory-server` | Dev exact version `10.4.3` | Test tooling remains compatible with Node `>=16.20.1`, preserving the package's Node 18 CI contract |
+| `mongodb-memory-server` | Dev exact version `10.4.3` | Test tooling for the MongoDB server matrix |
 
 > The current monSQLize line is pinned to verified registry `schema-dsl@3.0.5`. Local `file:` or workspace resolutions are prohibited from the release lockfile. Historical npm `schema-dsl@2.3.x` artifacts are not accepted as substitutes.
 

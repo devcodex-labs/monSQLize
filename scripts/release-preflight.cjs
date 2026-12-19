@@ -13,7 +13,7 @@ const packageLockPath = path.join(root, 'package-lock.json');
 function ensureReleaseNodeVersion() {
     const major = Number.parseInt(process.versions.node.split('.')[0], 10);
     if (major < 22) {
-        console.error(`[release-preflight] Node.js 22+ is required for the release/docs toolchain; current=${process.version}. The published runtime contract remains Node.js >=18.`);
+        console.error(`[release-preflight] Node.js 22+ is required for the release/docs toolchain; current=${process.version}. The package runtime requires Node.js ${packageJson.engines.node}.`);
         process.exit(1);
     }
 }

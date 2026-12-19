@@ -27,7 +27,7 @@ cd monSQLize
 npm ci  # 推荐使用 ci 保证依赖一致性
 ```
 
-- npm 包运行时合同：Node.js `>=18`；CI 持续验证 Node 18/20/22。
+- npm 包运行时合同：Node.js `>=20.19.0`；CI 验证 Node 20/22。
 - 发布与文档浏览器验证工具链：Node.js 22+。这不会抬高最终用户安装 `monsqlize` 的运行时门槛。
 
 ### 3. 运行当前校验
@@ -180,7 +180,7 @@ async function findOne(filter, options = {}) {
 
 当前仓库已经恢复 TS 重写后的验证链，提交前建议至少关注：
 
-- Node 18/20/22 默认测试矩阵
+- Node 20/22 默认测试矩阵
 - 全局覆盖率与高风险模块 floor
 - MongoDB 7/8 server matrix、DataTask/CLI、生产依赖 license/audit
 - 临时目录中的 CJS/ESM/types/bin 裸包 consumer

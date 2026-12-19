@@ -26,7 +26,7 @@ import { recordTransactionWriteOperation } from './collection-accessor-cache-hel
 type BatchAccessorContext<TSchema extends Document> = {
     collectionRef: Collection<TSchema>;
     cvFilter: <T>(value: T) => T;
-    cvDoc: <T>(value: T) => T;
+    cvDoc: <T>(value: T, forInsert?: boolean) => T;
     cvUpdate: <T>(value: T) => T;
     prepareCacheForWrite?: (options?: unknown) => Promise<void>;
     invalidateAll: (options?: unknown) => Promise<number>;
@@ -65,7 +65,7 @@ export async function insertBatchForAccessor<TSchema extends Document>(
     await runPreWriteInvalidation(context, options);
     let result: InsertBatchResult;
     try {
-        result = await insertBatchDocuments(context.collectionRef, documents.map((document) => context.cvDoc(document)), stripWriteCacheControlOptions(options));
+        result = await insertBatchDocuments(context.collectionRef, documents.map((document) => context.cvDoc(document, true)), stripWriteCacheControlOptions(options));
     } catch (error) {
         await runPostWriteInvalidation(context, options);
         throw error;

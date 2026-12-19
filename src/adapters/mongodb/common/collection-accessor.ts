@@ -101,6 +101,7 @@ import {
     type UpdateBatchResult,
 } from '../writes';
 import { convertObjectIdStrings, convertUpdateDocument } from '../utils/objectid-converter';
+import { normalizeLegacyDecimal128 } from '../utils/legacy-decimal128';
 import {
     invalidateReadCachesAfterWrite as invalidateAccessorReadCachesAfterWrite,
     invalidateReadCachesForNamespace as invalidateAccessorReadCachesForNamespace,
@@ -164,18 +165,19 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         return convertObjectIdStrings(val as unknown, '', 0, new WeakSet(), autoConvertObjectId) as T;
     }
 
-    /** When autoConvertObjectId is enabled, auto-converts plain documents (insert/replace). */
-    private _cvDoc<T>(val: T): T {
+    /** Normalizes values consumed by insert and replace operations. */
+    private _cvDoc<T>(val: T, forInsert = false): T {
         const autoConvertObjectId = this.management.defaults?.autoConvertObjectId;
-        if (!autoConvertObjectId) return val;
-        return convertObjectIdStrings(val as unknown, '', 0, new WeakSet(), autoConvertObjectId) as T;
+        const document = autoConvertObjectId
+            ? convertObjectIdStrings(val as unknown, '', 0, new WeakSet(), autoConvertObjectId) as T : val;
+        return normalizeLegacyDecimal128(document, forInsert);
     }
 
-    /** When autoConvertObjectId is enabled, auto-converts update documents ($set/$push/etc.). */
     private _cvUpdate<T>(val: T): T {
         const autoConvertObjectId = this.management.defaults?.autoConvertObjectId;
-        if (!autoConvertObjectId || Array.isArray(val)) return val;
-        return convertUpdateDocument(val as unknown, autoConvertObjectId) as T;
+        const update = autoConvertObjectId && !Array.isArray(val)
+            ? convertUpdateDocument(val as unknown, autoConvertObjectId) as T : val;
+        return normalizeLegacyDecimal128(update);
     }
 
     private async invalidateReadCachesForNamespace(
@@ -743,8 +745,8 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         this.assertWritePath(operation, 'batch');
         return {
             collectionRef: this.collectionRef,
-            cvFilter: <T>(value: T) => this._cvFilter(value),
-            cvDoc: <T>(value: T) => this._cvDoc(value),
+            cvFilter: <T>(value: T) => normalizeLegacyDecimal128(this._cvFilter(value)),
+            cvDoc: <T>(value: T, forInsert?: boolean) => this._cvDoc(value, forInsert),
             cvUpdate: <T>(value: T) => this._cvUpdate(value),
             prepareCacheForWrite: (options?: unknown) => this.prepareReadCachesBeforeWrite(options),
             invalidateAll: (options?: unknown) => this.invalidateReadCachesAfterWrite(options),
@@ -759,8 +761,8 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
             collectionRef: this.collectionRef,
             defaults: this.management.defaults,
             logger: this.management.logger,
-            cvFilter: <T>(value: T) => this._cvFilter(value),
-            cvDoc: <T>(value: T) => this._cvDoc(value),
+            cvFilter: <T>(value: T) => normalizeLegacyDecimal128(this._cvFilter(value)),
+            cvDoc: <T>(value: T, forInsert?: boolean) => this._cvDoc(value, forInsert),
             cvUpdate: <T>(value: T) => this._cvUpdate(value),
             prepareCacheForWrite: (options?: unknown) => this.prepareReadCachesBeforeWrite(options),
             invalidateAll: (options?: unknown) => this.invalidateReadCachesAfterWrite(options),

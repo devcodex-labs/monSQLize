@@ -7,7 +7,7 @@
 | `cache-hub` | 精确版本 `2.2.4` | 根包 direct dependency 与 schema-dsl 接入共享已验证的缓存运行时基线 |
 | `schema-dsl` | 稳定精确版本 `3.0.5` | Node 18 兼容的 v3 runtime，root 无副作用并保留隔离的 `schema-dsl/runtime` 入口 |
 | `ioredis` | 精确版本 `5.11.1` | Redis 运行时依赖；仅在配置 Redis-backed 能力时启用 |
-| `mongodb-memory-server` | 开发精确版本 `10.4.3` | 测试工具支持 Node `>=16.20.1`，保持包的 Node 18 CI 契约 |
+| `mongodb-memory-server` | 开发精确版本 `10.4.3` | 用于 MongoDB Server 矩阵的测试工具 |
 
 > monSQLize 当前版本线已精确锁定经验证的 registry `schema-dsl@3.0.5`。发布 lockfile 禁止出现本地 `file:` 或 workspace 解析。历史 npm `schema-dsl@2.3.x` 不能作为替代物料。
 

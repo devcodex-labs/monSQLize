@@ -37,7 +37,7 @@
 ### 运行要求
 
 - **monSQLize**: 当前 npm 包 `monsqlize`
-- **Node.js**: ≥ 18.x
+- **Node.js**: >=20.19.0
 - **MongoDB**: ≥ 4.0
 
 ### 架构概览

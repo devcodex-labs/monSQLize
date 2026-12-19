@@ -7,7 +7,7 @@
 
 | 维度 | 当前范围 | 证据 |
 |------|----------|------|
-| Node.js | 18.x / 20.x / 22.x | `.github/workflows/test.yml` + `npm test`（smoke + compatibility + unit + integration）+ `npm run verify:fast` |
+| Node.js | 20.x（20.19.0 或更高版本）/ 22.x | `.github/workflows/test.yml` + `npm test`（smoke + compatibility + unit + integration）+ `npm run verify:fast` |
 | Module | CJS / ESM | `test/smoke/root-cjs.test.ts` / `root-esm.test.ts` 编译后的测试产物 |
 
 ## 默认 server matrix
@@ -15,7 +15,7 @@
 | 维度 | 正式支持 | 证据 |
 |------|----------|------|
 | Node.js | 20.x / 22.x | `test/compatibility/matrix.json` + `npm run test:server-matrix` |
-| MongoDB Driver | 6.x / 7.x | `npm run test:server-matrix` |
+| MongoDB Driver | 7.9.1 | `npm run test:server-matrix` |
 | MongoDB Server | 7.x / 8.x | `mongodb-memory-server` 7.0.37 / 8.0.26 single + replica set 严格矩阵 |
 
 GridFS 是 `<bucket>.files` 与 `<bucket>.chunks` 上的客户端约定。它的集成测试跑在当前 GridFS safety / release-gate 任务中的 `mongodb-memory-server` 7.0.37 和 8.0.26 上。这不会把 MongoDB 4.x，或 7.x / 8.x 以外的服务器，写进本矩阵。本检出内针对 Atlas、atlas-local 或 mongot 的 Search / Vector Search 仍为 UNVERIFIED；memory-server 矩阵不能外推到这些部署。
@@ -42,7 +42,6 @@ GridFS 是 `<bucket>.files` 与 `<bucket>.chunks` 上的客户端约定。它的
 
 | 项目 | 当前状态 |
 |------|----------|
-| Node 18.x server matrix | 已进入公共 CI 基线，但未纳入当前 Driver / Server 正式矩阵 |
 | MongoDB Driver 4.x / 5.x | 仅保留历史兼容参考，未纳入当前正式矩阵 |
 | MongoDB Server 6.x | 已 EOL，仅保留历史验证记录和特性最低版本说明，不进入 v3 发布矩阵 |
 | legacy `lib/**` compat 子路径 | 仅保留迁移期显式回归，不纳入默认门禁与正式支持矩阵 |

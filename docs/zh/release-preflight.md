@@ -3,7 +3,7 @@
 ## 命令
 
 ```bash
-# 发布与文档工具链要求 Node.js 22；包消费者运行时仍为 Node.js >=18。
+# 发布与文档工具链要求 Node.js 22；包运行时要求 Node.js >=20.19.0。
 npm run release:preflight
 ```
 

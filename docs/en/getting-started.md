@@ -20,7 +20,7 @@ npm install monsqlize
 
 ### Requirements
 
-- Node.js 18 or newer.
+- Node.js 20.19.0 or newer.
 - A MongoDB URI, such as `mongodb://localhost:27017`.
 - Optional Redis, SSH tunnel, cache, Model, and sync features are configured only when your application uses them.
 

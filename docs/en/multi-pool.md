@@ -37,7 +37,7 @@ Use this page when your application needs more than one MongoDB connection, such
 ## Runtime requirements
 
 - **monSQLize**: current npm package `monsqlize`
-- **Node.js**: ≥ 18.x
+- **Node.js**: >=20.19.0
 - **MongoDB**: ≥ 4.0
 
 ## Architecture Overview

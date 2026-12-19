@@ -1,8 +1,8 @@
 # Unreleased
 
-## Changes after v3.6.0
+## Changes after v4.0.0
 
-No changes are currently recorded after v3.6.0. See the [3.6.0 release notes](./v3.6.0.md).
+No changes are currently recorded after v4.0.0. See the [4.0.0 release notes](./v4.0.0.md).
 
 ## Archived preparation notes for the 3.3.2 candidate
 

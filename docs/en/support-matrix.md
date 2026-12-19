@@ -7,7 +7,7 @@
 
 | dimensions | current scope | evidence |
 |------|----------|------|
-| Node.js | 18.x / 20.x / 22.x | `.github/workflows/test.yml` + `npm test` (smoke + compatibility + unit + integration) + `npm run verify:fast` |
+| Node.js | 20.x (20.19.0 or later) / 22.x | `.github/workflows/test.yml` + `npm test` (smoke + compatibility + unit + integration) + `npm run verify:fast` |
 | Module | CJS / ESM | `test/smoke/root-cjs.test.ts` / `root-esm.test.ts` compiled test product |
 
 ## Default server matrix
@@ -15,7 +15,7 @@
 | Dimensions | Formal support | Evidence |
 |------|----------|------|
 | Node.js | 20.x / 22.x | `test/compatibility/matrix.json` + `npm run test:server-matrix` |
-| MongoDB Driver | 6.x / 7.x | `npm run test:server-matrix` |
+| MongoDB Driver | 7.9.1 | `npm run test:server-matrix` |
 | MongoDB Server | 7.x / 8.x | strict `mongodb-memory-server` 7.0.37 / 8.0.26 single + replica set matrix |
 
 GridFS is a client convention on `<bucket>.files` and `<bucket>.chunks`. Its integration tests run on `mongodb-memory-server` 7.0.37 and 8.0.26 in the current GridFS safety / release-gate jobs. That does not add MongoDB 4.x, or any server outside 7.x / 8.x, to this matrix. Search and Vector Search against Atlas, atlas-local, or mongot remain UNVERIFIED in this checkout; those deployments are not implied by the memory-server matrix.
@@ -42,7 +42,6 @@ GridFS is a client convention on `<bucket>.files` and `<bucket>.chunks`. Its int
 
 | Project | Current Status |
 |------|----------|
-| Node 18.x server matrix | Has entered the public CI baseline, but is not included in the current Driver / Server official matrix |
 | MongoDB Driver 4.x / 5.x | Only historical compatibility reference is retained and is not included in the current official matrix |
 | MongoDB Server 6.x | EOL; retained only in historical evidence and feature minimum-version notes, not in the v3 release matrix |
 | legacy `lib/**` compat sub-path | Only explicit regressions during the migration period are retained, and are not included in the default access control and formal support matrix |

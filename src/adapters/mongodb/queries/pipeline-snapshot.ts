@@ -1,5 +1,6 @@
 import { BSON } from 'mongodb';
 import { types as utilTypes } from 'node:util';
+import { convertLegacyDecimal128 } from '../utils/legacy-decimal128';
 
 /**
  * Captures pipeline structure before policy checks or asynchronous execution.
@@ -116,6 +117,8 @@ function copyNativeLeaf<T extends object>(value: T, serializeFunctions: boolean)
     if (utilTypes.isRegExp(value)) return new RegExp(value.source, value.flags) as T;
     if (Buffer.isBuffer(value)) return Buffer.from(value) as T;
     if (utilTypes.isUint8Array(value)) return new Uint8Array(value) as T;
+    const converted = convertLegacyDecimal128(value);
+    if (converted !== value) return converted as T;
     const stable = new Proxy(value, {
         get(target, key) {
             if (key === 'toBSON') return undefined;

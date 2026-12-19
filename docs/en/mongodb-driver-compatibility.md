@@ -1,5 +1,11 @@
 # MongoDB driver version compatibility guide
 
+> monSQLize 4.0.0 pins `mongodb@7.9.1` and requires Node.js 20.19.0 or later. The compatibility matrix below records the published 3.6.0 baseline.
+>
+> Starting with Driver 7.8, the experimental `timeoutMS` and `timeoutMode` options have no effect. The driver retains its own deprecation warning for `timeoutMS` supplied in connection options. `serverSelectionTimeoutMS` limits server selection, `waitQueueTimeoutMS` limits waiting for a pooled connection, and `socketTimeoutMS` limits socket inactivity. `maxTimeMS` limits server-side execution. Each setting applies to a separate stage, so use the limit that matches the operation. The existing monSQLize CountQueue and pre-commit transaction deadlines retain their own scope.
+>
+> The managed MongoDB adapter copies recognized BSON 6 Decimal128 values into the active driver format without rounding. This applies to BSON data in plain documents, filters, updates, and aggregation inputs. Compatible BSON 6 ObjectId values and canonical EJSON backups remain supported. For raw driver access, including `collection.raw()`, use BSON classes from a driver compatible with the active MongoDB client.
+
 ## Overview
 
 This document explains how monSQLize handles version differences in the MongoDB Node.js driver and how to ensure compatibility for future driver upgrades.

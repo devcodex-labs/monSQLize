@@ -1,6 +1,6 @@
 {
     "name": "monsqlize",
-    "version": "3.6.0",
+    "version": "4.0.0",
     "description": "TypeScript production data runtime layer for MongoDB today, with cache, transactions, pools, models, sync, and observability",
     "type": "commonjs",
     "main": "./dist/cjs/index.cjs",
@@ -21,6 +21,7 @@
         "./package.json": "./package.json"
     },
     "files": [
+        "changelogs/v4.0.0.md",
         "changelogs/v3.6.0.md",
         "changelogs/v3.5.4.md",
         "changelogs/v3.5.3.md",
@@ -103,7 +104,7 @@
         }
     },
     "engines": {
-        "node": ">=18.0.0"
+        "node": ">=20.19.0"
     },
     "scripts": {
         "check:lint-contract": "node scripts/validation/check-lint-contract.cjs",
@@ -173,7 +174,7 @@
         "async-lock": "1.4.1",
         "cache-hub": "2.2.4",
         "ioredis": "5.11.1",
-        "mongodb": "6.21.0",
+        "mongodb": "7.9.1",
         "schema-dsl": "3.0.5",
         "ssh2": "1.17.0"
     },

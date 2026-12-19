@@ -5,6 +5,7 @@
  * batch splitting, and error aggregation.
  */
 import { createError, ErrorCodes } from '../../../core/errors';
+import { normalizeLegacyDecimal128 } from '../utils/legacy-decimal128';
 
 export function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -71,5 +72,8 @@ export function stripWriteCacheControlOptions<TOptions>(options: TOptions): TOpt
     void _cache;
     void _autoInvalidate;
     void _cacheInvalidate;
+    for (const field of ['arrayFilters', 'let']) {
+        if (Object.prototype.hasOwnProperty.call(driverOptions, field)) driverOptions[field] = normalizeLegacyDecimal128(driverOptions[field]);
+    }
     return driverOptions as TOptions;
 }

@@ -20,7 +20,7 @@ npm install monsqlize
 
 ### 运行前提
 
-- Node.js 18 或更高版本。
+- Node.js 20.19.0 或更高版本。
 - 一个 MongoDB 连接 URI，例如 `mongodb://localhost:27017`。
 - Redis、SSH 隧道、缓存、Model、同步等能力只在你的应用启用对应配置时才需要关注。
 

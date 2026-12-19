@@ -24,7 +24,7 @@ for (const [name, expectedMajor] of Object.entries(policy.majorLines)) {
 }
 
 const testWorkflow = fs.readFileSync(path.join(root, '.github/workflows/test.yml'), 'utf8');
-for (const nodeVersion of ['18.x', '20.x', '22.x']) {
+for (const nodeVersion of ['20.x', '22.x']) {
     if (!testWorkflow.includes(nodeVersion)) failures.push(`CI runtime matrix is missing Node ${nodeVersion}`);
 }
 if (!new RegExp(`release-gate[\\s\\S]+node-version: ['"]?${policy.releaseNodeMajor}\\.x`).test(testWorkflow)) {

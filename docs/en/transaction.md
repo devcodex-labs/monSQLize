@@ -25,7 +25,7 @@ Managed transaction writes stop being accepted as soon as commit or abort begins
 ## Prerequisites
 
 - ✅ MongoDB 4.0+ replica set or sharded cluster
-- ✅ Node.js 18+
+- ✅ Node.js 20.19.0 or newer
 
 ---
 

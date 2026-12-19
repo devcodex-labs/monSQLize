@@ -5,7 +5,7 @@ Database-native production data runtime layer for TypeScript services. monSQLize
 [![npm version](https://img.shields.io/npm/v/monsqlize.svg)](https://www.npmjs.com/package/monsqlize)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 [![MongoDB](https://img.shields.io/badge/MongoDB-7.x%20%2F%208.x-green.svg)](https://www.mongodb.com/)
-[![Node.js](https://img.shields.io/badge/Node.js-18%2B-brightgreen)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-20.19.0%2B-brightgreen)](https://nodejs.org/)
 
 Documentation: [English](https://devcodex-labs.github.io/monSQLize/) · [简体中文](https://devcodex-labs.github.io/monSQLize/zh/)
 Quick path: [Installation](https://devcodex-labs.github.io/monSQLize/getting-started) · [Basic Usage](https://devcodex-labs.github.io/monSQLize/basic-operations)
@@ -14,9 +14,9 @@ Upgrade and security: [Migration Guide](./MIGRATION.md) · [Private Vulnerabilit
 
 The npm `latest` dist-tag and GitHub Pages are the stable channel; `main` may contain the next release. Pages deployment accepts only a versioned Git tag whose package version is already present on npm, so unpublished APIs are not promoted as stable documentation. The Google site ownership verification file is copied separately from the workflow commit, with its source commit and content hash recorded in the deployment summary.
 
-This source tree targets **3.6.0**. The [3.6.0 notes](./changelogs/v3.6.0.md) cover BSON int8/int1 vector queries and the opt-in real Search verification matrix. The [3.5.4 notes](./changelogs/v3.5.4.md) cover GridFS ownership and recovery fixes, the required GridFS writer drain and TTL migration, and support for future Search index statuses. Version 3.5.0 added GridFS buckets on `msq.gridfs()` and `model.gridfs()`, and 3.4.0 added the Search index lifecycle API for Atlas Search and Vector Search. The [3.3.2 notes](./changelogs/v3.3.2.md) and [migration guide](./MIGRATION.md) cover the cache, Model, pagination and sync fixes, including cold-cache upgrades and checkpoint rollback limits. The 3.3.2 upgrade guide is available in [English](https://github.com/devcodex-labs/monSQLize/blob/main/docs/en/upgrade-3.3.2.md) and [简体中文](https://github.com/devcodex-labs/monSQLize/blob/main/docs/zh/upgrade-3.3.2.md). Verify the immutable tag and npm version before deployment.
+This source tree targets **4.0.0**. See the [4.0.0 security release notes](./changelogs/v4.0.0.md) for the MongoDB driver update and migration requirements. The [3.6.0 notes](./changelogs/v3.6.0.md) cover BSON int8/int1 vector queries and the opt-in real Search verification matrix. The [3.5.4 notes](./changelogs/v3.5.4.md) cover GridFS ownership and recovery fixes, the required GridFS writer drain and TTL migration, and support for future Search index statuses. Version 3.5.0 added GridFS buckets on `msq.gridfs()` and `model.gridfs()`, and 3.4.0 added the Search index lifecycle API for Atlas Search and Vector Search. The [3.3.2 notes](./changelogs/v3.3.2.md) and [migration guide](./MIGRATION.md) cover the cache, Model, pagination and sync fixes, including cold-cache upgrades and checkpoint rollback limits. The 3.3.2 upgrade guide is available in [English](https://github.com/devcodex-labs/monSQLize/blob/main/docs/en/upgrade-3.3.2.md) and [简体中文](https://github.com/devcodex-labs/monSQLize/blob/main/docs/zh/upgrade-3.3.2.md). Verify the immutable tag and npm version before deployment.
 
-This development source is pinned to verified registry `schema-dsl@3.0.5`. The v3 package remains subject to the full release gate before an immutable tag and npm publication.
+This development source is pinned to verified registry `schema-dsl@3.0.5`. The v4 package remains subject to the full release gate before an immutable tag and npm publication.
 
 ```bash
 npm install monsqlize
@@ -48,7 +48,7 @@ The current stable adapter is MongoDB. MySQL and PostgreSQL adapters are next: t
 
 ## Runtime Consistency Contract
 
-monSQLize coordinates cache, transactions, sync, and queues inside the runtime, but it does not provide a global strict-consistency kernel. MongoDB transactions keep MongoDB session ACID semantics. Query caching is opt-in, and write-side cache invalidation is explicit: use `cache.invalidate` for precise entries or `autoInvalidate` / `cache.autoInvalidate` for broad invalidation. Cache invalidation runs after successful writes or transaction commit and is best-effort; Redis/L2 cache and Pub/Sub invalidation provide eventual cross-instance coherence rather than atomic cache/DB commits. Change Stream sync is at-least-once; custom targets should be idempotent by change event `_id`, and `sync.idempotency` can record per-target replay markers when a durable store is provided. Transaction cache locks are process-local in the current v3 runtime; use explicit business coordination, idempotency/fencing, or cache bypassing for cross-instance strict flows.
+monSQLize coordinates cache, transactions, sync, and queues inside the runtime, but it does not provide a global strict-consistency kernel. MongoDB transactions keep MongoDB session ACID semantics. Query caching is opt-in, and write-side cache invalidation is explicit: use `cache.invalidate` for precise entries or `autoInvalidate` / `cache.autoInvalidate` for broad invalidation. Cache invalidation runs after successful writes or transaction commit and is best-effort; Redis/L2 cache and Pub/Sub invalidation provide eventual cross-instance coherence rather than atomic cache/DB commits. Change Stream sync is at-least-once; custom targets should be idempotent by change event `_id`, and `sync.idempotency` can record per-target replay markers when a durable store is provided. Transaction cache locks are process-local in the current runtime; use explicit business coordination, idempotency/fencing, or cache bypassing for cross-instance strict flows.
 
 ## Write Path Policy
 
@@ -92,7 +92,7 @@ monSQLize is usually not the best first choice for pure write-heavy workloads, e
 npm install monsqlize
 ```
 
-Use Node.js 18 or newer and provide a MongoDB connection URI. Optional Redis, SSH tunnel, cache, Model, and sync features are configured only when your application enables them.
+Use Node.js 20.19.0 or newer and provide a MongoDB connection URI. Upgrading from the published 3.6.0 driver baseline? See the [driver migration notes](./MIGRATION.md#upgrade-from-the-published-360-driver-baseline). Optional Redis, SSH tunnel, cache, Model, and sync features are configured only when your application enables them.
 
 ## Quick Start
 
@@ -600,8 +600,8 @@ The v3 line has been validated against the workspace consumers `chat`, `payment`
 
 | Surface | Current Support |
 |---|---|
-| Node.js | `>=18.0.0`; CI covers Node 18 / 20 / 22. |
-| MongoDB driver | `mongodb@6.21.0` runtime baseline; driver 7.7.0 has additional compatibility coverage. |
+| Node.js | `>=20.19.0`; CI covers Node 20 / 22. |
+| MongoDB driver | `mongodb@7.9.1` runtime dependency. |
 | MongoDB server | Memory-server based 7.x / 8.x validation is covered by the strict project test matrix. |
 | Module systems | CommonJS and ESM are both validated. |
 | TypeScript | Public declarations are published from `dist/types/index.d.ts`. |
@@ -618,7 +618,7 @@ See the current support and verification documents:
 
 ## Documentation
 
-Current TypeScript documentation and examples are the source of truth for the v3 package:
+Current TypeScript documentation and examples are the source of truth for the v4 package:
 
 - Complete docs: [English](https://devcodex-labs.github.io/monSQLize/) · [简体中文](https://devcodex-labs.github.io/monSQLize/zh/)
 - Constructor configuration: [English](https://devcodex-labs.github.io/monSQLize/configuration) · [简体中文](https://devcodex-labs.github.io/monSQLize/zh/configuration)

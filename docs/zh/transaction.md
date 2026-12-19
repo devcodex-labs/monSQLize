@@ -23,7 +23,7 @@ monSQLize 在 MongoDB driver session 之上提供 `withTransaction()` 与 `start
 ### 前置要求
 
 - ✅ MongoDB 4.0+ 副本集或分片集群
-- ✅ Node.js 18+
+- ✅ Node.js 20.19.0 或更高版本
 
 ---
 

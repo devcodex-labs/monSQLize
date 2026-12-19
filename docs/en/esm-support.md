@@ -364,8 +364,7 @@ const moduleValue = await import('./module.js');
 
 | Node.js version | CommonJS | ES Module |
 |-----------------|----------|-----------|
-| 18.x | Supported | Supported |
-| 20.x | Supported | Supported |
+| 20.19.0+ (20.x) | Supported | Supported |
 | 22.x | Supported | Supported |
 
 ---
@@ -393,5 +392,5 @@ const moduleValue = await import('./module.js');
 
 ---
 
-**Version requirement**: Node.js >= 18.0.0  
+**Version requirement**: Node.js >= 20.19.0
 **Recommended versions**: Node.js 20.x or 22.x LTS

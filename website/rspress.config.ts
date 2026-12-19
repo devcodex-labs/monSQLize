@@ -147,7 +147,7 @@ const englishFooterMessage = `
     <div>
       <h2>Runtime</h2>
       <span>Apache-2.0</span>
-      <span>Node.js 18+</span>
+      <span>Node.js 20.19.0+</span>
       <span>MongoDB adapter stable</span>
       <span>TypeScript ready</span>
     </div>
@@ -190,7 +190,7 @@ const chineseFooterMessage = `
     <div>
       <h2>运行基线</h2>
       <span>Apache-2.0</span>
-      <span>Node.js 18+</span>
+      <span>Node.js 20.19.0+</span>
       <span>MongoDB adapter stable</span>
       <span>TypeScript ready</span>
     </div>
