@@ -1,18 +1,19 @@
 # CHANGELOG
 
 > See the [3.5.4 release notes](./changelogs/v3.5.4.md) for the GridFS upgrade procedure. Check the npm registry and version tag before deployment.
-> **Last updated**: 2026-12-19
+> **Last updated**: 2026-12-31
 
 ---
 
 ## Unreleased
 
-See the [staging log](./changelogs/unreleased.md) for changes after 4.0.1.
+See the [staging log](./changelogs/unreleased.md) for changes after 4.0.2.
 
 ## Version Overview
 
 | Version | Date | Summary | Details |
 |---------|------|---------|---------|
+| [v4.0.2](./changelogs/v4.0.2.md) | 2026-12-31 | MongoDB transaction shutdown, batch and cache-lock fixes, and streaming pagination corrections | [View](./changelogs/v4.0.2.md) |
 | [v4.0.1](./changelogs/v4.0.1.md) | 2026-12-19 | MongoDB driver security release with the documentation site dependency fix | [View](./changelogs/v4.0.1.md) |
 | [v4.0.0](./changelogs/v4.0.0.md) | Unpublished | Tagged candidate superseded by v4.0.1 after the documentation audit failed | [Archive](./changelogs/v4.0.0.md) |
 | [v3.6.0](./changelogs/v3.6.0.md) | 2026-11-13 | Minor: BSON int8/int1 vector queries, real Search verification and informational documentation search-index sizes | [View](./changelogs/v3.6.0.md) |

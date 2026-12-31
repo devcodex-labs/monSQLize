@@ -464,20 +464,6 @@ export async function invalidateReadCachesForNamespace(
     return applyCacheInvalidationIntents(queryCache, patternsToIntents(buildReadCacheInvalidationPatterns(dbName, collectionName, defaults, operation)));
 }
 
-export async function prepareReadCachesBeforeWrite(
-    queryCache: QueryCacheLike | null | undefined,
-    dbName: string,
-    collectionName: string,
-    defaults: RuntimeDefaults | undefined,
-    options?: unknown,
-): Promise<void> {
-    void queryCache;
-    void dbName;
-    void collectionName;
-    void defaults;
-    void options;
-}
-
 export async function clearReadCacheBarrierAfterWrite(
     queryCache: QueryCacheLike | null | undefined,
     dbName: string,

@@ -4,6 +4,17 @@ Start with the section that covers your installed version. Review the
 operational boundaries that intersect your application before changing the
 installed package.
 
+## Upgrade from 4.0.1 to 4.0.2
+
+Await `collection.findPage({ stream: true })` before consuming the stream. Wait
+for managed operations to complete before calling `commit()`. Transaction
+shutdown can outlast the work deadline while it drains driver operations and
+closes active cursors in sequence.
+
+During a mixed-version rollout, use collection-level
+`invalidate('findPage')` for collections that combine cursors with
+`offsetJump`. See the [4.0.2 release notes](./changelogs/v4.0.2.md).
+
 ## Upgrade from the published 3.6.0 driver baseline
 
 monSQLize 4.0.1 requires Node.js 20.19.0 or later and uses

@@ -171,6 +171,7 @@ export function buildFindPageCacheKey<TSchema extends Document = Document>(
         totals: options.totals,
         jump: options.jump,
         offsetJump: options.offsetJump,
+        ...((options.after || options.before) && options.offsetJump?.enable === true ? { cursorRoute: 1 } : {}),
         maxTimeMS: (ext.maxTimeMS as number | undefined) ?? defaults.maxTimeMS,
         cursorTypes: {
             ...(defaults.cursorTypes ?? {}),

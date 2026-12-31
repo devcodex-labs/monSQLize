@@ -1,6 +1,16 @@
 {
-  "generatedAt": "2026-12-19",
-  "packageVersion": "4.0.1",
+  "generatedAt": "2026-12-31",
+  "packageVersion": "4.0.2",
+  "candidateEvidence": {
+    "runtime": "Node.js 24.24.0 on Ubuntu",
+    "mongodbDriver": "7.9.1",
+    "replicaSetVersions": ["7.0.37", "8.0.26"],
+    "verified": [
+      "Managed transaction and multi-cursor shutdown regressions",
+      "CommonJS, ESM and both TypeScript declaration entries in a packed consumer"
+    ],
+    "historicalEvidence": "The runtime, driver and server compatibility evidence below includes prior releases. Use candidate CI for verification of the release commit."
+  },
   "support": {
     "node": {
       "declared": ">=20.19.0",

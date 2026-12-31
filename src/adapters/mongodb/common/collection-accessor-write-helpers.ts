@@ -23,7 +23,7 @@ import {
     updateOneDocument,
 } from '../writes';
 import { stripWriteCacheControlOptions } from '../writes/write-utils';
-import { recordTransactionWriteOperation } from './collection-accessor-cache-helpers';
+import { recordTransactionWriteOperation as markTransactionWrite } from './collection-accessor-cache-helpers';
 
 export type AccessorWriteContext<TSchema extends Document = Document> = {
     dbName: string;
@@ -34,7 +34,6 @@ export type AccessorWriteContext<TSchema extends Document = Document> = {
     cvFilter<T>(value: T): T;
     cvDoc<T>(value: T, forInsert?: boolean): T;
     cvUpdate<T>(value: T): T;
-    prepareCacheForWrite?(options?: unknown): Promise<void>;
     invalidateAll(options?: unknown): Promise<number>;
 };
 
@@ -132,22 +131,6 @@ async function runPostWriteInvalidation<TSchema extends Document>(
     }
 }
 
-function markTransactionWrite(options?: unknown): void {
-    recordTransactionWriteOperation(options);
-}
-
-async function runPreWriteInvalidation<TSchema extends Document>(
-    context: AccessorWriteContext<TSchema>,
-    options?: unknown,
-): Promise<void> {
-    try {
-        await context.prepareCacheForWrite?.(options);
-    } catch (error) {
-        context.logger?.warn?.('[write] pre-write cache invalidation failed', error);
-        throw createError(ErrorCodes.WRITE_ERROR, 'pre-write cache invalidation failed', undefined, error as Error);
-    }
-}
-
 export async function insertOneForAccessor<TSchema extends Document = Document>(
     context: AccessorWriteContext<TSchema>,
     doc: Parameters<Collection<TSchema>['insertOne']>[0],
@@ -158,7 +141,6 @@ export async function insertOneForAccessor<TSchema extends Document = Document>(
     let result: Awaited<ReturnType<Collection<TSchema>['insertOne']>>;
     const startedAt = Date.now();
     try {
-        await runPreWriteInvalidation(context, options);
         result = await insertOneDocument(context.collectionRef, context.cvDoc(doc, true), stripWriteCacheControlOptions(options));
         markTransactionWrite(options);
     } catch (err: unknown) {
@@ -219,7 +201,6 @@ export async function insertManyForAccessor<TSchema extends Document = Document>
     let dispatched = false;
     try {
         const convertedDocs = documents.map((document) => context.cvDoc(document, true)) as typeof documents;
-        await runPreWriteInvalidation(context, options);
         dispatched = true;
         result = await insertManyDocuments(context.collectionRef, convertedDocs, stripWriteCacheControlOptions(options));
         markTransactionWrite(options);
@@ -271,7 +252,6 @@ export async function updateOneForAccessor<TSchema extends Document = Document>(
 
     const normalizedFilter = context.cvFilter(filter);
     const finalUpdate = context.cvUpdate(update);
-    await runPreWriteInvalidation(context, options);
     const result = await updateOneDocument(context.collectionRef, normalizedFilter, finalUpdate, stripWriteCacheControlOptions(options));
     markTransactionWrite(options);
     if (result.modifiedCount > 0 || result.upsertedCount > 0 || result.upsertedId != null) {
@@ -291,7 +271,6 @@ export async function updateManyForAccessor<TSchema extends Document = Document>
 
     const convertedFilter = context.cvFilter(filter);
     const convertedUpdate = context.cvUpdate(update);
-    await runPreWriteInvalidation(context, options);
     let result: Awaited<ReturnType<Collection<TSchema>['updateMany']>>;
     try {
         result = await updateManyDocuments(context.collectionRef, convertedFilter, convertedUpdate, stripWriteCacheControlOptions(options));
@@ -315,7 +294,6 @@ export async function replaceOneForAccessor<TSchema extends Document = Document>
     assertObjectArgument(filter, 'filter', 'filter must be a non-empty object');
     assertReplacementDocument(replacement);
 
-    await runPreWriteInvalidation(context, options);
     const result = await replaceOneDocument(context.collectionRef, context.cvFilter(filter), context.cvDoc(replacement), stripWriteCacheControlOptions(options));
     markTransactionWrite(options);
     await runPostWriteInvalidation(context, options);
@@ -331,7 +309,6 @@ export async function findOneAndReplaceForAccessor<TSchema extends Document = Do
     assertObjectArgument(filter, 'filter', 'filter must be a non-empty object');
     assertReplacementDocument(replacement);
 
-    await runPreWriteInvalidation(context, options);
     const result = await findOneAndReplaceDocument(context.collectionRef, context.cvFilter(filter), context.cvDoc(replacement), stripWriteCacheControlOptions(options));
     markTransactionWrite(options);
     if (result != null || (options as { upsert?: boolean } | undefined)?.upsert === true) {
@@ -349,7 +326,6 @@ export async function findOneAndUpdateForAccessor<TSchema extends Document = Doc
     assertObjectArgument(filter, 'filter', 'filter must be a non-empty object');
     assertUpdateDocument(update);
 
-    await runPreWriteInvalidation(context, options);
     const result = await findOneAndUpdateDocument(context.collectionRef, context.cvFilter(filter), context.cvUpdate(update), stripWriteCacheControlOptions(options));
     markTransactionWrite(options);
     if (result != null || (options as { upsert?: boolean } | undefined)?.upsert === true) {
@@ -365,7 +341,6 @@ export async function findOneAndDeleteForAccessor<TSchema extends Document = Doc
 ): ReturnType<Collection<TSchema>['findOneAndDelete']> {
     assertObjectArgument(filter, 'filter', 'filter must be a non-empty object');
 
-    await runPreWriteInvalidation(context, options);
     const result = await findOneAndDeleteDocument(context.collectionRef, context.cvFilter(filter), stripWriteCacheControlOptions(options));
     markTransactionWrite(options);
     if (result) {
@@ -386,7 +361,6 @@ export async function upsertOneForAccessor<TSchema extends Document = Document>(
     const updateDoc = Object.keys(update as Record<string, unknown>).some((key) => key.startsWith('$'))
         ? update
         : { $set: update as Record<string, unknown> };
-    await runPreWriteInvalidation(context, options);
     const result = await upsertOneDocument(
         context.collectionRef,
         context.cvFilter(filter),
@@ -408,7 +382,6 @@ export async function deleteOneForAccessor<TSchema extends Document = Document>(
 ): ReturnType<Collection<TSchema>['deleteOne']> {
     assertObjectArgument(filter, 'filter', 'filter must be an object');
 
-    await runPreWriteInvalidation(context, options);
     const result = await deleteOneDocument(context.collectionRef, context.cvFilter(filter), stripWriteCacheControlOptions(options));
     markTransactionWrite(options);
     if (result.deletedCount > 0) {
@@ -424,7 +397,6 @@ export async function deleteManyForAccessor<TSchema extends Document = Document>
 ): ReturnType<Collection<TSchema>['deleteMany']> {
     assertObjectArgument(filter, 'filter', 'filter must be a non-empty object');
 
-    await runPreWriteInvalidation(context, options);
     const result = await deleteManyDocuments(context.collectionRef, context.cvFilter(filter), stripWriteCacheControlOptions(options));
     markTransactionWrite(options);
     if (result.deletedCount > 0) {

@@ -137,7 +137,7 @@ Used to obtain the total number and total page number information.
 
 ### Streaming mode return
 
-When `stream: true` is used, a MongoDB Cursor Stream object is returned, and the streaming API can be used:
+Await `findPage({ stream: true })` to obtain a readable stream. The effective page limit caps the input and output of a supplied pipeline. A `before` cursor streams in reverse traversal order. When both cursors are supplied, `after` takes precedence. A cursor takes precedence over `offsetJump`.
 
 ```javascript
 const stream = await collection('users').findPage({
@@ -1113,6 +1113,7 @@ await collection('products').invalidate();
 **Cache key distinction**:
 - Matching query, normalized sort, limit, projection, pipeline, cursor and cursor strategy can reuse results within the same cache scope.
 - Different query conditions will generate different cache keys
+- During a mixed-version rollout, use collection-level `invalidate("findPage")` for affected collections that combine a cursor with `offsetJump`. Older writers do not know the versioned key for that combination.
 - Custom normalizers need a stable version for page-result caching and automatic bookmark reuse; raw key formats are internal. See [Cache Invalidation](./cache-invalidation.md).
 
 ```javascript

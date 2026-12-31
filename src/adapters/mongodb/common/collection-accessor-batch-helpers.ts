@@ -21,14 +21,13 @@ import {
     type UpdateBatchResult,
 } from '../writes';
 import { stripWriteCacheControlOptions } from '../writes/write-utils';
-import { recordTransactionWriteOperation } from './collection-accessor-cache-helpers';
+import { recordTransactionWriteOperation as markTransactionWrite } from './collection-accessor-cache-helpers';
 
 type BatchAccessorContext<TSchema extends Document> = {
     collectionRef: Collection<TSchema>;
     cvFilter: <T>(value: T) => T;
     cvDoc: <T>(value: T, forInsert?: boolean) => T;
     cvUpdate: <T>(value: T) => T;
-    prepareCacheForWrite?: (options?: unknown) => Promise<void>;
     invalidateAll: (options?: unknown) => Promise<number>;
 };
 
@@ -39,21 +38,6 @@ async function runPostWriteInvalidation<TSchema extends Document>(
     try { await context.invalidateAll(options); } catch { /* Preserve the original write result or error. */ }
 }
 
-function markTransactionWrite(options?: unknown): void {
-    recordTransactionWriteOperation(options);
-}
-
-async function runPreWriteInvalidation<TSchema extends Document>(
-    context: BatchAccessorContext<TSchema>,
-    options?: unknown,
-): Promise<void> {
-    try {
-        await context.prepareCacheForWrite?.(options);
-    } catch (error) {
-        throw createError(ErrorCodes.WRITE_ERROR, 'pre-write cache invalidation failed', undefined, error as Error);
-    }
-}
-
 export async function insertBatchForAccessor<TSchema extends Document>(
     context: BatchAccessorContext<TSchema>,
     documents: TSchema[],
@@ -62,7 +46,6 @@ export async function insertBatchForAccessor<TSchema extends Document>(
     if (!Array.isArray(documents)) {
         throw createError(ErrorCodes.INVALID_ARGUMENT, 'documents must be an array');
     }
-    await runPreWriteInvalidation(context, options);
     let result: InsertBatchResult;
     try {
         result = await insertBatchDocuments(context.collectionRef, documents.map((document) => context.cvDoc(document, true)), stripWriteCacheControlOptions(options));
@@ -81,7 +64,6 @@ export async function updateBatchForAccessor<TSchema extends Document>(
     update: Parameters<Collection<TSchema>['updateMany']>[1],
     options?: UpdateBatchOptions & Parameters<Collection<TSchema>['updateMany']>[2],
 ): Promise<UpdateBatchResult> {
-    await runPreWriteInvalidation(context, options);
     let result: UpdateBatchResult;
     try {
         result = await updateBatchDocuments(context.collectionRef, context.cvFilter(filter), context.cvUpdate(update), stripWriteCacheControlOptions(options));
@@ -101,7 +83,6 @@ export async function deleteBatchForAccessor<TSchema extends Document>(
     filter: Parameters<Collection<TSchema>['find']>[0],
     options?: UpdateBatchOptions & Parameters<Collection<TSchema>['deleteMany']>[1],
 ): Promise<DeleteBatchResult> {
-    await runPreWriteInvalidation(context, options);
     let result: DeleteBatchResult;
     try {
         result = await deleteBatchDocuments(context.collectionRef, context.cvFilter(filter), stripWriteCacheControlOptions(options));
@@ -123,9 +104,9 @@ export async function incrementOneForAccessor<TSchema extends Document>(
     incrementOrOptions?: number | IncrementOneOptions,
     maybeOptions?: IncrementOneOptions,
 ): Promise<IncrementOneResult<TSchema>> {
-    await runPreWriteInvalidation(context, typeof incrementOrOptions === 'object' && incrementOrOptions !== null
+    const options = typeof incrementOrOptions === 'object' && incrementOrOptions !== null
         ? incrementOrOptions
-        : maybeOptions);
+        : maybeOptions;
     const result = await incrementOneDocument(
         context.collectionRef,
         context.cvFilter(filter),
@@ -133,13 +114,8 @@ export async function incrementOneForAccessor<TSchema extends Document>(
         incrementOrOptions,
         maybeOptions,
     );
-    markTransactionWrite(typeof incrementOrOptions === 'object' && incrementOrOptions !== null
-        ? incrementOrOptions
-        : maybeOptions);
+    markTransactionWrite(options);
     if (result.modifiedCount > 0 || result.matchedCount > 0) {
-        const options = typeof incrementOrOptions === 'object' && incrementOrOptions !== null
-            ? incrementOrOptions
-            : maybeOptions;
         await runPostWriteInvalidation(context, options);
     }
     return result;

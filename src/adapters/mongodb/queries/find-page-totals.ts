@@ -1,3 +1,4 @@
+import { managedTransaction, runManagedOperation } from '../../../capabilities/transaction';
 import { withCacheReads } from '../../../core/cache-coordination';
 import { BSON, Collection, Document } from 'mongodb';
 
@@ -80,10 +81,8 @@ async function executeComputeTotals<TSchema extends Document = Document>(
     driverOptions: Record<string, unknown> = {},
 ): Promise<TotalsInfo> {
     const mode = (totals.mode ?? 'sync') as TotalsInfo['mode'];
-    const cacheBarrierActive = queryCache
-        ? await isCollectionCacheBarrierActive(queryCache, coll, defaults)
-        : false;
-    const cacheEnabled = !hasSessionOption(driverOptions) && !cacheBarrierActive;
+    const cacheEnabled = !hasSessionOption(driverOptions)
+        && (!queryCache || !(await isCollectionCacheBarrierActive(queryCache, coll, defaults)));
     const cache = cacheEnabled ? queryCache ?? _asyncTotalsCache : null;
     const ttlMs = getPositiveTtl(totals.ttlMs, 10 * 60_000);
 
@@ -109,13 +108,16 @@ async function executeComputeTotals<TSchema extends Document = Document>(
     void _session; void _signal; void _fields;
     const { key: cacheKey, token } = buildTotalsCacheKey(coll, defaults, query, limit, totals, keyCountOptions);
 
-    const countWithOptions = async (): Promise<number> => {
-        const countQuery = query as Parameters<Collection<TSchema>['countDocuments']>[0];
-        const runner = () => coll.countDocuments(
-            countQuery,
-            countOpts as Parameters<Collection<TSchema>['countDocuments']>[1],
-        );
-        return defaults.countQueue ? defaults.countQueue.execute(runner) : runner();
+    const transaction = managedTransaction(countOpts);
+    const countWithOptions = (): Promise<number> => {
+        const runner = (signal?: AbortSignal) => runManagedOperation(countOpts, () => coll.countDocuments(
+            query as Parameters<Collection<TSchema>['countDocuments']>[0],
+            (signal ? { ...countOpts, signal } : countOpts) as Parameters<Collection<TSchema>['countDocuments']>[1],
+        ));
+        return defaults.countQueue ? defaults.countQueue.execute(runner, {
+            signal: countOpts.signal as AbortSignal | undefined,
+            waitSignal: transaction?.stopSignal,
+        }) : runner();
     };
 
     const buildPayload = (total: number, approx = false): TotalsInfo => ({
@@ -145,7 +147,8 @@ async function executeComputeTotals<TSchema extends Document = Document>(
             const payload = buildPayload(await countWithOptions());
             await Promise.resolve(cache?.set(cacheKey, encodeTotal(payload), ttlMs));
             return { ...payload, mode: 'sync' };
-        } catch {
+        } catch (error) {
+            transaction?.assertAcceptingWrites(error);
             const payload = buildFailurePayload('count_failed');
             await Promise.resolve(cache?.set(cacheKey, payload, ttlMs));
             return { ...payload, mode: 'sync' };
@@ -190,7 +193,8 @@ async function executeComputeTotals<TSchema extends Document = Document>(
             const payload = buildPayload(total, true);
             await Promise.resolve(cache?.set(cacheKey, encodeTotal(payload), ttlMs));
             return { ...payload, mode: 'approx' };
-        } catch {
+        } catch (error) {
+            transaction?.assertAcceptingWrites(error);
             const payload = buildFailurePayload('approx_failed');
             await Promise.resolve(cache?.set(cacheKey, payload, ttlMs));
             return { ...payload, mode: 'approx' };

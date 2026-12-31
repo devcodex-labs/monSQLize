@@ -3,17 +3,19 @@
  *
  * Handles batched writes and progress reporting, called by the collection accessor's batch path.
  */
-import { Collection, Document, FindOptions } from 'mongodb';
+import { Collection, Document, FindOptions, MongoServerError } from 'mongodb';
 import { createError, ErrorCodes } from '../../../core/errors';
-import { assertManagedTransactionWriteAllowed } from '../../../capabilities/transaction';
+import { setTimeout as delay } from 'node:timers/promises';
+import { assertActiveTransaction, assertManagedTransactionWriteAllowed, hasActiveTransaction, managedTransaction } from '../../../capabilities/transaction';
 import type {
+    BatchRetryRecord,
     BatchWriteOptions,
     DeleteBatchResult,
     InsertBatchResult,
     UpdateBatchOptions,
     UpdateBatchResult,
 } from '../../../../types/collection';
-import { sleep, splitIntoBatches, stripWriteCacheControlOptions } from './write-utils';
+import { splitIntoBatches, stripWriteCacheControlOptions } from './write-utils';
 
 type DriverOptions = Record<string, unknown>;
 type BatchCursor = AsyncIterable<{ _id: unknown }> & { close?: () => Promise<unknown> | unknown };
@@ -22,6 +24,30 @@ type InsertBatchPlan<TSchema extends Document> = {
     batchIndex: number;
     batchOffset: number;
 };
+
+function retryWait(ms: number, options: DriverOptions): Promise<void> {
+    const transaction = managedTransaction(options);
+    return delay(ms, undefined, { signal: transaction?.stopSignal }).catch(error => {
+        transaction?.assertAcceptingWrites(error);
+        throw error;
+    });
+}
+
+function reportRetry(
+    retries: BatchRetryRecord[], onRetry: BatchWriteOptions['onRetry'],
+    batchIndex: number, attempt: number, maxAttempts: number, delay: number, cause: unknown,
+): void {
+    const info = {
+        batchIndex, attempt, attempts: attempt, maxAttempts, delay, success: false,
+        error: cause instanceof Error ? cause : new Error(String(cause)),
+    };
+    retries.push(info);
+    onRetry?.(info);
+}
+
+function batchError(batchIndex: number, cause: unknown, attempts: number) {
+    return { batchIndex, message: cause instanceof Error ? cause.message : String(cause), error: cause, attempts };
+}
 
 const NON_IDEMPOTENT_UPDATE_OPERATORS = new Set([
     '$inc',
@@ -88,8 +114,15 @@ async function processIdBatches<TSchema extends Document>(
     let selectedCount = 0;
     let batchCount = 0;
 
+    const iterator = cursor[Symbol.asyncIterator]();
+    let done = false;
     try {
-        for await (const document of cursor) {
+        for (;;) {
+            assertManagedTransactionWriteAllowed(findOptions);
+            const next = await iterator.next();
+            done = Boolean(next.done);
+            if (done) break;
+            const document = next.value;
             batch.push(document._id);
             selectedCount += 1;
             if (batch.length >= batchSize) {
@@ -103,8 +136,9 @@ async function processIdBatches<TSchema extends Document>(
             await onBatch([...batch], batchCount - 1, batchCount, selectedCount);
         }
     } finally {
-        if (typeof cursor.close === 'function') {
-            await Promise.resolve(cursor.close()).catch(() => undefined);
+        try { if (!done) await iterator.return?.(); }
+        finally {
+            if (typeof cursor.close === 'function') await Promise.resolve(cursor.close()).catch(() => undefined);
         }
     }
 
@@ -232,9 +266,19 @@ export async function insertBatchDocuments<TSchema extends Document = Document>(
         batchOffset += batch.length;
         return plan;
     });
-    const effectiveConcurrency = ordered ? 1 : Math.max(1, concurrency ?? 1);
+    const transactional = hasActiveTransaction(driverOptions);
+    const effectiveConcurrency = ordered || transactional ? 1 : Math.max(1, concurrency ?? 1);
+    const assertBatchActive = (cause?: unknown) => {
+        assertManagedTransactionWriteAllowed(driverOptions, cause);
+        if (transactional) {
+            if (cause instanceof MongoServerError) {
+                throw createError(ErrorCodes.WRITE_ERROR, cause.message, undefined, cause);
+            }
+            assertActiveTransaction(driverOptions);
+        }
+    };
     const result: InsertBatchResult & {
-        retries: Array<Record<string, unknown>>;
+        retries: BatchRetryRecord[];
         errors: Array<Record<string, unknown>>;
     } = {
         acknowledged: true,
@@ -246,7 +290,7 @@ export async function insertBatchDocuments<TSchema extends Document = Document>(
         retries: [],
     };
 
-    assertManagedTransactionWriteAllowed(driverOptions);
+    assertBatchActive();
     await runWithConcurrency(batchPlans, effectiveConcurrency, async ({ batchIndex, batch, batchOffset }) => {
         let pendingBatch = batch;
         let pendingIndexes = batch.map((_, index) => index);
@@ -264,7 +308,7 @@ export async function insertBatchDocuments<TSchema extends Document = Document>(
 
         while (true) {
             try {
-                assertManagedTransactionWriteAllowed(driverOptions);
+                assertBatchActive();
                 const batchResult = await collection.insertMany(pendingBatch as unknown as Parameters<Collection<TSchema>['insertMany']>[0], {
                     ...driverOptions,
                     ordered,
@@ -291,13 +335,8 @@ export async function insertBatchDocuments<TSchema extends Document = Document>(
                             && (ordered ? index < Math.min(...failures) : !failures.includes(index));
                     }) : [];
                 mergeInserted(count, candidates.length === count ? Object.fromEntries(candidates) : {});
-                assertManagedTransactionWriteAllowed(driverOptions);
-                const errorRecord = {
-                    batchIndex,
-                    message: cause instanceof Error ? cause.message : String(cause),
-                    error: cause,
-                    attempts: attempts + 1,
-                };
+                assertBatchActive(cause);
+                const errorRecord = batchError(batchIndex, cause, attempts + 1);
 
                 if (onError === 'retry' && attempts < retryAttempts) {
                     const failedIndexes = getWriteErrorIndexes(cause);
@@ -320,22 +359,9 @@ export async function insertBatchDocuments<TSchema extends Document = Document>(
                             break;
                         }
                     }
-                    attempts += 1;
-                    const retryInfo = {
-                        batchIndex,
-                        attempt: attempts,
-                        // v1 alias — v1 runtime emitted `attempts` (plural); kept for backward consumers
-                        attempts,
-                        maxAttempts: retryAttempts,
-                        delay: retryDelay,
-                        // v1 alias — v1 retry records included `success: false` on each retry entry
-                        success: false,
-                        error: cause instanceof Error ? cause : new Error(String(cause)),
-                    };
-                    result.retries.push(retryInfo);
-                    onRetry?.(retryInfo);
+                    reportRetry(result.retries, onRetry, batchIndex, ++attempts, retryAttempts, retryDelay, cause);
                     if (retryDelay > 0) {
-                        await sleep(retryDelay);
+                        await retryWait(retryDelay, driverOptions);
                     }
                     continue;
                 }
@@ -461,30 +487,12 @@ export async function updateBatchDocuments<TSchema extends Document = Document>(
                 });
                 break;
             } catch (cause) {
-                assertManagedTransactionWriteAllowed(driverOptions);
-                const errorRecord = {
-                    batchIndex,
-                    message: cause instanceof Error ? cause.message : String(cause),
-                    error: cause,
-                    attempts: attempts + 1,
-                };
+                assertManagedTransactionWriteAllowed(driverOptions, cause);
+                const errorRecord = batchError(batchIndex, cause, attempts + 1);
                 if (onError === 'retry' && attempts < retryAttempts) {
-                    attempts += 1;
-                    const retryInfo = {
-                        batchIndex,
-                        attempt: attempts,
-                        // v1 alias — v1 runtime emitted `attempts` (plural)
-                        attempts,
-                        maxAttempts: retryAttempts,
-                        delay: retryDelay,
-                        // v1 alias — v1 retry records included `success: false`
-                        success: false,
-                        error: cause instanceof Error ? cause : new Error(String(cause)),
-                    };
-                    result.retries.push(retryInfo);
-                    onRetry?.(retryInfo);
+                    reportRetry(result.retries, onRetry, batchIndex, ++attempts, retryAttempts, retryDelay, cause);
                     if (retryDelay > 0) {
-                        await sleep(retryDelay);
+                        await retryWait(retryDelay, driverOptions);
                     }
                     continue;
                 }
@@ -543,7 +551,7 @@ export async function deleteBatchDocuments<TSchema extends Document = Document>(
     const estimatedTotal = await estimateBatchTotal(collection, filter, driverOptions, estimateProgress);
     const totalBatches = estimatedTotal === null ? null : Math.ceil(estimatedTotal / batchSize);
     const result: DeleteBatchResult & {
-        retries: Array<Record<string, unknown>>;
+        retries: BatchRetryRecord[];
         errors: Array<Record<string, unknown>>;
     } = {
         acknowledged: true,
@@ -575,30 +583,12 @@ export async function deleteBatchDocuments<TSchema extends Document = Document>(
                 });
                 break;
             } catch (cause) {
-                assertManagedTransactionWriteAllowed(driverOptions);
-                const errorRecord = {
-                    batchIndex,
-                    message: cause instanceof Error ? cause.message : String(cause),
-                    error: cause,
-                    attempts: attempts + 1,
-                };
+                assertManagedTransactionWriteAllowed(driverOptions, cause);
+                const errorRecord = batchError(batchIndex, cause, attempts + 1);
                 if (onError === 'retry' && attempts < retryAttempts) {
-                    attempts += 1;
-                    const retryInfo = {
-                        batchIndex,
-                        attempt: attempts,
-                        // v1 alias — v1 runtime emitted `attempts` (plural)
-                        attempts,
-                        maxAttempts: retryAttempts,
-                        delay: retryDelay,
-                        // v1 alias — v1 retry records included `success: false`
-                        success: false,
-                        error: cause instanceof Error ? cause : new Error(String(cause)),
-                    };
-                    result.retries.push(retryInfo);
-                    onRetry?.(retryInfo);
+                    reportRetry(result.retries, onRetry, batchIndex, ++attempts, retryAttempts, retryDelay, cause);
                     if (retryDelay > 0) {
-                        await sleep(retryDelay);
+                        await retryWait(retryDelay, driverOptions);
                     }
                     continue;
                 }

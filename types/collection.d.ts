@@ -937,7 +937,7 @@ export interface Collection<TSchema = any> extends SearchIndexManagement {
      */
     vectorSearch<TDocument = TSchema>(options: VectorSearchOptions): Promise<Array<VectorSearchHit<TDocument>>>;
     /** Stream mode: returns a readable stream of page documents when `stream: true`. */
-    findPage(options: FindPageOptions<TSchema> & { stream: true }): NodeJS.ReadableStream;
+    findPage(options: FindPageOptions<TSchema> & { stream: true }): Promise<NodeJS.ReadableStream>;
     /** Sync totals mode guarantees `totals.total` and `totals.totalPages` are immediately available. */
     findPage(options: FindPageOptions<TSchema> & { totals: { mode: 'sync'; } & Record<string, unknown> }): Promise<Omit<FindPageResult<TSchema>, 'totals'> & { totals: LegacySyncTotalsInfo<TSchema> }>;
     /** Returns a cursor-based paginated result set. */

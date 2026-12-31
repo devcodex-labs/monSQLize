@@ -138,7 +138,7 @@ async findPage(options = {})
 
 ### 流式模式返回
 
-当 `stream: true` 时，返回一个 MongoDB Cursor Stream 对象，可以使用流式 API：
+使用 `await findPage({ stream: true })` 获取可读流。传入管道时，有效页大小同时限制管道输入和最终输出。`before` 游标按反向遍历顺序输出。同时传入两个游标时使用 `after`。游标优先于 `offsetJump`。
 
 ```javascript
 const stream = await collection('users').findPage({
@@ -1112,6 +1112,8 @@ await collection('products').invalidate();
 ```
 
 **缓存键区分**：
+
+- 混合版本部署期间，对同时使用游标和 `offsetJump` 的集合使用集合级 `invalidate("findPage")`。旧版写入方无法识别这类查询的新缓存键。
 - 同一缓存作用域内，查询、规范化排序、limit、投影、pipeline、游标及游标策略一致时，可以复用结果。
 - 不同的查询条件会生成不同的缓存键
 - 自定义转换函数需要稳定版本标识才能使用分页结果缓存和自动书签复用；原始键格式属于内部实现，详见[缓存失效](./cache-invalidation.md)。

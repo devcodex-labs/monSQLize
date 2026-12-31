@@ -9,6 +9,7 @@
  *   modules rather than accumulating here.
  */
 
+import { managedTransaction, runManagedOperation } from '../../../capabilities/transaction';
 import { readThroughCache } from '../../../core/cache-coordination';
 import { cacheNamespace } from '../../../core/cache-scope';
 import { canCacheBsonResult, canCacheBsonCount } from '../queries/bson-read-options';
@@ -105,7 +106,6 @@ import { normalizeLegacyDecimal128 } from '../utils/legacy-decimal128';
 import {
     invalidateReadCachesAfterWrite as invalidateAccessorReadCachesAfterWrite,
     invalidateReadCachesForNamespace as invalidateAccessorReadCachesForNamespace,
-    prepareReadCachesBeforeWrite as prepareAccessorReadCachesBeforeWrite,
     recordTransactionWriteOperation,
     resolveAggregateWriteTarget,
 } from './collection-accessor-cache-helpers';
@@ -207,16 +207,6 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         return invalidateAccessorReadCachesAfterWrite(
             this.management.queryCache,
             this.collectionRef,
-            this.dbName,
-            this.collectionName,
-            this.management.defaults,
-            options,
-        );
-    }
-
-    private async prepareReadCachesBeforeWrite(options?: unknown): Promise<void> {
-        await prepareAccessorReadCachesBeforeWrite(
-            this.management.queryCache,
             this.dbName,
             this.collectionName,
             this.management.defaults,
@@ -349,8 +339,14 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
             if (callerSignal?.aborted) throw createError(ErrorCodes.INVALID_OPERATION, 'Count operation aborted');
             return wrapQueryResultWithMeta(this.collectionRef, this.management.defaults, 'count', merged, startTs, result) as number;
         }
-        const runner = countQueue ? countQueue.execute(executeCount, { signal: callerSignal }) : executeCount();
-        return runner.then((result) => wrapQueryResultWithMeta(this.collectionRef, this.management.defaults, 'count', merged, startTs, result) as number) as ReturnType<Collection<TSchema>['countDocuments']>;
+        const transaction = managedTransaction(keyOptions);
+        const runner = countQueue
+            ? countQueue.execute(executeCount, { signal: callerSignal, waitSignal: transaction?.stopSignal })
+            : executeCount();
+        return runner.then(
+            result => wrapQueryResultWithMeta(this.collectionRef, this.management.defaults, 'count', merged, startTs, result) as number,
+            error => { throw transaction?.timeoutError(error) ?? error; },
+        );
     }
 
     /** Runs an aggregation pipeline and returns a chainable aggregate cursor. */
@@ -476,13 +472,13 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         doc: Parameters<Collection<TSchema>['insertOne']>[0],
         options?: Parameters<Collection<TSchema>['insertOne']>[1],
     ): ReturnType<Collection<TSchema>['insertOne']> {
-        return insertOneForAccessor(this.writeContext('insertOne'), doc, options);
+        return this.runWrite('insertOne', 'write', insertOneForAccessor, doc, options);
     }
 
     /** Inserts multiple documents and invalidates read caches. */
     async insertMany(...args: Parameters<Collection<TSchema>['insertMany']>): ReturnType<Collection<TSchema>['insertMany']> {
         const [documents, options] = args;
-        return insertManyForAccessor(this.writeContext('insertMany'), documents, options);
+        return this.runWrite('insertMany', 'write', insertManyForAccessor, documents, options);
     }
 
     /**
@@ -494,19 +490,19 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         update: Parameters<Collection<TSchema>['updateOne']>[1],
         options?: Parameters<Collection<TSchema>['updateOne']>[2],
     ): ReturnType<Collection<TSchema>['updateOne']> {
-        return updateOneForAccessor(this.writeContext('updateOne'), filter, update, options);
+        return this.runWrite('updateOne', 'write', updateOneForAccessor, filter, update, options);
     }
 
     /** Updates all documents matching the filter and invalidates read caches. */
     async updateMany(...args: Parameters<Collection<TSchema>['updateMany']>): ReturnType<Collection<TSchema>['updateMany']> {
         const [filter, update, options] = args;
-        return updateManyForAccessor(this.writeContext('updateMany'), filter, update, options);
+        return this.runWrite('updateMany', 'write', updateManyForAccessor, filter, update, options);
     }
 
     /** Replaces a single matching document and invalidates read caches. */
     async replaceOne(...args: Parameters<Collection<TSchema>['replaceOne']>): ReturnType<Collection<TSchema>['replaceOne']> {
         const [filter, replacement, options] = args;
-        return replaceOneForAccessor(this.writeContext('replaceOne'), filter, replacement, options);
+        return this.runWrite('replaceOne', 'write', replaceOneForAccessor, filter, replacement, options);
     }
 
     /**
@@ -518,7 +514,7 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         replacement: Parameters<Collection<TSchema>['findOneAndReplace']>[1],
         options?: unknown,
     ): ReturnType<Collection<TSchema>['findOneAndReplace']> {
-        return findOneAndReplaceForAccessor(this.writeContext('findOneAndReplace'), filter, replacement, options);
+        return this.runWrite('findOneAndReplace', 'write', findOneAndReplaceForAccessor, filter, replacement, options);
     }
 
     /**
@@ -530,7 +526,7 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         update: Parameters<Collection<TSchema>['findOneAndUpdate']>[1],
         options?: unknown,
     ): ReturnType<Collection<TSchema>['findOneAndUpdate']> {
-        return findOneAndUpdateForAccessor(this.writeContext('findOneAndUpdate'), filter, update, options);
+        return this.runWrite('findOneAndUpdate', 'write', findOneAndUpdateForAccessor, filter, update, options);
     }
 
     /**
@@ -541,7 +537,7 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         filter: Parameters<Collection<TSchema>['findOneAndDelete']>[0],
         options?: unknown,
     ): ReturnType<Collection<TSchema>['findOneAndDelete']> {
-        return findOneAndDeleteForAccessor(this.writeContext('findOneAndDelete'), filter, options);
+        return this.runWrite('findOneAndDelete', 'write', findOneAndDeleteForAccessor, filter, options);
     }
 
     /**
@@ -553,7 +549,7 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         update: Parameters<Collection<TSchema>['updateOne']>[1],
         options?: Parameters<Collection<TSchema>['updateOne']>[2],
     ): ReturnType<Collection<TSchema>['updateOne']> {
-        return upsertOneForAccessor(this.writeContext('upsertOne'), filter, update, options);
+        return this.runWrite('upsertOne', 'write', upsertOneForAccessor, filter, update, options);
     }
 
     /**
@@ -564,18 +560,18 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         filter: Parameters<Collection<TSchema>['deleteOne']>[0],
         options?: Parameters<Collection<TSchema>['deleteOne']>[1],
     ): ReturnType<Collection<TSchema>['deleteOne']> {
-        return deleteOneForAccessor(this.writeContext('deleteOne'), filter, options);
+        return this.runWrite('deleteOne', 'write', deleteOneForAccessor, filter, options);
     }
 
     /** Deletes all documents matching the filter and invalidates read caches. */
     async deleteMany(...args: Parameters<Collection<TSchema>['deleteMany']>): ReturnType<Collection<TSchema>['deleteMany']> {
         const [filter, options] = args;
-        return deleteManyForAccessor(this.writeContext('deleteMany'), filter, options);
+        return this.runWrite('deleteMany', 'write', deleteManyForAccessor, filter, options);
     }
 
     /** Inserts documents in configurable batches to avoid exceeding driver limits. */
     async insertBatch(documents: TSchema[], options?: BatchWriteOptions & Parameters<Collection<TSchema>['insertMany']>[1]): Promise<InsertBatchResult> {
-        return insertBatchForAccessor(this.batchContext('insertBatch'), documents, options);
+        return this.runWrite('insertBatch', 'batch', insertBatchForAccessor, documents, options);
     }
 
     /** Applies an update to matching documents in configurable batches. */
@@ -584,7 +580,7 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         update: Parameters<Collection<TSchema>['updateMany']>[1],
         options?: UpdateBatchOptions & Parameters<Collection<TSchema>['updateMany']>[2],
     ): Promise<UpdateBatchResult> {
-        return updateBatchForAccessor(this.batchContext('updateBatch'), filter, update, options);
+        return this.runWrite('updateBatch', 'batch', updateBatchForAccessor, filter, update, options);
     }
 
     /** Deletes matching documents in configurable batches. */
@@ -592,7 +588,7 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         filter: Parameters<Collection<TSchema>['find']>[0],
         options?: UpdateBatchOptions & Parameters<Collection<TSchema>['deleteMany']>[1],
     ): Promise<DeleteBatchResult> {
-        return deleteBatchForAccessor(this.batchContext('deleteBatch'), filter, options);
+        return this.runWrite('deleteBatch', 'batch', deleteBatchForAccessor, filter, options);
     }
 
     /** Atomically increments one or more numeric fields on a matching document. */
@@ -602,7 +598,8 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         incrementOrOptions?: number | IncrementOneOptions,
         maybeOptions?: IncrementOneOptions,
     ): Promise<import('../writes/index.js').IncrementOneResult<TSchema>> {
-        return incrementOneForAccessor(this.batchContext('incrementOne'), filter, field, incrementOrOptions, maybeOptions);
+        return runManagedOperation(typeof incrementOrOptions === 'object' && incrementOrOptions !== null ? incrementOrOptions : maybeOptions,
+            () => incrementOneForAccessor(this.writeContext('incrementOne', 'batch'), filter, field, incrementOrOptions, maybeOptions));
     }
 
     /** Creates a single index on the collection. */
@@ -741,20 +738,18 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
         }
     }
 
-    private batchContext(operation: string) {
-        this.assertWritePath(operation, 'batch');
-        return {
-            collectionRef: this.collectionRef,
-            cvFilter: <T>(value: T) => normalizeLegacyDecimal128(this._cvFilter(value)),
-            cvDoc: <T>(value: T, forInsert?: boolean) => this._cvDoc(value, forInsert),
-            cvUpdate: <T>(value: T) => this._cvUpdate(value),
-            prepareCacheForWrite: (options?: unknown) => this.prepareReadCachesBeforeWrite(options),
-            invalidateAll: (options?: unknown) => this.invalidateReadCachesAfterWrite(options),
-        };
+    private runWrite<TArgs extends unknown[], TResult>(
+        operation: string,
+        category: 'write' | 'batch',
+        execute: (context: ReturnType<MongoCollectionAccessor<TSchema>['writeContext']>, ...args: TArgs) => Promise<TResult>,
+        ...args: TArgs
+    ): Promise<TResult> {
+        const context = this.writeContext(operation, category);
+        return runManagedOperation(args[args.length - 1], () => execute(context, ...args));
     }
 
-    private writeContext(operation: string) {
-        this.assertWritePath(operation, 'write');
+    private writeContext(operation: string, category: 'write' | 'batch') {
+        this.assertWritePath(operation, category);
         return {
             dbName: this.dbName,
             collectionName: this.collectionName,
@@ -764,7 +759,6 @@ export class MongoCollectionAccessor<TSchema extends Document = Document> {
             cvFilter: <T>(value: T) => normalizeLegacyDecimal128(this._cvFilter(value)),
             cvDoc: <T>(value: T, forInsert?: boolean) => this._cvDoc(value, forInsert),
             cvUpdate: <T>(value: T) => this._cvUpdate(value),
-            prepareCacheForWrite: (options?: unknown) => this.prepareReadCachesBeforeWrite(options),
             invalidateAll: (options?: unknown) => this.invalidateReadCachesAfterWrite(options),
         };
     }

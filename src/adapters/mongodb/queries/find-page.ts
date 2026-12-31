@@ -1,5 +1,7 @@
 /** findPage execution layer: pagination, totals calculation, and meta tracking. */
 
+import { runManagedOperation } from '../../../capabilities/transaction';
+import { streamCursor } from './managed-cursor';
 import { withCacheReads } from '../../../core/cache-coordination';
 import { canCacheBsonResult, hasStableBsonFields } from './bson-read-options';
 import { cacheNamespace } from '../../../core/cache-scope';
@@ -39,7 +41,6 @@ import {
 import {
     DEFAULT_FIND_PAGE_LIMIT,
     readNearestBookmark,
-    type BookmarkResumePoint,
 } from './find-page-cache-helpers';
 import { computeTotals } from './find-page-totals';
 import { buildFindPageCacheKey } from './query-cache-keys';
@@ -200,19 +201,12 @@ export async function executeFindPage<TSchema extends Document = Document>(
         }
     };
 
-    let effectiveMaxTimeMS: number | undefined;
-    const driverOpts: Record<string, unknown> = normalizeFindProjectionOptions({ ...(options.options ?? {}) });
-    effectiveMaxTimeMS = (ext.maxTimeMS as number | undefined) ?? defaults.maxTimeMS;
+    const driverOpts = normalizeFindProjectionOptions(options.options as Record<string, unknown>);
+    const effectiveMaxTimeMS = (ext.maxTimeMS as number | undefined) ?? defaults.maxTimeMS;
     if (effectiveMaxTimeMS !== undefined) driverOpts.maxTimeMS = effectiveMaxTimeMS;
-    if (ext.hint !== undefined) driverOpts.hint = ext.hint;
-    if (ext.collation !== undefined) driverOpts.collation = ext.collation;
-    if (ext.batchSize !== undefined) driverOpts.batchSize = ext.batchSize;
-    if (ext.comment !== undefined) driverOpts.comment = ext.comment;
-    if (ext.session !== undefined) driverOpts.session = ext.session;
-    if (ext.readConcern !== undefined) driverOpts.readConcern = ext.readConcern;
-    if (ext.readPreference !== undefined) driverOpts.readPreference = ext.readPreference;
-    if (ext.allowDiskUse !== undefined) driverOpts.allowDiskUse = ext.allowDiskUse;
-    if (ext.let !== undefined) driverOpts.let = ext.let;
+    for (const key of ['hint', 'collation', 'batchSize', 'comment', 'session', 'readConcern', 'readPreference', 'allowDiskUse', 'let']) {
+        if (ext[key] !== undefined) driverOpts[key] = ext[key];
+    }
     const projection = resolveProjectionOption(ext) ?? driverOpts.projection;
     if (projection !== undefined) {
         driverOpts.projection = buildEffectiveProjection(projection, sort);
@@ -221,6 +215,10 @@ export async function executeFindPage<TSchema extends Document = Document>(
         }
     }
 
+    const cursor = options.after || options.before;
+    const direction = options.after ? 'after' : options.before ? 'before' : 'after';
+    const totals = options.totals as TotalsOptions | undefined;
+    const useTotals = totals && totals.mode !== 'none';
     const jumpOpts = ext.jump as { step: number; maxHops: number } | undefined;
     const offsetJumpOpts = ext.offsetJump as { enable?: boolean; maxSkip?: number } | undefined;
     let offsetJumpSkipCount = 0;
@@ -241,25 +239,32 @@ export async function executeFindPage<TSchema extends Document = Document>(
         if (!Number.isSafeInteger(offsetJumpSkipCount)) {
             throw createError(ErrorCodes.INVALID_PAGINATION, 'offsetJump skip count exceeds the safe integer range.');
         }
-        useOffsetJump = offsetJumpSkipCount <= offsetJumpMaxSkip;
+        useOffsetJump = !cursor && offsetJumpSkipCount <= offsetJumpMaxSkip;
     }
+    // ── Validation ────────────────────────────────────────────────────────────
+    if ((options.after || options.before) && Number.isInteger(options.page)) {
+        throw createError(ErrorCodes.VALIDATION_ERROR, 'page cannot be used with after/before cursor.');
+    }
+
+    // ── Stream conflict check ─────────────────────────────────────────────────
+    if (options.stream === true) {
+        if (options.explain !== undefined && options.explain !== false) {
+            throw createError(ErrorCodes.STREAM_NO_EXPLAIN, 'stream and explain cannot be used together.');
+        }
+        if (page > 1) {
+            throw createError(ErrorCodes.STREAM_NO_JUMP, 'page jump cannot be used in stream mode.');
+        }
+        if (options.totals !== undefined) {
+            throw createError(ErrorCodes.STREAM_NO_TOTALS, 'totals cannot be computed in stream mode.');
+        }
+    }
+
     const cacheTTL = typeof ext.cache === 'number' && ext.cache > 0 ? ext.cache : 0;
-    const pageCacheBarrierActive = queryCache
-        ? await isCollectionCacheBarrierActive(queryCache, collection, defaults)
-        : false;
-    const pageResultCache = cacheTTL > 0
-        && strategy.cacheable
-        && canCacheBsonResult(driverOpts)
-        && queryCache
-        && options.stream !== true
-        && (options.explain === undefined || options.explain === false)
-        && !hasSessionOption(driverOpts)
-        && !pageCacheBarrierActive
-        ? buildFindPageCacheKey(collection, defaults, options)
-        : null;
-    const shouldRefreshAsyncTotals = (options.totals as TotalsOptions | undefined)?.mode === 'async';
+    const canUseCache = queryCache && strategy.cacheable && options.stream !== true
+        && !hasSessionOption(driverOpts) && (options.explain === undefined || options.explain === false);
+    const usePageCache = canUseCache && cacheTTL > 0 && canCacheBsonResult(driverOpts);
+    const useBookmarks = canUseCache && page > 2 && !useOffsetJump && hasStableBsonFields(driverOpts) && queryCache.keys;
     let findPageCacheHit = false;
-    let bookmarkResume: BookmarkResumePoint | null = null;
 
     const finishResult = (result: FindPageResult<TSchema>): FindPageResult<TSchema> => {
         if (!metaEnabled) {
@@ -298,7 +303,7 @@ export async function executeFindPage<TSchema extends Document = Document>(
             page,
             after: Boolean(options.after),
             before: Boolean(options.before),
-            hops: options.after || options.before ? 1 : Math.max(0, page - (bookmarkResume?.page ?? 1)),
+            hops: cursor ? 1 : Math.max(0, page - (bookmarkResume?.page ?? 1)),
             ...(jumpOpts ? { step: jumpOpts.step } : {}),
             ...(metaLevel === 'sub' ? { steps: metaSteps } : {}),
         };
@@ -306,62 +311,55 @@ export async function executeFindPage<TSchema extends Document = Document>(
         return result;
     };
 
-    // ── Validation ────────────────────────────────────────────────────────────
-    if ((options.after || options.before) && Number.isInteger(options.page)) {
-        throw createError(ErrorCodes.VALIDATION_ERROR, 'page cannot be used with after/before cursor.');
-    }
-
-    // ── Stream conflict check ─────────────────────────────────────────────────
-    if (options.stream === true) {
-        if (options.explain !== undefined && options.explain !== false) {
-            throw createError(ErrorCodes.STREAM_NO_EXPLAIN, 'stream and explain cannot be used together.');
+    const buildPageQuery = (token?: string, traversal: 'after' | 'before' = 'after') => {
+        const cursorFilter = token
+            ? buildCursorFilter(sort, decodeCursor(token, cursorSecret), traversal, cursorValueOptions)
+            : undefined;
+        return {
+            queryFilter: mergeFilters(baseQuery, cursorFilter),
+            effectiveSort: traversal === 'before' ? reverseSort(sort) : sort,
+        };
+    };
+    const inputPage = buildPageQuery(cursor, direction);
+    const assertMaxHops = (requestedHops: number) => {
+        if (jumpOpts && page > 1 && requestedHops > jumpOpts.maxHops) {
+            throw createError(ErrorCodes.JUMP_TOO_FAR, 'Page jump exceeds maxHops limit.', [
+                { page, maxHops: jumpOpts.maxHops, requestedHops },
+            ]);
         }
-        if (page > 1) {
-            throw createError(ErrorCodes.STREAM_NO_JUMP, 'page jump cannot be used in stream mode.');
-        }
-        if (options.totals !== undefined) {
-            throw createError(ErrorCodes.STREAM_NO_TOTALS, 'totals cannot be computed in stream mode.');
-        }
-    }
-
-    bookmarkResume = page > 1
-        && strategy.cacheable
-        && hasStableBsonFields(driverOpts)
-        && queryCache
-        && !hasSessionOption(driverOpts)
-        && !options.after
-        && !options.before
-        && options.stream !== true
-        && (options.explain === undefined || options.explain === false)
-        && !useOffsetJump
+    };
+    // Even the nearest possible bookmark leaves one hop.
+    assertMaxHops(useBookmarks ? 1 : page - 1);
+    const dirty = (usePageCache || useBookmarks) && await isCollectionCacheBarrierActive(queryCache, collection, defaults);
+    const bookmarkResume = useBookmarks && !dirty
         ? await readNearestBookmark(queryCache, cacheNamespace(`${dbName}:${collectionName}`, defaults), {
             ...ext,
             query: baseQuery,
             sort,
             limit,
-            pipeline: options.pipeline as Document[] | undefined,
+            pipeline: options.pipeline,
             cursorTypes: strategy.cursorTypes,
             cursorValueNormalizerVersion: strategy.cursorValueNormalizerVersion,
         }, page)
         : null;
+    assertMaxHops(page - (bookmarkResume?.page ?? 1));
+    const pageResultCache = usePageCache && !dirty ? buildFindPageCacheKey(collection, defaults, options) : null;
 
-    // ── Page jump validation ───────────────────────────────────────────────────
-    const requestedHops = page > 1 ? page - (bookmarkResume?.page ?? 1) : 0;
-    if (jumpOpts && page > 1 && requestedHops > jumpOpts.maxHops) {
-        throw createError(ErrorCodes.JUMP_TOO_FAR, 'Page jump exceeds maxHops limit.', [
-            { page, maxHops: jumpOpts.maxHops, requestedHops },
-        ]);
-    }
-
-    // ── Internal closures (close over sort / baseQuery / cursorSecret / driverOpts) ──
-
-    /** Builds the query filter and effective sort from a cursor and direction. */
-    const buildPageQuery = (cursor?: string, direction: 'after' | 'before' = 'after') => {
-        const cursorFilter = cursor
-            ? buildCursorFilter(sort, decodeCursor(cursor, cursorSecret), direction, cursorValueOptions)
-            : undefined;
-        const effectiveSort = direction === 'before' ? reverseSort(sort) : sort;
-        return { queryFilter: mergeFilters(baseQuery, cursorFilter), effectiveSort };
+    const pageCursor = (queryFilter: Document, effectiveSort: SortShape, skip = 0) => {
+        const streaming = options.stream === true;
+        const fetchLimit = streaming ? limit : limit + 1;
+        if (!options.pipeline?.length) {
+            return collection.find(queryFilter as Parameters<Collection<TSchema>['find']>[0], {
+                ...driverOpts, sort: effectiveSort, limit: fetchLimit, ...(skip ? { skip } : {}),
+            } as Parameters<Collection<TSchema>['find']>[1]);
+        }
+        const stages: Document[] = [{ $match: queryFilter }, { $sort: effectiveSort }];
+        if (skip) stages.push({ $skip: skip });
+        stages.push({ $limit: fetchLimit }, ...options.pipeline);
+        const { projection, ...aggregateOptions } = driverOpts;
+        if (projection && Object.keys(projection).length) stages.push({ $project: projection });
+        if (streaming) stages.push({ $limit: limit });
+        return collection.aggregate<TSchema>(stages, buildAggregateDriverOptions<TSchema>(aggregateOptions));
     };
 
     /** Fetches one page of results; callers must reverse the array for the 'before' direction. */
@@ -370,37 +368,8 @@ export async function executeFindPage<TSchema extends Document = Document>(
         effectiveSort: SortShape,
         extra: { skip?: number } = {},
     ): Promise<{ items: TSchema[]; hasMore: boolean }> => {
-        const fetchLimit = limit + 1;
-        let rows: TSchema[];
-
-        if (options.pipeline && options.pipeline.length > 0) {
-            const stages: Document[] = [
-                { $match: queryFilter },
-                { $sort: effectiveSort as Document },
-            ];
-            if (extra.skip) stages.push({ $skip: extra.skip });
-            stages.push({ $limit: fetchLimit });
-            stages.push(...(options.pipeline as Document[]));
-            const effectiveProjection = driverOpts.projection as Document | undefined;
-            if (effectiveProjection && Object.keys(effectiveProjection).length > 0) {
-                stages.push({ $project: effectiveProjection });
-            }
-            const aggOpts = buildAggregateDriverOptions<TSchema>(driverOpts) as Record<string, unknown>;
-            delete aggOpts.projection;
-            rows = await collection
-                .aggregate(stages, aggOpts as Parameters<Collection<TSchema>['aggregate']>[1])
-                .toArray() as TSchema[];
-        } else {
-            rows = await collection
-                .find(queryFilter as Parameters<Collection<TSchema>['find']>[0], {
-                    ...driverOpts,
-                    sort: effectiveSort,
-                    limit: fetchLimit,
-                    ...(extra.skip ? { skip: extra.skip } : {}),
-                } as Parameters<Collection<TSchema>['find']>[1])
-                .toArray() as TSchema[];
-        }
-
+        const rows = await runManagedOperation(driverOpts,
+            () => pageCursor(queryFilter, effectiveSort, extra.skip).toArray() as Promise<TSchema[]>);
         const hasMore = rows.length > limit;
         return { items: hasMore ? rows.slice(0, limit) : rows, hasMore };
     };
@@ -421,7 +390,7 @@ export async function executeFindPage<TSchema extends Document = Document>(
 
     const timedComputeTotals = async (): Promise<TotalsInfo> => {
         const stepStartTs = Date.now();
-        const result = await computeTotals(collection, baseQuery, limit, options.totals as TotalsOptions, defaults, queryCache, driverOpts);
+        const result = await computeTotals(collection, baseQuery, limit, totals!, defaults, queryCache, driverOpts);
         pushMetaStep('computeTotals', Date.now() - stepStartTs, 'totals');
         return result;
     };
@@ -453,7 +422,7 @@ export async function executeFindPage<TSchema extends Document = Document>(
         }
         const cacheValue = cloneFindPageResult(result);
         delete cacheValue.meta;
-        if (shouldRefreshAsyncTotals) {
+        if (totals?.mode === 'async') {
             delete cacheValue.totals;
         }
         await Promise.resolve(queryCache.set(pageResultCache.key, cacheValue, cacheTTL));
@@ -469,7 +438,7 @@ export async function executeFindPage<TSchema extends Document = Document>(
         if (cached !== undefined) {
             findPageCacheHit = true;
             const result = cloneFindPageResult(cached);
-            if (options.totals && (options.totals as TotalsOptions).mode !== 'none' && (shouldRefreshAsyncTotals || result.totals === undefined)) {
+            if (useTotals && (totals.mode === 'async' || result.totals === undefined)) {
                 result.totals = await timedComputeTotals();
             }
             return finishResult(result);
@@ -478,63 +447,40 @@ export async function executeFindPage<TSchema extends Document = Document>(
 
     // ── Stream mode: return a Node.js Readable directly ──────────────────────
     if (options.stream === true) {
-        const direction = options.before ? 'before' : 'after';
-        const { queryFilter, effectiveSort } = buildPageQuery(options.after ?? options.before, direction);
-        return collection
-            .find(queryFilter as Parameters<Collection<TSchema>['find']>[0], {
-                ...driverOpts,
-                sort: effectiveSort,
-                limit: limit + 1,
-            } as Parameters<Collection<TSchema>['find']>[1])
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            .stream() as any;
+        const { queryFilter, effectiveSort } = inputPage;
+        return streamCursor(pageCursor(queryFilter, effectiveSort), driverOpts, Boolean(options.pipeline?.length)) as unknown as FindPageResult<TSchema>;
     }
 
     // ── Explain mode: return the raw MongoDB explain document ────────────────
     if (options.explain !== undefined && options.explain !== false) {
         const verbosity = typeof options.explain === 'string' ? options.explain : 'queryPlanner';
-        let explainQueryFilter: Document;
-        const explainExtra: Record<string, unknown> = {};
-
-        if (options.after || options.before) {
-            const dir = options.after ? 'after' : 'before';
-            explainQueryFilter = buildPageQuery(options.after ?? options.before, dir).queryFilter as Document;
-        } else if (useOffsetJump && page > 1) {
-            explainQueryFilter = baseQuery;
-            explainExtra.skip = offsetJumpSkipCount;
-        } else {
-            explainQueryFilter = baseQuery;
-        }
-
-        return collection
-            .find(explainQueryFilter as Parameters<Collection<TSchema>['find']>[0], {
+        return runManagedOperation(driverOpts, () => collection
+            .find(inputPage.queryFilter as Parameters<Collection<TSchema>['find']>[0], {
                 ...driverOpts,
-                ...explainExtra,
-                sort,
+                ...(useOffsetJump && page > 1 ? { skip: offsetJumpSkipCount } : {}),
+                sort: inputPage.effectiveSort,
                 limit,
             } as Parameters<Collection<TSchema>['find']>[1])
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            .explain(verbosity) as any;
+            .explain(verbosity) as unknown as Promise<FindPageResult<TSchema>>);
     }
 
     // ── offsetJump mode: skip-based pagination ────────────────────────────────
     if (useOffsetJump) {
-        const { queryFilter, effectiveSort } = buildPageQuery();
+        const { queryFilter, effectiveSort } = inputPage;
         const { items, hasMore } = await timedFetchItems('offsetFetch', 'offset', queryFilter as Document, effectiveSort, { skip: offsetJumpSkipCount });
         const result: FindPageResult<TSchema> = {
             items,
             pageInfo: buildPageInfo(items, hasMore, { hasPrev: page > 1, currentPage: page }),
         };
-        if (options.totals && (options.totals as TotalsOptions).mode !== 'none') {
+        if (useTotals) {
             result.totals = await timedComputeTotals();
         }
         return finishAndCache(result);
     }
 
     // ── After/Before cursor mode ──────────────────────────────────────────────
-    if (options.after || options.before) {
-        const direction = options.after ? 'after' : 'before';
-        const { queryFilter, effectiveSort } = buildPageQuery(options.after ?? options.before, direction);
+    if (cursor) {
+        const { queryFilter, effectiveSort } = inputPage;
         const { items: rawItems, hasMore } = await timedFetchItems('cursorFetch', 'fetch', queryFilter as Document, effectiveSort);
         const items = direction === 'before' ? [...rawItems].reverse() : rawItems;
         const first = items[0] ?? null;
@@ -550,7 +496,7 @@ export async function executeFindPage<TSchema extends Document = Document>(
                 endCursor: enc(last),
             },
         };
-        if (options.totals && (options.totals as TotalsOptions).mode !== 'none') {
+        if (useTotals) {
             result.totals = await timedComputeTotals();
         }
         return finishAndCache(result);
@@ -568,7 +514,7 @@ export async function executeFindPage<TSchema extends Document = Document>(
         hasMore = next.hasMore;
         currentPage = bookmarkResume.page + 1;
     } else {
-        const { queryFilter: q0, effectiveSort: es0 } = buildPageQuery();
+        const { queryFilter: q0, effectiveSort: es0 } = inputPage;
         const first = await timedFetchItems('initialFetch', page > 1 ? 'hop' : 'fetch', q0 as Document, es0, {}, 1);
         items = first.items;
         hasMore = first.hasMore;
@@ -579,7 +525,7 @@ export async function executeFindPage<TSchema extends Document = Document>(
             items,
             pageInfo: buildPageInfo(items, hasMore, { hasPrev: currentPage > 1, currentPage }),
         };
-        if (options.totals && (options.totals as TotalsOptions).mode !== 'none') {
+        if (useTotals) {
             result.totals = await timedComputeTotals();
         }
         return finishAndCache(result);
@@ -592,7 +538,7 @@ export async function executeFindPage<TSchema extends Document = Document>(
                 items,
                 pageInfo: buildPageInfo(items, false, { hasPrev: currentPage > 1, currentPage }),
             };
-            if (options.totals && (options.totals as TotalsOptions).mode !== 'none') {
+            if (useTotals) {
                 result.totals = await timedComputeTotals();
             }
             return finishAndCache(result);
@@ -609,7 +555,7 @@ export async function executeFindPage<TSchema extends Document = Document>(
         items,
         pageInfo: buildPageInfo(items, hasMore, { hasPrev: page > 1, currentPage: page }),
     };
-    if (options.totals && (options.totals as TotalsOptions).mode !== 'none') {
+    if (useTotals) {
         result.totals = await timedComputeTotals();
     }
     return finishAndCache(result);
@@ -617,21 +563,11 @@ export async function executeFindPage<TSchema extends Document = Document>(
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-/** Executes cursor or offset pagination with the legacy result contract. */
-async function executeFindPageDocuments<TSchema extends Document = Document>(
-    collection: Collection<TSchema>,
-    options: FindPageOptions<TSchema> = {},
-    defaults?: RuntimeDefaults,
-    queryCache?: QueryCacheLike | null,
-): Promise<FindPageResult<TSchema>> {
-    return executeFindPage(collection, options, defaults ?? {}, queryCache);
-}
-
 export function findPageDocuments<TSchema extends Document = Document>(
     collection: Collection<TSchema>, options: FindPageOptions<TSchema> = {},
     defaults: RuntimeDefaults = {}, queryCache?: QueryCacheLike | null,
 ): Promise<FindPageResult<TSchema>> {
     return queryCache
-        ? withCacheReads(queryCache, cache => executeFindPageDocuments(collection, options, defaults, cache))
-        : executeFindPageDocuments(collection, options, defaults, queryCache);
+        ? withCacheReads(queryCache, cache => executeFindPage(collection, options, defaults, cache))
+        : executeFindPage(collection, options, defaults, queryCache);
 }

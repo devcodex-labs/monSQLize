@@ -1,12 +1,13 @@
 /** MongoDB query chains and adapter operations; extracted query modules remain re-exported. */
 
+import { streamCursor } from './managed-cursor';
 import { readThroughCache } from '../../../core/cache-coordination';
 import { isStandardAggregateBsonMode, prepareAggregateExecution } from './aggregate-pipeline';
 import { canCacheBsonResult } from './bson-read-options';
 import { ChangeStream, Collection, Document, FindOptions, Sort } from 'mongodb';
 
 import { createError, ErrorCodes } from '../../../core/errors';
-import { assertManagedTransactionWriteAllowed } from '../../../capabilities/transaction';
+import { managedTransaction, runManagedOperation } from '../../../capabilities/transaction';
 import { compilePipelineExpressions, hasExpressionInPipeline } from '../../../core/expression';
 import type { QueryCacheLike, RuntimeDefaults } from '../../../types/internal/query';
 import type {
@@ -257,12 +258,13 @@ export class FindChain<TSchema extends Document = Document> implements FindChain
 
     explain(verbosity: boolean | string = 'queryPlanner'): Promise<unknown> {
         const { query, options } = this.prepareRead();
-        return this.collection.find(query, buildFindDriverOptions<TSchema>(options)).explain(verbosity === true ? 'queryPlanner' : verbosity);
+        return runManagedOperation(options, () =>
+            this.collection.find(query, buildFindDriverOptions<TSchema>(options)).explain(verbosity === true ? 'queryPlanner' : verbosity));
     }
 
     stream(): NodeJS.ReadableStream {
         const { query, options } = this.prepareRead();
-        return this.collection.find(query, buildFindDriverOptions<TSchema>(options)).stream();
+        return streamCursor(this.collection.find(query, buildFindDriverOptions<TSchema>(options)), options);
     }
 
     private runToArray(prepared: ReturnType<FindChain<TSchema>['prepareRead']>): Promise<TSchema[]> {
@@ -270,7 +272,8 @@ export class FindChain<TSchema extends Document = Document> implements FindChain
             throw createError(ErrorCodes.INVALID_OPERATION, 'Query already executed.');
         }
         this.executed = true;
-        return this.collection.find(prepared.query, buildFindDriverOptions<TSchema>(prepared.options)).toArray() as Promise<TSchema[]>;
+        return runManagedOperation(prepared.options, () =>
+            this.collection.find(prepared.query, buildFindDriverOptions<TSchema>(prepared.options)).toArray() as Promise<TSchema[]>);
     }
 
     toArray(): Promise<TSchema[]> {
@@ -287,7 +290,8 @@ export class FindChain<TSchema extends Document = Document> implements FindChain
         // v1 compat: explain option routes to .explain() instead of toArray()
         if (this.options.explain !== undefined && this.options.explain !== false) {
             const verbosity = typeof this.options.explain === 'string' ? this.options.explain : 'queryPlanner';
-            return this.collection.find(prepared.query, buildFindDriverOptions<TSchema>(prepared.options)).explain(verbosity)
+            return runManagedOperation(prepared.options, () =>
+                this.collection.find(prepared.query, buildFindDriverOptions<TSchema>(prepared.options)).explain(verbosity))
                 .then((result) => this.wrapResult('find', startTs, result as TSchema[]) as TSchema[] | ResultWithMeta<TSchema[]>);
         }
 
@@ -384,13 +388,17 @@ class AggregateChain<TResult = unknown, TSchema extends Document = Document> imp
     }
 
     explain(verbosity: boolean | string = 'queryPlanner'): Promise<unknown> {
-        return this.collection.aggregate(this.pipeline, buildAggregateDriverOptions<TSchema>(this.buildExecuteOptions())).explain(verbosity === true ? 'queryPlanner' : verbosity);
+        const options = this.buildExecuteOptions();
+        return runManagedOperation(options, () =>
+            this.collection.aggregate(this.pipeline, buildAggregateDriverOptions<TSchema>(options)).explain(verbosity === true ? 'queryPlanner' : verbosity));
     }
 
     stream(): NodeJS.ReadableStream {
         const executeOptions = this.buildExecuteOptions();
-        if (this.writePipelineHooks) assertManagedTransactionWriteAllowed(executeOptions);
-        const stream = this.collection.aggregate(this.pipeline, buildAggregateDriverOptions<TSchema>(executeOptions)).stream();
+        if (this.writePipelineHooks && managedTransaction(executeOptions)) {
+            throw createError(ErrorCodes.INVALID_OPERATION, 'Managed transactions do not support aggregate write streams.');
+        }
+        const stream = streamCursor(this.collection.aggregate(this.pipeline, buildAggregateDriverOptions<TSchema>(executeOptions)), executeOptions);
         const onWriteComplete = this.writePipelineHooks?.onWriteComplete;
         if (onWriteComplete) {
             stream.once('end', () => {
@@ -409,13 +417,13 @@ class AggregateChain<TResult = unknown, TSchema extends Document = Document> imp
             throw createError(ErrorCodes.INVALID_OPERATION, 'Query already executed.');
         }
         this.executed = true;
-        if (this.writePipelineHooks) assertManagedTransactionWriteAllowed(executeOptions);
-        return this.collection.aggregate(this.pipeline, buildAggregateDriverOptions<TSchema>(executeOptions))
-            .toArray()
-            .then(async (result) => {
-                await this.writePipelineHooks?.onWriteComplete?.();
-                return result as TResult[];
-            });
+        return runManagedOperation(executeOptions, () =>
+            this.collection.aggregate(this.pipeline, buildAggregateDriverOptions<TSchema>(executeOptions))
+                .toArray()
+                .then(async (result) => {
+                    await this.writePipelineHooks?.onWriteComplete?.();
+                    return result as TResult[];
+                }));
     }
 
     toArray(): Promise<TResult[]> {
@@ -527,17 +535,19 @@ export async function findOneDocument<TSchema extends Document = Document>(
     const rawOptions = (options ?? {}) as FindOptions & { explain?: boolean | string; };
     const findOptions = buildFindDriverOptions<TSchema>(rawOptions as Record<string, unknown>) as FindOptions;
 
-    if (rawOptions.explain) {
-        const verbosity = rawOptions.explain === true ? 'queryPlanner' : rawOptions.explain;
-        return collection.find((query ?? {}) as Parameters<Collection<TSchema>['find']>[0], findOptions)
-            .limit(1)
-            .explain(verbosity) as ReturnType<Collection<TSchema>['findOne']>;
-    }
+    return runManagedOperation(rawOptions, () => {
+        if (rawOptions.explain) {
+            const verbosity = rawOptions.explain === true ? 'queryPlanner' : rawOptions.explain;
+            return collection.find((query ?? {}) as Parameters<Collection<TSchema>['find']>[0], findOptions)
+                .limit(1)
+                .explain(verbosity) as ReturnType<Collection<TSchema>['findOne']>;
+        }
 
-    return collection.findOne(
-        (query ?? {}) as Parameters<Collection<TSchema>['findOne']>[0],
-        findOptions as Parameters<Collection<TSchema>['findOne']>[1],
-    ) as ReturnType<Collection<TSchema>['findOne']>;
+        return collection.findOne(
+            (query ?? {}) as Parameters<Collection<TSchema>['findOne']>[0],
+            findOptions as Parameters<Collection<TSchema>['findOne']>[1],
+        ) as ReturnType<Collection<TSchema>['findOne']>;
+    });
 }
 
 /**
@@ -566,30 +576,32 @@ export async function countDocuments<TSchema extends Document = Document>(
         && rawOptions.readConcern === undefined
         && rawOptions.readPreference === undefined;
 
-    if (explain) {
-        const verbosity = typeof explain === 'string' ? explain : 'queryPlanner';
-        if (canUseEstimatedCount) {
-            return {
-                queryPlanner: { plannerVersion: 1, namespace: collection.namespace },
-                executionStats: { executionSuccess: true, estimatedCount: true },
-                command: { estimatedDocumentCount: collection.collectionName },
-            };
+    return runManagedOperation<unknown>(rawOptions, () => {
+        if (explain) {
+            const verbosity = typeof explain === 'string' ? explain : 'queryPlanner';
+            if (canUseEstimatedCount) {
+                return Promise.resolve({
+                    queryPlanner: { plannerVersion: 1, namespace: collection.namespace },
+                    executionStats: { executionSuccess: true, estimatedCount: true },
+                    command: { estimatedDocumentCount: collection.collectionName },
+                });
+            }
+
+            const pipeline = [{ $match: rawQuery }, { $count: 'total' }];
+            const aggregateOptions = buildAggregateDriverOptions<TSchema>(rawOptions);
+            return collection.aggregate(pipeline, aggregateOptions).explain(verbosity);
         }
 
-        const pipeline = [{ $match: rawQuery }, { $count: 'total' }];
-        const aggregateOptions = buildAggregateDriverOptions<TSchema>(rawOptions);
-        return collection.aggregate(pipeline, aggregateOptions).explain(verbosity);
-    }
+        if (canUseEstimatedCount) {
+            const estimatedOptions: Record<string, unknown> = {};
+            if (maxTimeMS !== undefined) estimatedOptions.maxTimeMS = maxTimeMS;
+            if (comment) estimatedOptions.comment = comment;
+            if (signal) estimatedOptions.signal = signal;
+            return collection.estimatedDocumentCount(estimatedOptions as Parameters<Collection<TSchema>['estimatedDocumentCount']>[0]);
+        }
 
-    if (canUseEstimatedCount) {
-        const estimatedOptions: Record<string, unknown> = {};
-        if (maxTimeMS !== undefined) estimatedOptions.maxTimeMS = maxTimeMS;
-        if (comment) estimatedOptions.comment = comment;
-        if (signal) estimatedOptions.signal = signal;
-        return collection.estimatedDocumentCount(estimatedOptions as Parameters<Collection<TSchema>['estimatedDocumentCount']>[0]);
-    }
-
-    return collection.countDocuments(rawQuery as Parameters<Collection<TSchema>['countDocuments']>[0], countOptions as Parameters<Collection<TSchema>['countDocuments']>[1]);
+        return collection.countDocuments(rawQuery as Parameters<Collection<TSchema>['countDocuments']>[0], countOptions as Parameters<Collection<TSchema>['countDocuments']>[1]);
+    });
 }
 
 /**
@@ -615,10 +627,12 @@ export async function distinctValues<TSchema extends Document = Document>(
     options?: Parameters<Collection<TSchema>['distinct']>[2],
 ): ReturnType<Collection<TSchema>['distinct']> {
     const normalizedFilter = (filter ?? {}) as Parameters<Collection<TSchema>['distinct']>[1];
-    if (options === undefined) {
-        return collection.distinct(key, normalizedFilter);
-    }
-    return collection.distinct(key, normalizedFilter, options);
+    return runManagedOperation(options, () => {
+        if (options === undefined) {
+            return collection.distinct(key, normalizedFilter);
+        }
+        return collection.distinct(key, normalizedFilter, options);
+    });
 }
 
 /**

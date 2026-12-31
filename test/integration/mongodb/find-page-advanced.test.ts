@@ -311,6 +311,63 @@ describe('findPage() — advanced modes coverage', () => {
         assert.deepEqual(warmed.items.map((row: any) => String(row._id)), cold.items.map((row: any) => String(row._id)));
     });
 
+    it('prioritizes after over before and offset, with isolated exact invalidation', async () => {
+        const dims = { sort: { val: 1 as const }, limit: 2, cache: 10000 };
+        const first = await col.findPage(dims);
+        const cursor = { ...dims, after: first.pageInfo.endCursor, before: first.pageInfo.endCursor };
+        const mixed = { ...cursor, offsetJump: { enable: true } };
+        const unrelated = { ...dims, query: { val: { $gt: 10 } } };
+        const values = (page: { items: Array<{ val: number }> }) => page.items.map(row => row.val);
+        assert.deepEqual(values(await col.findPage(cursor)), [3, 4]);
+        assert.deepEqual(values(await col.findPage(mixed)), [3, 4]);
+        await col.findPage(unrelated);
+        const streamed = [];
+        for await (const row of await col.findPage({ ...mixed, stream: true })) streamed.push(row.val);
+        assert.deepEqual(streamed, [3, 4]);
+        const key = (options: typeof dims) => buildFindPageCacheKey(col.raw(), col.management.defaults, options).key;
+        assert.notEqual(key(cursor), key(mixed));
+        await col.updateOne({ val: 3 }, { $set: { val: 0 } }, {
+            cache: { invalidate: [{ operation: 'findPage', options: mixed }] },
+        });
+        assert.ok(await runtime.getCache().get(key(cursor)));
+        assert.ok(await runtime.getCache().get(key(unrelated)));
+        assert.equal(await runtime.getCache().get(key(mixed)), undefined);
+        assert.deepEqual(values(await col.findPage({ ...mixed, meta: true })), [4, 5]);
+    });
+
+    it('reads invalidation markers only when using a page, totals, or a bookmark cache', async ({ mock }) => {
+        const cache = runtime.getCache() as { get(key: string): unknown; keys(pattern: string): unknown; set(...args: unknown[]): unknown };
+        const get = mock.method(cache, 'get');
+        const keys = mock.method(cache, 'keys');
+        const set = mock.method(cache, 'set');
+        const dims = { sort: { val: 1 }, limit: 2, cache: 0 };
+        await col.findPage(dims);
+        await col.findPage({ ...dims, explain: true, cache: 10000 });
+        (await col.findPage({ ...dims, stream: true, cache: 10000 })).destroy();
+        assert.equal(get.mock.callCount(), 0);
+        assert.equal(keys.mock.callCount(), 0);
+        assert.equal(set.mock.callCount(), 0);
+        await assert.rejects(col.findPage({ ...dims, after: 'invalid', cache: 10000 }));
+        assert.equal(get.mock.callCount(), 0);
+
+        await col.prewarmBookmarks(dims, [1, 2]);
+        get.mock.resetCalls(); keys.mock.resetCalls(); set.mock.resetCalls();
+        assert.deepEqual((await col.findPage({ ...dims, page: 3, jump: { maxHops: 1, step: 1 } })).items.map((row: { val: number }) => row.val), [5, 6]);
+        assert.equal(keys.mock.callCount(), 1);
+        assert.ok(get.mock.calls.some(call => String(call.arguments[0]).startsWith('cacheDirty:')));
+        assert.equal(set.mock.callCount(), 0);
+
+        const dirtyKey = get.mock.calls.find(call => String(call.arguments[0]).startsWith('cacheDirty:'))!.arguments[0];
+        await cache.set(dirtyKey, { dirty: true }, 10000);
+        try {
+            keys.mock.resetCalls();
+            await assert.rejects(col.findPage({ ...dims, page: 3, jump: { maxHops: 1, step: 1 } }), { code: 'JUMP_TOO_FAR' });
+            assert.equal(keys.mock.callCount(), 0);
+        } finally {
+            await runtime.getCache().del(dirtyKey);
+        }
+    });
+
     // ── stream mode ───────────────────────────────────────────────────────────
 
     it('stream: true returns a readable stream', async () => {
@@ -330,6 +387,48 @@ describe('findPage() — advanced modes coverage', () => {
             });
             result.on('error', reject);
         });
+    });
+
+    it('applies stream pipelines to page input and caps expanded output', async () => {
+        const consume = async (options: object) => {
+            const output: unknown[] = [];
+            for await (const row of await col.findPage({ sort: { val: 1 }, limit: 2, stream: true, ...options })) output.push(row);
+            return output;
+        };
+        for (const maximum of [0, 1, 2, 3]) {
+            assert.deepEqual(await consume({ query: { val: { $lte: maximum } }, pipeline: [{ $project: { val: 1, _id: 0 } }] }),
+                Array.from({ length: Math.min(maximum, 2) }, (_, index) => ({ val: index + 1 })));
+        }
+        assert.deepEqual(await consume({ pipeline: [{ $match: { val: 3 } }] }), []);
+        assert.deepEqual(await consume({ pipeline: [{ $group: { _id: null, count: { $sum: 1 } } }] }), [{ _id: null, count: 2 }]);
+        const first = await col.raw().findOne({ val: 1 });
+        assert.deepEqual(await consume({
+            projection: { val: 1, part: 1, _id: 0 },
+            pipeline: [{ $set: { part: [1, 2, 3] } }, { $unwind: '$part' }],
+        }), [{ _id: first._id, val: 1, part: 1 }, { _id: first._id, val: 1, part: 2 }]);
+        await assert.rejects(consume({ pipeline: [{ $invalid: 1 }] }), /Unrecognized pipeline stage/);
+    });
+
+    it('kills the aggregation cursor when a page stream is destroyed early', { timeout: 5000 }, async () => {
+        const scoped = new MonSQLize({ type: 'mongodb', databaseName: 'test_findpage_adv',
+            config: { uri, options: { monitorCommands: true } } });
+        const commands: string[] = [];
+        await scoped.connect();
+        scoped._client.on('commandStarted', ({ commandName }: { commandName: string }) => commands.push(commandName));
+        try {
+            const stream = await scoped.collection('items').findPage({
+                stream: true, sort: { val: 1 }, limit: 10, batchSize: 1,
+                pipeline: [{ $project: { val: 1, _id: 0 } }],
+            });
+            const closed = new Promise<void>(resolve => stream.once('close', resolve));
+            for await (const row of stream) {
+                assert.deepEqual(row, { val: 1 });
+                break;
+            }
+            await closed;
+            assert.equal(commands[0], 'aggregate');
+            assert.equal(commands[commands.length - 1], 'killCursors');
+        } finally { await scoped.close(); }
     });
 
     it('stream: true with before direction', async () => {

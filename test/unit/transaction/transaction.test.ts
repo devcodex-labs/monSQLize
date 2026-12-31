@@ -1,9 +1,115 @@
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { insertOneDocument } from '../../../src/adapters/mongodb/writes/write-basic';
 import { insertBatchDocuments } from '../../../src/adapters/mongodb/writes/write-batch';
 
 const MonSQLize = require('../../../dist/cjs/index.cjs');
+
+it('Keeps a cache pattern locked until every holder releases or expires', ({ mock }) => {
+    mock.method(Date, 'now', () => now);
+    let now = 1;
+    const manager = new MonSQLize.CacheLockManager({ maxDuration: 10 });
+    try {
+        for (const owner of ['A', 'B']) {
+            manager.addLock('items:*', 'A');
+            manager.addLock('items:*', 'B');
+            manager.releaseLocks(owner);
+            manager.releaseLocks(owner);
+            assert.equal(manager.getStats().activeLocks, 1);
+            assert.equal(manager.isLocked('items:2'), true);
+            manager.releaseLocks(owner === 'A' ? 'B' : 'A');
+            assert.equal(manager.isLocked('items:2'), false);
+        }
+        manager.addLock('items:*', 'A');
+        manager.addLock('items:*', 'B');
+        now = 6;
+        manager.addLock('items:*', 'A');
+        now = 12;
+        assert.equal(manager.getStats().activeLocks, 1);
+        manager.releaseLocks('B');
+        assert.equal(manager.isLocked('items:2'), true);
+        now = 16;
+        assert.equal(manager.isLocked('items:2'), false);
+        assert.equal(manager.getStats().totalLocks, 7);
+    } finally { manager.stop(); }
+});
+
+it('Stops every transaction before waiting on cleanup and continues after a session end failure', async () => {
+    let finish!: () => void;
+    const blocked = new Promise<void>(resolve => { finish = resolve; });
+    const first = { ...createFakeSession(), abortTransaction: () => blocked, endSession: async () => { throw new Error('first session end'); } };
+    const sessions = [first, createFakeSession(), createFakeSession()];
+    const manager = new MonSQLize.TransactionManager({ client: { startSession: () => sessions.shift() } });
+    const activeFirst = await manager.startSession();
+    const activeSecond = await manager.startSession();
+    const pending = await manager.startSession();
+    await activeFirst.start();
+    await activeSecond.start();
+    const closed = assert.rejects(manager.abortAll(), { name: 'AggregateError' });
+    await assert.rejects(activeSecond.commit(), { code: 'INVALID_OPERATION' });
+    await assert.rejects(pending.start(), { code: 'INVALID_OPERATION' });
+    assert.throws(() => activeSecond.assertAcceptingWrites(), { code: 'INVALID_OPERATION' });
+    finish();
+    await closed;
+    assert.equal(activeSecond.state, 'aborted');
+    assert.equal(pending.state, 'aborted');
+    assert.equal(manager.getStats().activeTransactions, 0);
+});
+
+for (const method of ['commit', 'abort', 'end'] as const) {
+    it(`Closes registered cursors in order before ${method}, including failed closes`, async () => {
+        const events: string[] = [];
+        let release!: () => void;
+        const blocked = new Promise<void>(resolve => { release = resolve; });
+        const cause = new Error('close failed');
+        const tx = new MonSQLize.Transaction({
+            ...createFakeSession(),
+            commitTransaction: async () => { events.push('commit'); },
+            abortTransaction: async () => { events.push('abort'); },
+            endSession: async () => { events.push('end'); },
+        });
+        await tx.start();
+        tx.trackCursor(async () => {
+            events.push('first starts');
+            await blocked;
+            events.push('first finishes');
+        });
+        tx.trackCursor(() => {
+            events.push('second throws');
+            throw cause;
+        });
+        tx.trackCursor(async () => {
+            events.push('third rejects');
+            throw cause;
+        });
+        tx.trackCursor(async () => { events.push('fourth closes'); });
+        const finishing = Promise.allSettled([tx[method](), tx[method]()]);
+        await nextTurn();
+        const whileBlocked = [...events];
+        release();
+        assert.deepEqual((await finishing).map(result => result.status), ['fulfilled', 'fulfilled']);
+        assert.deepEqual(whileBlocked, ['first starts']);
+        assert.deepEqual(events, [
+            'first starts', 'first finishes', 'second throws', 'third rejects', 'fourth closes',
+            method === 'commit' ? 'commit' : 'abort', ...(method === 'end' ? ['end'] : []),
+        ]);
+        assert.equal(tx.state, method === 'commit' ? 'committed' : 'aborted');
+        await tx.end();
+    });
+}
+
+it('Preserves a commit error after cursor cleanup fails', async () => {
+    const primary = new Error('commit failed');
+    const tx = new MonSQLize.Transaction({
+        ...createFakeSession(),
+        commitTransaction: async () => { throw primary; },
+    });
+    await tx.start();
+    tx.trackCursor(async () => { throw new Error('close failed'); });
+    await assert.rejects(tx.commit(), error => error === primary);
+    await tx.end();
+});
 
 it('Serializes commit, abort and end while a commit exceeds the work timeout', async () => {
     let complete!: () => void;

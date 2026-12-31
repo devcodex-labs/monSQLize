@@ -1,4 +1,4 @@
-import { expectAssignable, expectNotAssignable, expectType } from 'tsd';
+import { expectAssignable, expectError, expectNotAssignable, expectType } from 'tsd';
 import { Binary } from 'mongodb';
 import MonSQLize, {
     compilePipelineExpressions,
@@ -260,6 +260,8 @@ expectType<Promise<import('../..').FindAndCountResult<{ name: string; }>>>(users
 expectType<Promise<import('../..').FindPageResult<{ name: string; }>>>(users.findPage({ page: 1, limit: 10 }));
 expectType<Promise<import('../..').FindPageResult<{ name: string; }>>>(users.findPage({ page: 1, limit: 10, project: ['name'] }));
 expectType<Promise<PageResult<{ name: string; }>>>(users.findPage({ page: 1, limit: 10 }));
+expectType<Promise<NodeJS.ReadableStream>>(users.findPage({ stream: true }));
+expectError(users.findPage({ stream: true }).on('data', () => undefined));
 const syncTotalsPage = users.findPage({ page: 1, limit: 10, totals: { mode: 'sync' } });
 expectAssignable<Promise<Omit<PageResult<{ name: string; }>, 'totals'> & {
     totals: TotalsInfo & {

@@ -2,6 +2,8 @@
 
 `timeout` bounds transaction work before commit begins. The deadline is checked before dispatching commit, then its timer stops. Commit, abort and session end are serialized. For direct `Transaction` construction, configure driver commit limits with `transactionOptions.maxCommitTimeMS`. The high-level `withTransaction()` / `startSession()` options currently do not forward `maxCommitTimeMS`; `timeout` does not replace a driver/server commit limit. An unknown commit result conservatively invalidates affected caches and preserves the original error without reporting rollback or replaying the business callback.
 
+Await each managed operation before calling `commit()`. An early manual commit fails while work is in flight. Rollback and session end stop new operations, cancel queued counts, and drain driver work before rolling back, so cleanup can outlast the work deadline. A managed transaction closes active read streams when it ends and rejects aggregate write streams. `findAndCount` and the batches of `insertBatch` run sequentially within an active transaction.
+
 
 ## Overview
 

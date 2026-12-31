@@ -36,3 +36,12 @@ const plainAggregate: Promise<Array<{ name: string }>> = aggregate;
 const logger = new Logger({ debug() {}, info() {}, warn() {}, error() {} }, { structured: true, enableTraceId: false });
 const traceId: string = Logger.generateTraceId();
 void [findResult, aggregateResult, plainFind, plainAggregate, logger, traceId];
+
+async function pageStream(collection: import('monsqlize').Collection) {
+    const page = collection.findPage({ stream: true });
+    // @ts-expect-error Stream mode resolves asynchronously.
+    page.on('data', () => undefined);
+    const stream: NodeJS.ReadableStream = await page;
+    return stream.on('data', () => undefined);
+}
+void pageStream;

@@ -121,10 +121,10 @@ export class CountQueue {
      * @returns The result of fn
      * @throws A controlled error when the queue is full or the wait times out
      */
-    async execute<T>(fn: CountQueueTask<T>, options: { signal?: AbortSignal } = {}): Promise<T> {
+    async execute<T>(fn: CountQueueTask<T>, options: { signal?: AbortSignal; waitSignal?: AbortSignal } = {}): Promise<T> {
         const startTime = Date.now();
-        const signal = options.signal;
-        if (signal?.aborted) throw createError(ErrorCodes.INVALID_OPERATION, 'Count operation aborted');
+        const { signal, waitSignal } = options;
+        if (signal?.aborted || waitSignal?.aborted) throw createError(ErrorCodes.INVALID_OPERATION, 'Count operation aborted');
 
         if (this.running >= this.concurrency) {
             if (this.queue.length >= this.maxQueueSize) {
@@ -132,12 +132,12 @@ export class CountQueue {
                 throw createError(ErrorCodes.INVALID_OPERATION, `Count queue is full (${this.maxQueueSize})`);
             }
             this.stats.queued += 1;
-            await this._waitInQueue(startTime, signal);
+            await this._waitInQueue(startTime, signal && waitSignal ? AbortSignal.any([signal, waitSignal]) : signal ?? waitSignal);
         } else {
             this.running += 1;
         }
 
-        if (signal?.aborted) {
+        if (signal?.aborted || waitSignal?.aborted) {
             this._wakeNext();
             throw createError(ErrorCodes.INVALID_OPERATION, 'Count operation aborted');
         }

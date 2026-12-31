@@ -10,6 +10,7 @@
  * Does not depend on FindChain to avoid circular references.
  */
 
+import { runManagedOperation } from '../../../capabilities/transaction';
 import { readThroughCache } from '../../../core/cache-coordination';
 import { getModelQueryFilter, MODEL_QUERY_FILTER } from '../../../core/model-query-context';
 import { Collection, Document, FindOptions, ObjectId } from 'mongodb';
@@ -110,6 +111,10 @@ export async function findOneByIdDocument<TSchema extends Document = Document>(
     }), collection.bsonOptions);
     const findOptions = buildFindDriverOptions(baseOptions) as FindOptions;
 
+    const execute = () => collection.findOne(
+        { _id: objectId } as Parameters<Collection<TSchema>['findOne']>[0],
+        findOptions as Parameters<Collection<TSchema>['findOne']>[1],
+    ) as unknown as Promise<TSchema | null>;
     const cacheTTL = getCacheTtl(rawOptions);
     if (
         cacheTTL > 0
@@ -119,16 +124,9 @@ export async function findOneByIdDocument<TSchema extends Document = Document>(
         && !(await isCollectionCacheBarrierActive(queryCache, collection, defaults))
     ) {
         const cacheKey = buildFindOneByIdCacheKey(collection, defaults, objectId, baseOptions);
-        return readThroughCache(queryCache, cacheKey, cacheTTL, () => collection.findOne(
-            { _id: objectId } as Parameters<Collection<TSchema>['findOne']>[0],
-            findOptions as Parameters<Collection<TSchema>['findOne']>[1],
-        ) as unknown as Promise<TSchema | null>);
+        return readThroughCache(queryCache, cacheKey, cacheTTL, execute);
     }
-
-    return collection.findOne(
-        { _id: objectId } as Parameters<Collection<TSchema>['findOne']>[0],
-        findOptions as Parameters<Collection<TSchema>['findOne']>[1],
-    ) as unknown as Promise<TSchema | null>;
+    return runManagedOperation(baseOptions, execute);
 }
 
 /**
@@ -222,16 +220,12 @@ export async function findByIdsDocuments<TSchema extends Document = Document>(
         ? buildFindByIdsCacheKey(collection, defaults, uniqueIds, baseOptions)
         : null;
 
-    let results: TSchema[];
-    if (cacheKey && queryCache) {
-        results = await readThroughCache(queryCache, cacheKey, cacheTTL, () => collection.find(
-            filter as Parameters<Collection<TSchema>['find']>[0], driverOptions as Parameters<Collection<TSchema>['find']>[1],
-        ).toArray() as Promise<TSchema[]>);
-    } else {
-        results = await collection.find(
-            filter as Parameters<Collection<TSchema>['find']>[0], driverOptions as Parameters<Collection<TSchema>['find']>[1],
-        ).toArray() as TSchema[];
-    }
+    const execute = () => collection.find(
+        filter as Parameters<Collection<TSchema>['find']>[0], driverOptions as Parameters<Collection<TSchema>['find']>[1],
+    ).toArray() as Promise<TSchema[]>;
+    const results = await (cacheKey && queryCache
+        ? readThroughCache(queryCache, cacheKey, cacheTTL, execute)
+        : runManagedOperation(baseOptions, execute));
 
     if (preserveOrder) {
         const resultMap = new Map<string, TSchema>();

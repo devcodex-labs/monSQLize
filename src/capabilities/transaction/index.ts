@@ -6,6 +6,7 @@
  * - Public and shared types are managed by `types/transaction.d.ts`; only runtime implementation and internal state types are kept here.
  */
 
+import type { CacheLockManager } from './cache-lock-manager';
 import { coordinateInvalidation } from '../../core/cache-coordination';
 import { randomBytes } from 'node:crypto';
 import type { MongoClient, ClientSession } from 'mongodb';
@@ -23,6 +24,8 @@ import type {
     TransactionStats,
 } from '../../../types/transaction';
 
+export { CacheLockManager } from './cache-lock-manager';
+
 export type {
     MongoSession,
     TransactionInfo,
@@ -30,128 +33,33 @@ export type {
     TransactionStats,
 } from '../../../types/transaction';
 
-/** Rejects a write against a managed session once commit or abort has begun. */
-export function assertManagedTransactionWriteAllowed(options: unknown): void {
-    const session = (options as { session?: { __monSQLizeTransaction?: Transaction } } | null | undefined)?.session;
-    const managed = session?.__monSQLizeTransaction;
-    if (typeof managed?.assertAcceptingWrites === 'function') managed.assertAcceptingWrites();
+export function managedTransaction(options: unknown): Transaction | undefined {
+    const session = (options as { session?: { __monSQLizeTransaction?: Transaction } })?.session;
+    const transaction = session?.__monSQLizeTransaction;
+    return typeof transaction?.runOperation === 'function' ? transaction : undefined;
+}
+
+export function assertManagedTransactionWriteAllowed(options: unknown, cause?: unknown): void {
+    managedTransaction(options)?.assertAcceptingWrites(cause);
+}
+
+export function hasActiveTransaction(options: { session?: unknown }): boolean {
+    return (options.session as MongoSession | undefined)?.inTransaction?.() === true;
+}
+
+export function assertActiveTransaction(options: { session?: unknown }): void {
+    if (!hasActiveTransaction(options)) {
+        throw createError(ErrorCodes.INVALID_OPERATION, 'The session transaction has ended.');
+    }
+}
+
+export function runManagedOperation<T>(options: unknown, operation: () => Promise<T>): Promise<T> {
+    const transaction = managedTransaction(options);
+    return transaction ? transaction.runOperation(operation) : operation();
 }
 
 function toPublicTransactionStatus(state: Transaction['state']): TransactionInfo['status'] {
     return state === 'active' ? 'started' : state;
-}
-
-interface CacheLockRecord {
-    ownerId: string;
-    expiresAt: number;
-}
-
-/**
- * Manages distributed cache-based locks to guard critical sections.
- * @since v1.3.0
- */
-export class CacheLockManager {
-    private readonly locks = new Map<string, CacheLockRecord>();
-    private readonly logger: LoggerLike | null;
-    private readonly maxDuration: number;
-    private readonly cleanupInterval: number;
-    private readonly cleanupTimer: NodeJS.Timeout;
-    private _totalLocksAdded = 0;
-
-    constructor(options: { logger?: LoggerLike | null; maxDuration?: number; cleanupInterval?: number; } = {}) {
-        this.logger = options.logger ?? null;
-        this.maxDuration = options.maxDuration ?? 300000;
-        this.cleanupInterval = options.cleanupInterval ?? 10000;
-        this.cleanupTimer = setInterval(() => {
-            this.cleanupExpiredLocks();
-        }, this.cleanupInterval);
-        this.cleanupTimer.unref?.();
-    }
-
-    /**
-     * Add a cache lock.
-     * @since v1.4.0
-     */
-    addLock(key: string, owner: { id?: unknown; } | string): void {
-        const ownerId = typeof owner === 'string' ? owner : String(owner.id ?? 'unknown');
-        this.locks.set(key, {
-            ownerId,
-            expiresAt: Date.now() + this.maxDuration,
-        });
-        this._totalLocksAdded += 1;
-    }
-
-    /**
-     * Check whether a cache key is locked.
-     * @since v1.4.0
-     */
-    isLocked(key: string): boolean {
-        this.cleanupExpiredLocks();
-        if (this.locks.has(key)) {
-            return true;
-        }
-        for (const pattern of this.locks.keys()) {
-            if (!pattern.includes('*')) {
-                continue;
-            }
-            const regex = new RegExp(`^${escapeRegExp(pattern).replace(/\\\*/g, '.*')}$`);
-            if (regex.test(key)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Release all cache locks held by the given owner.
-     * @since v1.4.0
-     */
-    releaseLocks(owner: { id?: unknown; } | string): void {
-        const ownerId = typeof owner === 'string' ? owner : String(owner.id ?? 'unknown');
-        for (const [key, record] of this.locks.entries()) {
-            if (record.ownerId === ownerId) {
-                this.locks.delete(key);
-            }
-        }
-    }
-
-    /**
-     * Get cache lock statistics.
-     * @since v1.4.0
-     */
-    getStats(): { totalLocks: number; activeLocks: number; maxDuration: number; } {
-        this.cleanupExpiredLocks();
-        return {
-            totalLocks: this._totalLocksAdded,
-            activeLocks: this.locks.size,
-            maxDuration: this.maxDuration,
-        };
-    }
-
-    /**
-     * Clear all cache locks.
-     * @since v1.4.0
-     */
-    clear(): void {
-        this.locks.clear();
-    }
-
-    /**
-     * Stop the cache lock manager.
-     * @since v1.4.0
-     */
-    stop(): void {
-        clearInterval(this.cleanupTimer);
-    }
-
-    private cleanupExpiredLocks(): void {
-        const now = Date.now();
-        for (const [key, value] of this.locks.entries()) {
-            if (value.expiresAt <= now) {
-                this.locks.delete(key);
-            }
-        }
-    }
 }
 
 /**
@@ -166,6 +74,12 @@ export class Transaction {
     readonly id = `tx_${randomBytes(8).toString('hex')}`;
     state: 'pending' | 'active' | 'committed' | 'aborted' = 'pending';
     private acceptingWrites = false;
+    stopped = false;
+    private timedOut = false;
+    private pendingOperations = 0;
+    private drained?: () => void;
+    private stopping?: AbortController;
+    private readonly cursors = new Set<() => Promise<void>>();
     private startedAt: number | null = null;
     private timeoutTimer: NodeJS.Timeout | null = null;
     readonly pendingInvalidations = new Set<string>();
@@ -191,7 +105,7 @@ export class Transaction {
      * @since v1.4.0
      */
     async start(): Promise<void> {
-        if (this.endPromise || this.abortPromise) throw createError(ErrorCodes.INVALID_OPERATION, 'Transaction is already ending.');
+        if (this.stopped) throw createError(ErrorCodes.INVALID_OPERATION, 'Transaction is already ending.');
         if (this.state !== 'pending') {
             throw createError(ErrorCodes.INVALID_OPERATION, `Cannot start transaction in state: ${this.state}`);
         }
@@ -202,12 +116,10 @@ export class Transaction {
         const timeout = this.options.timeout ?? 30000;
         if (timeout > 0) {
             this.timeoutTimer = setTimeout(() => {
-                if (this.state === 'active') {
-                    this.options.logger?.warn?.(`[Transaction] auto-abort on timeout: ${this.id}`);
-                    void this.abort().catch((error: unknown) => {
-                        this.options.logger?.warn?.('[Transaction] auto-abort failed.', error);
-                    });
-                }
+                this.timedOut = true;
+                void this.end().catch((error: unknown) => {
+                    try { this.options.logger?.warn?.('[Transaction] auto-abort failed.', error); } catch { /* Cleanup has settled. */ }
+                });
             }, timeout);
             this.timeoutTimer.unref?.();
         }
@@ -219,26 +131,31 @@ export class Transaction {
      */
     async commit(): Promise<void> {
         if (this.commitPromise) return this.commitPromise;
-        if (this.endPromise || this.abortPromise) {
+        const timeout = this.timeoutError();
+        if (timeout) {
+            await this.abort();
+            throw timeout;
+        }
+        if (this.stopped || this.endPromise || this.abortPromise) {
             throw createError(ErrorCodes.INVALID_OPERATION, 'Transaction is already ending.');
         }
         if (this.state !== 'active') {
             throw createError(ErrorCodes.INVALID_OPERATION, `Cannot commit transaction in state: ${this.state}`);
         }
-        this.acceptingWrites = false;
-        const timeout = this.options.timeout ?? 30000;
-        if (!this.commitOutcomeUnknown && timeout > 0 && this.getDuration() >= timeout) {
-            await this.abort();
-            throw createError(ErrorCodes.OPERATION_TIMEOUT, 'Transaction work exceeded its timeout before commit.');
+        if (this.pendingOperations) {
+            throw createError(ErrorCodes.INVALID_OPERATION, 'Transaction has operations in progress.');
         }
+        this.acceptingWrites = false;
         this.clearTimeout();
-        const committing = this.commitOnce();
+        this.stopping?.abort();
+        const committing = Promise.resolve().then(() => this.commitOnce());
         this.commitPromise = committing;
         try { await committing; }
         finally { if (this.commitPromise === committing) this.commitPromise = null; }
     }
 
     private async commitOnce(): Promise<void> {
+        if (this.cursors.size) await this.closeCursors();
         if (typeof (this.session as unknown as Record<string, unknown>).commitTransaction === 'function') {
             try {
                 await commitTransactionWithRetry(this.session, this.options.logger);
@@ -267,7 +184,6 @@ export class Transaction {
             this.options.lockManager?.releaseLocks(this.id);
             this.pendingInvalidations.clear();
             this.pendingInvalidationIntents.clear();
-            this.clearTimeout();
         }
     }
 
@@ -276,12 +192,10 @@ export class Transaction {
      * @since v1.4.0
      */
     async abort(): Promise<void> {
-        this.acceptingWrites = false;
+        this.stopAccepting();
         if (this.commitPromise) await this.commitPromise.catch(() => undefined);
         if (this.commitOutcomeUnknown) return;
-        if (this.abortPromise) return this.abortPromise;
-        this.abortPromise = this.abortOnce();
-        return this.abortPromise;
+        return this.abortPromise ??= Promise.resolve().then(() => this.abortOnce());
     }
 
     private async abortOnce(): Promise<void> {
@@ -289,6 +203,8 @@ export class Transaction {
             return;
         }
         try {
+            if (this.pendingOperations) await new Promise<void>(resolve => { this.drained = resolve; });
+            if (this.cursors.size) await this.closeCursors();
             if (this.state === 'active') {
                 if (typeof (this.session as unknown as Record<string, unknown>).abortTransaction === 'function') {
                     await this.session.abortTransaction();
@@ -301,7 +217,6 @@ export class Transaction {
             this.options.lockManager?.releaseLocks(this.id);
             this.pendingInvalidations.clear();
             this.pendingInvalidationIntents.clear();
-            this.clearTimeout();
         }
     }
 
@@ -310,24 +225,68 @@ export class Transaction {
      * @since v1.4.0
      */
     async end(): Promise<void> {
-        if (this.endPromise) return this.endPromise;
-        this.endPromise = this.endOnce();
-        return this.endPromise;
+        this.stopAccepting();
+        return this.endPromise ??= Promise.resolve().then(() => this.endOnce());
     }
 
     private async endOnce(): Promise<void> {
-        this.acceptingWrites = false;
-        if (this.commitPromise) await this.commitPromise.catch(() => undefined);
-        if (this.abortPromise) await this.abortPromise;
-        else if (this.state === 'active' && !this.commitOutcomeUnknown) await this.abort();
-        this.clearTimeout();
-        this.options.lockManager?.releaseLocks(this.id);
-        await this.session.endSession();
+        try {
+            await this.abort();
+        } finally {
+            this.options.lockManager?.releaseLocks(this.id);
+            await this.session.endSession();
+        }
     }
 
-    assertAcceptingWrites(): void {
-        if (this.state !== 'active' || !this.acceptingWrites) {
-            throw createError(ErrorCodes.INVALID_OPERATION, `Managed transaction ${this.id} is no longer accepting writes.`);
+    stopAccepting(): void {
+        this.stopped = true;
+        this.acceptingWrites = false;
+        this.clearTimeout();
+        this.stopping?.abort();
+    }
+
+    get stopSignal(): AbortSignal {
+        this.assertAcceptingWrites();
+        return (this.stopping ??= new AbortController()).signal;
+    }
+
+    timeoutError(cause?: unknown): Error | undefined {
+        const timeout = this.options.timeout ?? 30000;
+        if (this.timedOut || (this.acceptingWrites && timeout > 0 && this.getDuration() >= timeout)) {
+            this.timedOut = true;
+            return createError(ErrorCodes.OPERATION_TIMEOUT, 'Transaction work exceeded its timeout before commit.', undefined, cause as Error);
+        }
+    }
+
+    assertAcceptingWrites(cause?: unknown): void {
+        const timeout = this.timeoutError(cause);
+        if (timeout) throw timeout;
+        if (!this.acceptingWrites || this.session.inTransaction?.() === false) {
+            throw createError(ErrorCodes.INVALID_OPERATION, `Managed transaction ${this.id} is no longer accepting writes or reads.`, undefined, cause as Error);
+        }
+    }
+
+    async runOperation<T>(operation: () => Promise<T>): Promise<T> {
+        this.assertAcceptingWrites();
+        this.pendingOperations++;
+        try {
+            return await operation();
+        } catch (error) {
+            throw this.timeoutError(error) ?? error;
+        } finally {
+            if (--this.pendingOperations === 0) this.drained?.();
+        }
+    }
+
+    trackCursor(close: () => Promise<void>): () => void {
+        this.cursors.add(close);
+        return () => { this.cursors.delete(close); };
+    }
+
+    private async closeCursors(): Promise<void> {
+        for (const close of [...this.cursors]) {
+            try { await close(); }
+            catch { /* A failed cursor close must leave the remaining cleanup and transaction outcome intact. */ }
         }
     }
 
@@ -457,6 +416,7 @@ export class TransactionManager {
     private readonly defaultWriteConcern: TransactionOptions['writeConcern'] | undefined;
     private readonly defaultReadPreference: TransactionOptions['readPreference'] | undefined;
     private readonly maxStatsSamples: number;
+    private cleanupGeneration = 0;
     readonly activeTransactions = new Map<string, Transaction>();
     private readonly durations: number[] = [];
     private readonly stats = {
@@ -574,8 +534,8 @@ export class TransactionManager {
         });
         const originalEnd = transaction.end.bind(transaction);
         transaction.end = async () => {
-            await originalEnd();
-            this.activeTransactions.delete(transaction.id);
+            try { await originalEnd(); }
+            finally { this.activeTransactions.delete(transaction.id); }
         };
         this.activeTransactions.set(transaction.id, transaction);
         return transaction;
@@ -592,9 +552,11 @@ export class TransactionManager {
         const enableRetry = options.enableRetry ?? this.defaultOptions.enableRetry;
 
         let lastError: unknown;
-        for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+        const generation = this.cleanupGeneration;
+        for (let attempt = 0; attempt <= maxRetries && generation === this.cleanupGeneration; attempt += 1) {
             const transaction = await this.startSession(options);
             const startedAt = Date.now();
+            let failed = false;
             try {
                 await transaction.start();
                 const result = await callback(transaction);
@@ -602,18 +564,22 @@ export class TransactionManager {
                 this.recordStats(transaction, Date.now() - startedAt, true);
                 return result;
             } catch (error) {
+                failed = true;
+                error = transaction.timeoutError(error) ?? error;
                 lastError = error;
                 if (transaction.state === 'committed') {
                     throw error;
                 }
+                const stopped = transaction.stopped;
                 await transaction.abort();
                 this.recordStats(transaction, Date.now() - startedAt, false);
-                if (!enableRetry || attempt === maxRetries || isUnknownTransactionCommitResult(error) || !isTransientTransactionError(error)) {
+                if (stopped || transaction.timeoutError() || !enableRetry || attempt === maxRetries || !isTransientTransactionError(error)) {
                     throw error;
                 }
                 await sleep(retryDelay * Math.pow(retryBackoff, attempt));
             } finally {
-                await transaction.end();
+                try { await transaction.end(); }
+                catch (error) { if (!failed) throw error; }
             }
         }
         throw lastError instanceof Error ? lastError : new Error('Transaction failed.');
@@ -632,12 +598,15 @@ export class TransactionManager {
      * @since v1.4.0
      */
     async abortAll(): Promise<void> {
+        this.cleanupGeneration++;
         const transactions = this.getActiveTransactions();
+        for (const transaction of transactions) transaction.stopAccepting();
+        const failures = [];
         for (const transaction of transactions) {
-            await transaction.abort();
-            await transaction.end();
-            this.activeTransactions.delete(transaction.id);
+            try { await transaction.end(); }
+            catch (error) { failures.push(error); }
         }
+        if (failures.length) throw new AggregateError(failures, 'Failed to end transactions.');
     }
 
     /**
@@ -774,10 +743,6 @@ async function commitTransactionWithRetry(session: MongoSession, logger?: Logger
             await sleep(100 * (attempt + 1));
         }
     }
-}
-
-function escapeRegExp(value: string): string {
-    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 async function sleep(ms: number): Promise<void> {
