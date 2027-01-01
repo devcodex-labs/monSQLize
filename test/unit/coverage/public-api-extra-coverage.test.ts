@@ -1,9 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import Module from 'node:module';
 import net from 'node:net';
 import { PassThrough } from 'node:stream';
+import { MongoClient } from 'mongodb';
 
 const MonSQLize = require('../../../dist/cjs/index.cjs');
 
@@ -635,8 +636,17 @@ describe('public API — Redis adapter and SSH branch coverage', () => {
         assert.throws(() => MonSQLize.createRedisCacheAdapter('   '), /redisUrlOrInstance/);
     });
 
-    it('drives SSH tunnel connect, forwarding, disconnect, and cleanup through the package runtime', async () => {
+    it('drives SSH tunnel connect, forwarding, disconnect, and cleanup through the package runtime', { timeout: 10_000 }, async (t) => {
         const originalLoad = (Module as unknown as { _load: (...args: unknown[]) => unknown })._load;
+        const lifecycle = new EventEmitter();
+        let startDriver!: () => void;
+        const driverGate = new Promise<void>((resolve) => { startDriver = resolve; });
+        const originalConnect = MongoClient.prototype.connect;
+        t.mock.method(MongoClient.prototype, 'connect', async function (this: MongoClient) {
+            lifecycle.emit('driverReady');
+            await driverGate;
+            return originalConnect.call(this);
+        });
         const fakeClients: Array<EventEmitter & {
             connectConfig?: unknown;
             forwardOutCalls: unknown[][];
@@ -666,6 +676,7 @@ describe('public API — Redis adapter and SSH branch coverage', () => {
                 const stream = new PassThrough() as PassThrough & { close(): void };
                 stream.close = () => stream.destroy();
                 cb(undefined, stream);
+                lifecycle.emit('forwarded');
             }
 
             end(): void {
@@ -697,24 +708,26 @@ describe('public API — Redis adapter and SSH branch coverage', () => {
             },
         });
 
+        const driverReady = once(lifecycle, 'driverReady', { signal: t.signal });
+        const connectPromise = runtime.connect();
         try {
-            const connectPromise = runtime.connect();
-            let localPort: number | null = null;
-            for (let attempt = 0; attempt < 20; attempt += 1) {
-                localPort = runtime._sshTunnel?.localPort ?? null;
-                if (localPort !== null) break;
-                await new Promise((resolve) => setTimeout(resolve, 10));
-            }
+            // Probe the listening tunnel before the real driver's selection timer starts.
+            await Promise.race([driverReady, connectPromise]);
+            const localPort = runtime._sshTunnel?.localPort ?? null;
             assert.equal(typeof localPort, 'number');
-            await new Promise<void>((resolve, reject) => {
-                const socket = net.connect(localPort as number, '127.0.0.1', () => {
-                    socket.end();
-                    resolve();
-                });
-                socket.on('error', reject);
-            });
+            const socket = net.connect({ port: localPort as number, host: '127.0.0.1', signal: t.signal });
+            try {
+                await Promise.all([
+                    once(socket, 'connect', { signal: t.signal }),
+                    once(lifecycle, 'forwarded', { signal: t.signal }),
+                ]);
+            } finally {
+                socket.destroy();
+            }
 
-            await assert.rejects(() => connectPromise, /Failed to connect to MongoDB database/);
+            const rejected = assert.rejects(connectPromise, /Failed to connect to MongoDB database/);
+            startDriver();
+            await rejected;
             assert.equal(fakeClients.length, 1);
             assert.deepEqual(fakeClients[0].connectConfig, {
                 host: 'bastion.local',
@@ -725,14 +738,16 @@ describe('public API — Redis adapter and SSH branch coverage', () => {
                 password: 'secret',
             });
             assert.deepEqual(fakeClients[0].forwardOutCalls[0], ['127.0.0.1', 0, 'mongo.internal', 27018]);
-            for (let attempt = 0; attempt < 20 && !fakeClients[0].ended; attempt += 1) {
-                await new Promise((resolve) => setTimeout(resolve, 10));
-            }
             assert.equal(fakeClients[0].ended, true);
             assert.equal((await runtime.health()).connected, false);
         } finally {
-            await runtime.close();
-            (Module as unknown as { _load: (...args: unknown[]) => unknown })._load = originalLoad;
+            startDriver();
+            try {
+                await Promise.allSettled([connectPromise]);
+                await runtime.close();
+            } finally {
+                (Module as unknown as { _load: (...args: unknown[]) => unknown })._load = originalLoad;
+            }
         }
     });
 
